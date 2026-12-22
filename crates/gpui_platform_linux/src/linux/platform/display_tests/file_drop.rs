@@ -51,17 +51,19 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         .collect();
     let target = id.parse().unwrap();
     let task = cx.background_executor().spawn(async move {
-        for transfer in [
+        [
             Transfer::Direct,
             Transfer::Incremental,
             Transfer::Restart,
             Transfer::Stalled,
-        ] {
-            drag_and_drop(target, uri_list.as_bytes(), transfer);
-        }
+            Transfer::Late,
+            Transfer::Empty,
+            Transfer::Invalid,
+        ]
+        .map(|transfer| drag_and_drop(target, uri_list.as_bytes(), transfer))
     });
-    task.await;
-    for _ in 0..3 {
+    assert_eq!(task.await, [true, true, true, false, true, false, false]);
+    for _ in 0..4 {
         assert_eq!(dropped.next().await.as_ref(), Some(&paths));
     }
     assert!(matches!(dropped.try_recv(), Err(err) if err.is_empty()));
@@ -76,9 +78,12 @@ enum Transfer {
     Incremental,
     Restart,
     Stalled,
+    Late,
+    Empty,
+    Invalid,
 }
 
-fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) {
+fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) -> bool {
     let (connection, screen) = x11rb::connect(None).unwrap();
     let atom = |name: &str| {
         connection
@@ -135,15 +140,26 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) {
     };
 
     let finished = atom("XdndFinished");
+    let uri_list = match transfer {
+        Transfer::Empty => &[][..],
+        Transfer::Invalid => b"https://example.invalid/non-file\r\n",
+        Transfer::Direct
+        | Transfer::Incremental
+        | Transfer::Restart
+        | Transfer::Stalled
+        | Transfer::Late => uri_list,
+    };
     // Граница первого чанка проходит внутри символа UTF-8.
-    let split = b"file:///tmp/dropped/".len() + 1;
+    let split = (b"file:///tmp/dropped/".len() + 1).min(uri_list.len());
     let mut chunks = std::iter::once(&uri_list[..split])
         .chain(uri_list[split..].chunks(1024))
+        .filter(|chunk| !chunk.is_empty())
         .chain(std::iter::once(&[][..]));
     let mut request = None;
     let mut canceled: Option<SelectionRequestEvent> = None;
     let mut sent_canceled_chunk = false;
     let mut deleted_terminator = false;
+    let mut last_delete_time = x11rb::CURRENT_TIME;
     loop {
         match connection.wait_for_event().unwrap() {
             Event::SelectionRequest(event) => {
@@ -153,28 +169,32 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) {
                         (old.requestor, old.property),
                         (event.requestor, event.property)
                     );
-                    write(old, b"file:///tmp/late-chunk\r\n");
-                }
-                match transfer {
-                    Transfer::Direct => write(event, uri_list),
-                    Transfer::Incremental | Transfer::Restart | Transfer::Stalled => {
-                        connection
-                            .change_window_attributes(
-                                event.requestor,
-                                &ChangeWindowAttributesAux::new()
-                                    .event_mask(EventMask::PROPERTY_CHANGE),
-                            )
-                            .unwrap();
-                        connection
-                            .change_property32(
-                                PropMode::REPLACE,
-                                event.requestor,
-                                event.property,
-                                atom("INCR"),
-                                &[uri_list.len().try_into().unwrap()],
-                            )
-                            .unwrap();
+                    if matches!(transfer, Transfer::Restart) {
+                        write(old, b"file:///tmp/late-chunk\r\n");
                     }
+                }
+                if matches!(transfer, Transfer::Direct)
+                    || matches!(transfer, Transfer::Late) && canceled.is_some()
+                {
+                    write(event, uri_list);
+                } else {
+                    connection
+                        .change_window_attributes(
+                            event.requestor,
+                            &ChangeWindowAttributesAux::new().event_mask(
+                                EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY,
+                            ),
+                        )
+                        .unwrap();
+                    connection
+                        .change_property32(
+                            PropMode::REPLACE,
+                            event.requestor,
+                            event.property,
+                            atom("INCR"),
+                            &[uri_list.len().try_into().unwrap()],
+                        )
+                        .unwrap();
                 }
                 let notify = SelectionNotifyEvent {
                     response_type: SELECTION_NOTIFY_EVENT,
@@ -189,7 +209,9 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) {
                     .send_event(false, event.requestor, EventMask::NO_EVENT, notify)
                     .unwrap();
                 connection.flush().unwrap();
-                if !matches!(transfer, Transfer::Restart) || canceled.is_some() {
+                if !matches!(transfer, Transfer::Restart | Transfer::Late)
+                    || matches!(transfer, Transfer::Restart) && canceled.is_some()
+                {
                     send("XdndDrop", [source, 0, 0, 0, 0]);
                 }
             }
@@ -198,7 +220,8 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) {
                 if event.window != active.requestor || event.atom != active.property {
                     continue;
                 }
-                if matches!(transfer, Transfer::Stalled) {
+                last_delete_time = event.time;
+                if matches!(transfer, Transfer::Stalled | Transfer::Late) {
                     continue;
                 }
                 if matches!(transfer, Transfer::Restart) && canceled.is_none() {
@@ -216,19 +239,27 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) {
                     deleted_terminator = true;
                 }
             }
+            Event::DestroyNotify(event)
+                if matches!(transfer, Transfer::Late)
+                    && canceled.is_none()
+                    && request.is_some_and(|request| request.requestor == event.window) =>
+            {
+                // После сценария Restart запросы используют дочернее окно. Его закрытие
+                // подтверждает, что получатель уже прекратил ждать первый ответ.
+                canceled = request.take();
+                send("XdndDrop", [source, 0, last_delete_time, 0, 0]);
+            }
             Event::ClientMessage(message) if message.type_ == finished => {
-                if matches!(transfer, Transfer::Incremental | Transfer::Restart) {
+                if matches!(
+                    transfer,
+                    Transfer::Incremental | Transfer::Restart | Transfer::Empty | Transfer::Invalid
+                ) {
                     assert!(
                         deleted_terminator,
                         "drop finished before all INCR data was received"
                     );
                 }
-                assert_eq!(
-                    message.data.as_data32()[1],
-                    u32::from(!matches!(transfer, Transfer::Stalled)),
-                    "неверный результат переноса",
-                );
-                break;
+                return message.data.as_data32()[1] != 0;
             }
             _ => {}
         }

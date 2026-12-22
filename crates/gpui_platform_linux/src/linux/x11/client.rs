@@ -174,7 +174,14 @@ enum XdndData {
     Unrequested,
     Requested(XdndRequest),
     Received,
+    RetryOnDrop,
     Failed,
+}
+
+enum XdndRequestFailure {
+    Refused,
+    InvalidProperty,
+    TimedOut,
 }
 
 struct XdndRequest {
@@ -189,7 +196,7 @@ impl XdndData {
     fn request_mut(&mut self) -> Option<&mut XdndRequest> {
         match self {
             Self::Requested(request) => Some(request),
-            Self::Unrequested | Self::Received | Self::Failed => None,
+            Self::Unrequested | Self::Received | Self::RetryOnDrop | Self::Failed => None,
         }
     }
 }
@@ -984,7 +991,7 @@ impl X11Client {
         if property == x11rb::NONE {
             if selection_time == Some(request.time) {
                 drop(state);
-                self.complete_xdnd_request(None, false);
+                self.complete_xdnd_request(Err(XdndRequestFailure::Refused));
             }
             return None;
         }
@@ -1029,12 +1036,17 @@ impl X11Client {
             _ => None,
         };
         drop(state);
-        let abandoned = bytes.is_none();
-        self.complete_xdnd_request(bytes, abandoned)
+        self.complete_xdnd_request(bytes.ok_or(XdndRequestFailure::InvalidProperty))
     }
 
-    fn complete_xdnd_request(&self, bytes: Option<Vec<u8>>, abandoned: bool) -> Option<()> {
-        let paths = bytes
+    fn complete_xdnd_request(&self, result: Result<Vec<u8>, XdndRequestFailure>) -> Option<()> {
+        let abandoned = matches!(
+            &result,
+            Err(XdndRequestFailure::InvalidProperty | XdndRequestFailure::TimedOut)
+        );
+        let timed_out = matches!(&result, Err(XdndRequestFailure::TimedOut));
+        let paths = result
+            .ok()
             .as_deref()
             .and_then(|bytes| str::from_utf8(bytes).ok())
             .map(|file_list| {
@@ -1050,12 +1062,15 @@ impl X11Client {
                     })
                     .collect();
                 gpui::ExternalPaths(paths)
-            });
+            })
+            .filter(|paths| !paths.paths().is_empty());
         let mut state = self.0.borrow_mut();
         let drag = state.xdnd_state.as_mut()?;
         let success = paths.is_some();
         let new_data = if success {
             XdndData::Received
+        } else if timed_out && !drag.drop_received {
+            XdndData::RetryOnDrop
         } else {
             XdndData::Failed
         };
@@ -1242,11 +1257,12 @@ impl X11Client {
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
                 } else if event.type_ == atoms.XdndDrop {
+                    state.xdnd_state.as_mut()?.drop_received = true;
                     state.start_xdnd_request(arg2);
-                    let drag = state.xdnd_state.as_mut()?;
-                    drag.drop_received = true;
-                    let accepted = match drag.data {
-                        XdndData::Unrequested | XdndData::Requested(_) => return None,
+                    let accepted = match state.xdnd_state.as_ref()?.data {
+                        XdndData::Unrequested | XdndData::Requested(_) | XdndData::RetryOnDrop => {
+                            return None;
+                        }
                         XdndData::Received => true,
                         XdndData::Failed => false,
                     };
@@ -2178,7 +2194,9 @@ impl X11ClientState {
         let Some(mut drag) = self.xdnd_state.take() else {
             return;
         };
-        if matches!(drag.data, XdndData::Unrequested) {
+        if matches!(drag.data, XdndData::Unrequested)
+            || drag.drop_received && matches!(drag.data, XdndData::RetryOnDrop)
+        {
             drag.data = self
                 .request_xdnd_data(drag.target, drag.drag_type, time)
                 .log_err()
@@ -2258,7 +2276,7 @@ impl X11ClientState {
                         }
                         request.timer = None;
                         drop(state);
-                        client.complete_xdnd_request(None, true);
+                        client.complete_xdnd_request(Err(XdndRequestFailure::TimedOut));
                         TimeoutAction::Drop
                     })
                     .map_err(|err| err.error)?,
