@@ -592,6 +592,7 @@ pub(crate) struct CursorStyleRequest {
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
+    remaining_comparisons: Cell<usize>,
     positions: RefCell<FxHashMap<HitboxId, usize>>,
 }
 
@@ -601,6 +602,18 @@ impl HitTest {
         const LINEAR_SEARCH_LIMIT: usize = 32;
         if count <= LINEAR_SEARCH_LIMIT {
             return self.ids[..count].contains(&id);
+        }
+
+        // Строим индекс, только когда суммарный поиск уже стоил полного прохода.
+        let remaining = self.remaining_comparisons.get();
+        if remaining > 0 {
+            let found = self.ids[..count]
+                .iter()
+                .position(|&candidate| candidate == id);
+            let compared = found.map_or(count, |index| index + 1);
+            self.remaining_comparisons
+                .set(remaining.saturating_sub(compared));
+            return found.is_some();
         }
 
         // Прокрутка видит весь список, наведение только его начало. Порядок нужен инспектору.
@@ -1297,6 +1310,7 @@ impl Frame {
         if !set_hover_hitbox_count {
             hit_test.hover_hitbox_count = hit_test.ids.len();
         }
+        hit_test.remaining_comparisons.set(hit_test.ids.len());
         // Переиспользуем память между событиями, но не держим буферы пикового перекрытия.
         let positions = hit_test.positions.get_mut();
         let capacity_limit = hit_test.ids.len().saturating_mul(4);
