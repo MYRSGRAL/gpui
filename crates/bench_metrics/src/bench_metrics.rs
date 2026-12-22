@@ -659,29 +659,68 @@ pub mod perf {
                         layout.trim()
                     )
                 })?;
-                let (low, high) = match bits.split_once('-') {
-                    Some((low, high)) => (low.parse::<u32>()?, high.parse::<u32>()?),
-                    None => {
-                        let bit = bits.parse::<u32>()?;
-                        (bit, bit)
-                    }
-                };
-                let width = high - low + 1;
-                let mask = if width >= 64 {
-                    u64::MAX
-                } else {
-                    (1_u64 << width) - 1
-                };
-                config |= (value & mask) << low;
+                config |= encode_config_bits(bits, value).with_context(|| {
+                    format!(
+                        "invalid Linux {pmu} format {:?} for {name:?}",
+                        layout.trim()
+                    )
+                })?;
             }
             events.push((pmu_type, config));
         }
         Ok(events)
     }
 
+    fn encode_config_bits(bits: &str, mut value: u64) -> Result<u64> {
+        let mut mask = 0_u64;
+        for range in bits.split(',') {
+            let (low, high) = range.split_once('-').unwrap_or((range, range));
+            anyhow::ensure!(
+                low.bytes().all(|byte| byte.is_ascii_digit())
+                    && high.bytes().all(|byte| byte.is_ascii_digit()),
+                "invalid bit range {range:?}"
+            );
+            let low = low.parse::<u32>()?;
+            let high = high.parse::<u32>()?;
+            anyhow::ensure!(
+                (low..u64::BITS).contains(&high),
+                "invalid bit range {range:?}"
+            );
+            mask |= (u64::MAX << low) & (u64::MAX >> (u64::BITS - 1 - high));
+        }
+
+        // perf сопоставляет биты значения с позициями маски по возрастанию.
+        let mut config = 0_u64;
+        while mask != 0 && value != 0 {
+            config |= (value & 1) << mask.trailing_zeros();
+            mask &= mask - 1;
+            value >>= 1;
+        }
+        Ok(config)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn hybrid_pmu_config_bits_follow_mask_order() -> Result<()> {
+            assert_eq!(encode_config_bits("8-15,40-47", 0x41)?, 0x4100);
+            assert_eq!(encode_config_bits("40-47,8-15", 0x8141)?, 0x810000004100);
+            assert_eq!(encode_config_bits("63,0,8-9", 0b1101)?, (1 << 63) | 0x201);
+            assert_eq!(encode_config_bits("63", 3)?, 1 << 63);
+            assert_eq!(encode_config_bits("0-63", u64::MAX)?, u64::MAX);
+            Ok(())
+        }
+
+        #[test]
+        fn hybrid_pmu_config_bits_reject_invalid_layouts() {
+            for bits in [
+                "", "8-", "8--9", "20-15", "64", "0-64", "8-15,", "8,,9", "8,+9", "8,x",
+            ] {
+                assert!(encode_config_bits(bits, 1).is_err(), "{bits:?}");
+            }
+        }
 
         #[test]
         #[ignore = "bench infrastructure; run by hand with --ignored"]
