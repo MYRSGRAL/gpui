@@ -3313,19 +3313,21 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             return;
         }
     }
+    let press_kept_by_gpui = lock.native_views.is_delivering_press_kept_by_gpui();
     match native_event_type {
         NSEventType::LeftMouseDown => {
             // AppKit owns `native_event` for the callback; retain it so the drag session can still
             // be started later, once the pointer leaves the window.
             lock.last_left_mouse_down_event = unsafe { Retained::retain(native_event) };
-            lock.left_mouse_down_control = None;
+            // Над встроенным представлением GPUI уже получил исходное нажатие левой кнопки.
+            lock.left_mouse_down_control = press_kept_by_gpui.then_some(false);
         }
         NSEventType::LeftMouseUp => {
             lock.last_left_mouse_down_event = None;
         }
         _ => {}
     }
-    if lock.native_views.is_delivering_press_kept_by_gpui() {
+    if press_kept_by_gpui {
         return;
     }
     let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
