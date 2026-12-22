@@ -1,13 +1,14 @@
 //! A non-virtualized table shaped like zortax/gui-bench's GPUI dashboard.
 //! Run with `--features bench-support`.
 
-use std::{borrow::Cow, fmt, time::Duration};
+use std::{borrow::Cow, cell::Cell, fmt, rc::Rc, time::Duration};
 
 use gpui::{
     App, AppContext as _, BenchAppContext, Context, Div, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, Modifiers, MouseMoveEvent, ParentElement as _,
-    PlatformInput, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, point, prelude::FluentBuilder as _, px, rgb, size,
+    InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement as _, PlatformInput, Render, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, point, prelude::FluentBuilder as _,
+    px, rgb, size,
 };
 
 const WINDOW_WIDTH: f32 = 1280.;
@@ -572,6 +573,70 @@ fn cached_cells(update: &GridUpdate, cx: &mut BenchAppContext) {
     });
 }
 
+struct OverlappingHitboxes {
+    count: usize,
+    callbacks: Rc<Cell<usize>>,
+    renders: usize,
+}
+
+impl Render for OverlappingHitboxes {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        div()
+            .size_full()
+            .relative()
+            .children((0..self.count).map(|_| {
+                let callbacks = self.callbacks.clone();
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .capture_any_mouse_down(move |_, _, _| callbacks.set(callbacks.get() + 1))
+            }))
+    }
+}
+
+#[gpui::bench(inputs = [4usize, 32, 256, 1_024, 3_000], input_name = "hitboxes", group = "OverlappingHitboxes")]
+fn overlapping_hitboxes(count: &usize, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
+    let callbacks = Rc::new(Cell::new(0));
+    let view = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| OverlappingHitboxes {
+            count: *count,
+            callbacks: callbacks.clone(),
+            renders: 0,
+        })
+    });
+    cx.run_until_idle();
+
+    let event = MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(px(10.), px(10.)),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    let dispatch = |window: &mut Window, cx: &mut App| {
+        window.dispatch_event(PlatformInput::MouseDown(event.clone()), cx);
+    };
+    window.update(&dispatch);
+    assert_eq!(callbacks.replace(0), *count);
+    cx.run_until_idle();
+    let renders = window.update(|_, cx| view.read(cx).renders);
+
+    // У каждого перекрывающегося слоя свой hitbox и проверка наведения в capture-фазе.
+    let mut events = 0;
+    cx.bench_iter(|_| {
+        window.update(&dispatch);
+        events += 1;
+    });
+    assert!(events > 0);
+    assert_eq!(callbacks.get(), events * *count);
+    assert_eq!(window.update(|_, cx| view.read(cx).renders), renders);
+}
+
 gpui::bench_group! {
     name = benches;
     config = criterion::Criterion::default()
@@ -579,6 +644,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = table, interactive_rows, cached_cells
+    targets = table, interactive_rows, cached_cells, overlapping_hitboxes
 }
 gpui::bench_main!(benches);
