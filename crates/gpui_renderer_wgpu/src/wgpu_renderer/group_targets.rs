@@ -109,19 +109,23 @@ impl GroupTargetPool {
     }
 
     pub(super) fn reclaim(&mut self, device: &wgpu::Device, wait: bool) -> anyhow::Result<()> {
-        if wait {
+        let waited = if wait {
             device
                 .poll(wgpu::PollType::Wait {
                     submission_index: self.last_submission.clone(),
                     timeout: Some(std::time::Duration::from_secs(30)),
                 })
-                .map_err(|error| anyhow::anyhow!("waiting for WGPU group targets: {error}"))?;
+                .map_err(|error| anyhow::anyhow!("waiting for WGPU group targets: {error}"))?
+                .wait_finished()
         } else {
             let _ = device.poll(wgpu::PollType::Poll);
-        }
+            false
+        };
         let mut pending = Vec::new();
         for batch in self.retired.drain(..) {
-            if batch.done.load(Ordering::Acquire) {
+            // Последняя отправка этого пула покрывает все его кадры. Обработчик
+            // общей очереди может ждать и более позднюю работу другого окна.
+            if waited || batch.done.load(Ordering::Acquire) {
                 self.free.extend(batch.targets);
             } else {
                 pending.push(batch);
@@ -236,5 +240,28 @@ mod tests {
             group_target_extent(bounds(9000., 8.), 8192),
             Some((8192, 8))
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn waiting_for_group_targets_does_not_depend_on_a_later_callback() -> anyhow::Result<()> {
+        let (context, format) = crate::WgpuContext::new_headless()?;
+        let mut pool = GroupTargetPool::new();
+        let target = pool.create_target(&context.device, format, 8, 8);
+        pool.note_submission(context.queue.submit([]));
+        assert!(pool.last_submission.is_some());
+        // Между отправкой кадра и регистрацией обработчика другое окно
+        // может отправить свою работу в ту же очередь.
+        pool.retired.push(RetiredGroupTargets {
+            done: Arc::new(AtomicBool::new(false)),
+            targets: vec![target],
+        });
+
+        pool.reclaim(&context.device, false)?;
+        assert!(pool.free.is_empty());
+        pool.reclaim(&context.device, true)?;
+        assert_eq!(pool.free.len(), 1);
+        assert!(pool.retired.is_empty());
+        Ok(())
     }
 }
