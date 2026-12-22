@@ -645,6 +645,59 @@ mod tests {
     }
 
     #[test]
+    fn remove_global_keeps_observers_silent_until_the_next_update() {
+        struct Setting(usize);
+        impl Global for Setting {}
+
+        let mut app = TestApp::new();
+        app.set_global(Setting(1));
+        let values = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = app.update(|cx| {
+            let values = values.clone();
+            cx.observe_global::<Setting>(move |cx| {
+                values.borrow_mut().push(cx.global::<Setting>().0);
+            })
+        });
+
+        assert_eq!(app.update(|cx| cx.remove_global::<Setting>()).0, 1);
+        assert!(values.borrow().is_empty());
+
+        app.update(|cx| {
+            cx.set_global(Setting(2));
+            cx.remove_global::<Setting>();
+        });
+        assert!(values.borrow().is_empty());
+
+        app.set_global(Setting(3));
+        assert_eq!(*values.borrow(), [3]);
+    }
+
+    #[test]
+    fn remove_global_during_notification_preserves_later_observers() {
+        struct Setting(bool);
+        impl Global for Setting {}
+
+        let mut app = TestApp::new();
+        let _first = app.update(|cx| {
+            cx.observe_global::<Setting>(|cx| {
+                if !cx.global::<Setting>().0 {
+                    cx.remove_global::<Setting>();
+                }
+            })
+        });
+        let calls = Rc::new(Cell::new(0));
+        let _second = app.update(|cx| {
+            let calls = calls.clone();
+            cx.observe_global::<Setting>(move |_| calls.set(calls.get() + 1))
+        });
+
+        app.set_global(Setting(false));
+        assert_eq!(calls.get(), 0);
+        app.set_global(Setting(true));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
     fn test_subscription_drop() {
         struct TestGlobal;
         impl Global for TestGlobal {}
