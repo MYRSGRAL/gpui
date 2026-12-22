@@ -315,14 +315,35 @@ impl AnimationState {
 }
 
 struct SpringElementState {
-    /// Positioned relative to `target`. Near a large target, the steps of an
-    /// absolute position round to nothing before the spring has settled.
+    /// Смещение от `spring_origin` сохраняет малые шаги вблизи большой цели.
     spring: SpringState,
+    spring_origin: f32,
     target: f32,
     config: SpringConfig,
     initial: f32,
     playback: SpringPlayback,
     updated_at: Instant,
+}
+
+impl SpringElementState {
+    fn spring_at_origin(&self, origin: f32) -> SpringState {
+        if origin == self.spring_origin {
+            return self.spring;
+        }
+
+        // Дополнительная точность сохраняет дробную часть при смене начала координат.
+        let position =
+            f64::from(self.spring_origin) + f64::from(self.spring.position) - f64::from(origin);
+        SpringState {
+            position: position as f32,
+            velocity: self.spring.velocity,
+        }
+    }
+
+    fn snap_to(&mut self, position: f32) {
+        self.spring_origin = position;
+        self.spring = SpringState::default();
+    }
 }
 
 impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
@@ -349,7 +370,8 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
             let initial = self.initial.unwrap_or(self.target);
             let state = state.get_or_insert_with(|| SpringElementState {
                 spring: SpringState::default(),
-                target: initial,
+                spring_origin: initial,
+                target: self.target,
                 config: self.config,
                 initial,
                 playback: self.playback,
@@ -358,25 +380,33 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
 
             let elapsed = now.duration_since(state.updated_at).as_secs_f32();
             match state.playback {
-                SpringPlayback::Running => {
-                    state.spring = state.config.step(state.spring, 0.0, elapsed);
+                SpringPlayback::Running if elapsed > 0.0 => {
+                    // Перенос к далёкой цели может округлить позицию, поэтому
+                    // меняем начало координат только перед шагом.
+                    let spring = state.spring_at_origin(state.target);
+                    state.spring = state.config.step(spring, 0.0, elapsed);
+                    state.spring_origin = state.target;
                 }
-                SpringPlayback::Paused
+                SpringPlayback::Running
+                | SpringPlayback::Paused
                 | SpringPlayback::Stopped
                 | SpringPlayback::Completed
                 | SpringPlayback::Cancelled => {}
             }
 
             state.config = self.config;
-            state.spring.position += state.target - self.target;
             state.target = self.target;
 
             let done = match self.playback {
                 SpringPlayback::Running => {
                     let done = cx.reduce_motion()
-                        || state.config.is_settled(state.spring, 0.0, self.epsilon);
+                        || state.config.is_settled(
+                            state.spring_at_origin(state.target),
+                            0.0,
+                            self.epsilon,
+                        );
                     if done {
-                        state.spring = SpringState::default();
+                        state.snap_to(state.target);
                     }
                     done
                 }
@@ -386,12 +416,11 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
                     true
                 }
                 SpringPlayback::Completed => {
-                    state.spring = SpringState::default();
+                    state.snap_to(state.target);
                     true
                 }
                 SpringPlayback::Cancelled => {
-                    state.target = state.initial;
-                    state.spring = SpringState::default();
+                    state.snap_to(state.initial);
                     true
                 }
             };
@@ -401,7 +430,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
             let element = self.element.take().expect("should only be called once");
             let animator = self.animator.take().expect("should only be called once");
             let mut element =
-                animator(element, state.target + state.spring.position).into_any_element();
+                animator(element, state.spring_origin + state.spring.position).into_any_element();
 
             if !done {
                 window.request_animation_frame();
@@ -717,6 +746,69 @@ mod tests {
         assert!(simulate_next_frame(&window, cx) > 0);
         let value_after_retargeting = *rendered_values.borrow().last().unwrap();
         assert!(value_after_retargeting > value_before_retargeting);
+    }
+
+    #[gpui::test]
+    fn test_spring_preserves_origin_on_same_timestamp(cx: &mut TestAppContext) {
+        let rendered_values = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.0), px(100.0)), {
+            let rendered_values = rendered_values.clone();
+            move |_, _| SpringAnimationTestView {
+                target: px(100_000_000.0),
+                initial: Some(px(1.0)),
+                playback: SpringPlayback::Running,
+                rendered_values,
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(*rendered_values.borrow(), vec![px(1.0)]);
+
+        assert!(simulate_next_frame(&window, cx) > 0);
+        assert_eq!(*rendered_values.borrow(), vec![px(1.0), px(1.0)]);
+    }
+
+    #[gpui::test]
+    fn test_spring_preserves_fractional_origin_while_paused_and_retargeted(
+        cx: &mut TestAppContext,
+    ) {
+        let rendered_values = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.0), px(100.0)), {
+            let rendered_values = rendered_values.clone();
+            move |_, _| SpringAnimationTestView {
+                target: px(1_000_000.0),
+                initial: Some(px(0.1)),
+                playback: SpringPlayback::Paused,
+                rendered_values,
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(*rendered_values.borrow(), vec![px(0.1)]);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        cx.executor().advance_clock(Duration::from_millis(50));
+        window
+            .update(cx, |view, _, cx| {
+                view.target = px(10.0);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*rendered_values.borrow().last().unwrap(), px(0.1));
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        window
+            .update(cx, |view, _, cx| {
+                view.playback = SpringPlayback::Running;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*rendered_values.borrow().last().unwrap(), px(0.1));
+
+        cx.executor().advance_clock(Duration::from_millis(50));
+        assert!(simulate_next_frame(&window, cx) > 0);
+        let value = *rendered_values.borrow().last().unwrap();
+        assert!(value > px(0.1) && value < px(10.0));
     }
 
     #[gpui::test]
