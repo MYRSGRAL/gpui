@@ -538,6 +538,11 @@ impl TouchGestureRecognizer {
         self.handle_event_at(event, Instant::now())
     }
 
+    fn pan_axis(&self, displacement: Point<Pixels>) -> Option<Axis> {
+        (displacement.magnitude() > f64::from(self.tuning.touch_slop))
+            .then(|| dominant_axis(displacement))
+    }
+
     fn handle_event_at(
         &mut self,
         event: &TouchEvent,
@@ -606,12 +611,11 @@ impl TouchGestureRecognizer {
                     touch.velocity_tracker.push(sampled_at, event.position);
                     touch.last_position = event.position;
                     let accumulated = event.position - touch.start_position;
-                    if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
+                    if let Some(axis) = self.pan_axis(accumulated) {
                         // Carry the full movement so far into the first scroll
                         // step: the content catches up to the finger instead
                         // of losing the slop distance.
                         let mut target = event.predicted_position.unwrap_or(event.position);
-                        let axis = dominant_axis(accumulated);
                         let mut delta = target - touch.start_position;
                         lock_delta_to_axis(&mut delta, axis);
                         touch.last_movement = accumulated;
@@ -707,6 +711,21 @@ impl TouchGestureRecognizer {
             },
             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
+                    let mut delta = event.position - touch.start_position;
+                    if let Some(axis) = self.pan_axis(delta) {
+                        lock_delta_to_axis(&mut delta, axis);
+                        recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
+                            touch.start_position,
+                            delta,
+                            TouchPhase::Started,
+                        )));
+                        recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
+                            touch.start_position,
+                            Point::default(),
+                            TouchPhase::Ended,
+                        )));
+                        return recognized;
+                    }
                     let tap_count = match &self.last_tap {
                         Some(tap)
                             if now.duration_since(tap.time) <= self.tuning.multi_tap_interval
@@ -1267,6 +1286,73 @@ mod tests {
         assert_eq!(down.click_count, 1);
         assert_eq!(down.position, point(px(12.), px(11.)));
         assert_eq!(up.click_count, 1);
+    }
+
+    #[test]
+    fn touch_release_beyond_slop_starts_and_ends_scroll_without_momentum() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+        let touch = TouchId(1);
+        assert!(
+            recognizer
+                .handle_event_at(&touch_event(touch, TouchPhase::Started, 20., 30.), now)
+                .is_empty()
+        );
+        assert!(
+            recognizer
+                .handle_event_at(
+                    &touch_event(touch, TouchPhase::Moved, 18., 31.),
+                    now + Duration::from_millis(8),
+                )
+                .is_empty()
+        );
+
+        let recognized = recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Ended, 13., 36.),
+            now + Duration::from_millis(16),
+        );
+        let [
+            RecognizedTouchGesture::Scroll(started),
+            RecognizedTouchGesture::Scroll(ended),
+        ] = recognized.as_slice()
+        else {
+            panic!("Ожидались начало и конец прокрутки, получено {recognized:?}");
+        };
+        let origin = point(px(20.), px(30.));
+        assert_eq!(started.touch_phase, TouchPhase::Started);
+        assert_eq!(started.position, origin);
+        assert_eq!(started.delta.pixel_delta(px(16.)), point(px(-7.), px(0.)));
+        assert_eq!(ended.touch_phase, TouchPhase::Ended);
+        assert_eq!(ended.position, origin);
+        assert_eq!(ended.delta.pixel_delta(px(16.)), Point::default());
+        assert!(!recognizer.has_momentum());
+    }
+
+    #[test]
+    fn touch_release_at_slop_still_resolves_to_tap() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning {
+            touch_slop: px(5.),
+            ..GestureTuning::default()
+        });
+        let now = Instant::now();
+        let touch = TouchId(1);
+        assert!(
+            recognizer
+                .handle_event_at(&touch_event(touch, TouchPhase::Started, 20., 30.), now)
+                .is_empty()
+        );
+
+        let recognized = recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Ended, 23., 34.),
+            now + Duration::from_millis(16),
+        );
+        let [RecognizedTouchGesture::Tap { down, up }] = recognized.as_slice() else {
+            panic!("Ожидалось нажатие, получено {recognized:?}");
+        };
+        let release = point(px(23.), px(34.));
+        assert_eq!(down.position, release);
+        assert_eq!(up.position, release);
+        assert!(!recognizer.has_momentum());
     }
 
     #[test]
