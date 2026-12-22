@@ -66,11 +66,15 @@ impl Rgba {
         } else if other.a <= 0.0 {
             *self
         } else {
+            let background_alpha = self.a * (1.0 - other.a);
+            let alpha = background_alpha + other.a;
+            let background = background_alpha / alpha;
+            let foreground = other.a / alpha;
             Rgba {
-                r: (self.r * (1.0 - other.a)) + (other.r * other.a),
-                g: (self.g * (1.0 - other.a)) + (other.g * other.a),
-                b: (self.b * (1.0 - other.a)) + (other.b * other.a),
-                a: self.a,
+                r: self.r * background + other.r * foreground,
+                g: self.g * background + other.g * foreground,
+                b: self.b * background + other.b * foreground,
+                a: alpha,
             }
         }
     }
@@ -1104,6 +1108,60 @@ mod tests {
         assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[track_caller]
+    fn assert_rgba_close(actual: Rgba, expected: [f32; 4]) {
+        let channels = [
+            ("r", actual.r),
+            ("g", actual.g),
+            ("b", actual.b),
+            ("a", actual.a),
+        ];
+        for ((channel, actual), expected) in channels.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "{channel}: ожидалось {expected}, получено {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rgba_blend_ignores_transparent_background_rgb() {
+        let background = rgb(0xff0000).alpha(0.0);
+        let foreground = rgb(0x00ffff).alpha(0.25);
+        assert_eq!(background.blend(foreground), foreground);
+    }
+
+    #[test]
+    fn test_rgba_blend_composites_translucent_colors() {
+        let background = rgb(0xff0000).alpha(0.5);
+        let foreground = rgb(0x00ffff).alpha(0.25);
+        assert_rgba_close(background.blend(foreground), [0.6, 0.4, 0.4, 0.625]);
+    }
+
+    #[test]
+    fn test_rgba_blend_opaque_background_and_source_endpoints() {
+        let background = rgb(0xff0000);
+        let foreground = rgb(0x00ffff);
+        assert_rgba_close(
+            background.blend(foreground.alpha(0.25)),
+            [0.75, 0.25, 0.25, 1.0],
+        );
+
+        let translucent = background.alpha(0.5);
+        assert_eq!(translucent.blend(foreground.alpha(0.0)), translucent);
+        assert_eq!(translucent.blend(foreground), foreground);
+    }
+
+    #[test]
+    fn test_hsla_blend_composites_translucent_colors() {
+        let background = hsla(0.0, 1.0, 0.5, 0.5);
+        let foreground = hsla(0.5, 1.0, 0.5, 0.25);
+        assert_rgba_close(
+            Rgba::from(background.blend(foreground)),
+            [0.6, 0.4, 0.4, 0.625],
+        );
     }
 
     #[test]
