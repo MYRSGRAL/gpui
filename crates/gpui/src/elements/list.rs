@@ -9,9 +9,8 @@
 
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
-    Element, FocusHandle, FocusId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
-    size,
+    Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, Overflow,
+    Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -80,7 +79,7 @@ struct StateInner {
 
 #[derive(Default)]
 struct FocusedItem {
-    containers: Vec<FocusId>,
+    containers: Vec<crate::FocusId>,
     index: Option<usize>,
 }
 
