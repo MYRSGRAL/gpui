@@ -794,6 +794,25 @@ enum FrameLoop {
     Parked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceScaleSource {
+    Fractional,
+    PreferredBuffer,
+    Output,
+}
+
+impl SurfaceScaleSource {
+    fn for_surface(version: u32, fractional_scale_available: bool) -> Self {
+        if fractional_scale_available {
+            Self::Fractional
+        } else if version >= wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
+            Self::PreferredBuffer
+        } else {
+            Self::Output
+        }
+    }
+}
+
 pub(crate) struct WaylandWindow(pub(super) WaylandWindowStatePtr);
 
 /// The protocol allows at most 4000 bytes.
@@ -887,7 +906,7 @@ impl WaylandWindow {
             target_output,
         )?;
 
-        if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
+        if let Some(fractional_scale_manager) = globals.fractional_scale_manager() {
             fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
         }
 
@@ -1430,6 +1449,10 @@ impl WaylandWindowStatePtr {
         outputs: FxHashMap<ObjectId, Output>,
     ) {
         let mut state = self.state.borrow_mut();
+        let scale_source = SurfaceScaleSource::for_surface(
+            state.surface.version(),
+            state.globals.fractional_scale_manager().is_some(),
+        );
 
         match event {
             wl_surface::Event::Enter { output } => {
@@ -1440,59 +1463,38 @@ impl WaylandWindowStatePtr {
                 };
 
                 state.outputs.insert(id, output.clone());
-
-                let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
-                let scale = state.primary_output_scale();
-                let display_changed =
-                    state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                if display_changed {
-                    self.report_display_changed();
-                }
-                self.request_redraw();
             }
             wl_surface::Event::Leave { output } => {
                 state.outputs.remove(&output.id());
-
-                let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
-                let scale = state.primary_output_scale();
-                let display_changed =
-                    state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                if display_changed {
-                    self.report_display_changed();
-                }
-                self.request_redraw();
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
-                // We use `WpFractionalScale` instead to set the scale if it's available
-                if state.globals.fractional_scale_manager.is_none() {
+                if scale_source == SurfaceScaleSource::PreferredBuffer {
                     state.surface.set_buffer_scale(factor);
                     drop(state);
                     self.rescale(factor as f32);
                     self.request_redraw();
                 }
+                return;
             }
-            _ => {}
+            _ => return,
         }
+
+        let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
+        let scale = state.primary_output_scale();
+        let display_changed = state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
+        state.update_subpixel_layout();
+
+        if scale_source == SurfaceScaleSource::Output {
+            state.surface.set_buffer_scale(scale);
+            drop(state);
+            self.rescale(scale as f32);
+        } else {
+            drop(state);
+        }
+        if display_changed {
+            self.report_display_changed();
+        }
+        self.request_redraw();
     }
 
     pub(crate) fn handle_ime(&self, ime: ImeInput) {
@@ -2929,5 +2931,31 @@ mod rounded_rect_tests {
             let area = Bounds::new(point(10, 20), dimensions);
             assert!(rectangles(area, Corners::all(px(4.0))).is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod surface_scale_tests {
+    use super::{SurfaceScaleSource, wl_surface};
+
+    #[test]
+    fn selects_scale_source_for_surface_version() {
+        let preferred_buffer_version = wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE;
+        for version in wl_surface::REQ_SET_BUFFER_SCALE_SINCE..=preferred_buffer_version {
+            assert_eq!(
+                SurfaceScaleSource::for_surface(version, true),
+                SurfaceScaleSource::Fractional,
+            );
+        }
+        for version in wl_surface::REQ_SET_BUFFER_SCALE_SINCE..preferred_buffer_version {
+            assert_eq!(
+                SurfaceScaleSource::for_surface(version, false),
+                SurfaceScaleSource::Output,
+            );
+        }
+        assert_eq!(
+            SurfaceScaleSource::for_surface(preferred_buffer_version, false),
+            SurfaceScaleSource::PreferredBuffer,
+        );
     }
 }

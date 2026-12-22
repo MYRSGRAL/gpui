@@ -259,8 +259,7 @@ pub(crate) struct Globals {
     pub(super) shm: wl_shm::WlShm,
     pub(super) seat: wl_seat::WlSeat,
     pub(super) viewporter: Option<wp_viewporter::WpViewporter>,
-    pub(super) fractional_scale_manager:
-        Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub(super) decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub(super) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     pub(super) kde_blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
@@ -275,6 +274,13 @@ pub(crate) struct Globals {
 }
 
 impl Globals {
+    pub(super) fn fractional_scale_manager(
+        &self,
+    ) -> Option<&wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> {
+        self.viewporter.as_ref()?;
+        self.fractional_scale_manager.as_ref()
+    }
+
     fn new(
         globals: GlobalList,
         executor: ForegroundExecutor,
