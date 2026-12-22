@@ -522,8 +522,8 @@ impl ListState {
                 focus_handle,
             }
         });
-        state.items = replace_item_range(&state.items, old_range.clone(), replacements);
         state.focused_item.get_mut().containers.clear();
+        state.items = replace_item_range(&state.items, old_range.clone(), replacements);
 
         if let Some(anchor) = state.scroll_anchor.as_mut() {
             if anchor.provisional && old_range.start <= anchor.position.item_ix {
