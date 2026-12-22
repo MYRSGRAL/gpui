@@ -13,9 +13,9 @@ use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
     ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
+    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
     px, size,
 };
@@ -697,6 +697,7 @@ struct MacWindowState {
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
+    left_mouse_down_control: Option<bool>,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
     native_titlebar_visible: bool,
@@ -1225,6 +1226,7 @@ impl MacWindow {
                     input_handler: None,
                     last_key_equivalent: None,
                     last_left_mouse_down_event: None,
+                    left_mouse_down_control: None,
                     synthetic_drag_counter: 0,
                     traffic_light_position: titlebar
                         .as_ref()
@@ -3255,6 +3257,31 @@ extern "C" fn handle_key_event(
     }
 }
 
+fn normalize_control_click(event: &mut PlatformInput, left_mouse_down_control: &mut Option<bool>) {
+    match event {
+        PlatformInput::MouseDown(event) if event.button == MouseButton::Left => {
+            *left_mouse_down_control = Some(event.modifiers.control);
+            if event.modifiers.control {
+                event.button = MouseButton::Right;
+                event.modifiers.control = false;
+                event.click_count = 1;
+            }
+        }
+        PlatformInput::MouseUp(event) if event.button == MouseButton::Left => {
+            // Логическая кнопка определяется состоянием Ctrl в момент MouseDown.
+            let control_click = left_mouse_down_control
+                .take()
+                .unwrap_or(event.modifiers.control);
+            if control_click {
+                event.button = MouseButton::Right;
+                event.modifiers.control = false;
+                event.click_count = 1;
+            }
+        }
+        _ => {}
+    }
+}
+
 extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Rc::downgrade(&window_state);
@@ -3291,6 +3318,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             // AppKit owns `native_event` for the callback; retain it so the drag session can still
             // be started later, once the pointer leaves the window.
             lock.last_left_mouse_down_event = unsafe { Retained::retain(native_event) };
+            lock.left_mouse_down_control = None;
         }
         NSEventType::LeftMouseUp => {
             lock.last_left_mouse_down_event = None;
@@ -3317,63 +3345,14 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             lock.cursor_visible.store(true, Ordering::Relaxed);
         }
 
-        match &mut event {
-            PlatformInput::MouseDown(
-                event @ MouseDownEvent {
-                    button: MouseButton::Left,
-                    modifiers: Modifiers { control: true, .. },
-                    ..
-                },
-            ) => {
-                // On mac, a ctrl-left click should be handled as a right click.
-                *event = MouseDownEvent {
-                    button: MouseButton::Right,
-                    modifiers: Modifiers {
-                        control: false,
-                        ..event.modifiers
-                    },
-                    click_count: 1,
-                    ..*event
-                };
-            }
-
-            // Handles focusing click.
-            PlatformInput::MouseDown(
-                event @ MouseDownEvent {
-                    button: MouseButton::Left,
-                    ..
-                },
-            ) if (lock.first_mouse) => {
-                *event = MouseDownEvent {
-                    first_mouse: true,
-                    ..*event
-                };
-                lock.first_mouse = false;
-            }
-
-            // Because we map a ctrl-left_down to a right_down -> right_up let's ignore
-            // the ctrl-left_up to avoid having a mismatch in button down/up events if the
-            // user is still holding ctrl when releasing the left mouse button
-            PlatformInput::MouseUp(
-                event @ MouseUpEvent {
-                    button: MouseButton::Left,
-                    modifiers: Modifiers { control: true, .. },
-                    ..
-                },
-            ) => {
-                *event = MouseUpEvent {
-                    button: MouseButton::Right,
-                    modifiers: Modifiers {
-                        control: false,
-                        ..event.modifiers
-                    },
-                    click_count: 1,
-                    ..*event
-                };
-            }
-
-            _ => {}
-        };
+        normalize_control_click(&mut event, &mut lock.left_mouse_down_control);
+        if let PlatformInput::MouseDown(event) = &mut event
+            && event.button == MouseButton::Left
+            && lock.first_mouse
+        {
+            event.first_mouse = true;
+            lock.first_mouse = false;
+        }
 
         match &event {
             PlatformInput::MouseDown(_) => {
@@ -4322,6 +4301,7 @@ extern "C" fn dragging_session_ended(
         let mut lock = window_state.lock();
         lock.synthetic_drag_counter += 1;
         lock.last_left_mouse_down_event = None;
+        lock.left_mouse_down_control = None;
     }
     send_file_drop_event(window_state, FileDropEvent::Ended);
 }
@@ -4639,6 +4619,86 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_click_uses_the_same_button_for_press_and_release() {
+        use gpui::MouseDownEvent;
+
+        for (down_control, up_control, expected_button) in [
+            (false, true, MouseButton::Left),
+            (true, false, MouseButton::Right),
+            (true, true, MouseButton::Right),
+        ] {
+            let mut left_mouse_down_control = None;
+            let mut down = PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: Default::default(),
+                modifiers: Modifiers {
+                    control: down_control,
+                    ..Default::default()
+                },
+                click_count: 2,
+                first_mouse: false,
+            });
+            normalize_control_click(&mut down, &mut left_mouse_down_control);
+            let PlatformInput::MouseDown(down) = down else {
+                panic!("ожидалось нажатие мыши");
+            };
+            assert_eq!(down.button, expected_button);
+            assert!(!down.modifiers.control);
+            assert_eq!(down.click_count, if down_control { 1 } else { 2 });
+
+            let mut right_up = PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Right,
+                position: Default::default(),
+                modifiers: Default::default(),
+                click_count: 2,
+            });
+            normalize_control_click(&mut right_up, &mut left_mouse_down_control);
+            assert_eq!(left_mouse_down_control, Some(down_control));
+
+            let mut left_up = PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: Default::default(),
+                modifiers: Modifiers {
+                    control: up_control,
+                    ..Default::default()
+                },
+                click_count: 2,
+            });
+            normalize_control_click(&mut left_up, &mut left_mouse_down_control);
+            let PlatformInput::MouseUp(up) = left_up else {
+                panic!("ожидалось отпускание мыши");
+            };
+            assert_eq!(up.button, expected_button);
+            assert_eq!(up.modifiers.control, up_control && !down_control);
+            assert_eq!(up.click_count, if down_control { 1 } else { 2 });
+            assert_eq!(left_mouse_down_control, None);
+        }
+    }
+
+    #[test]
+    fn unpaired_left_release_uses_current_control_modifier() {
+        let mut left_mouse_down_control = None;
+        let mut up = PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: Default::default(),
+            modifiers: Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            click_count: 1,
+        });
+        normalize_control_click(&mut up, &mut left_mouse_down_control);
+        assert!(matches!(
+            up,
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Right,
+                modifiers: Modifiers { control: false, .. },
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn ime_key_routing_queries_option_keys_only_outside_composition() {

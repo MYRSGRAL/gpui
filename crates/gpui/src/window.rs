@@ -11379,10 +11379,7 @@ mod tests {
                 MouseUpEvent {
                     position: point(px(20.), px(20.)),
                     button: MouseButton::Right,
-                    modifiers: crate::Modifiers {
-                        control: true,
-                        ..Default::default()
-                    },
+                    modifiers: Default::default(),
                     click_count: 1,
                 }
                 .to_platform_input(),
@@ -11392,6 +11389,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn left_release_with_control_completes_drag_while_right_is_held(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-with-control-and-held-right-button");
+        let drag = start_drag_with_preheld_buttons(cx, path.clone(), false, &[MouseButton::Right]);
+
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(crate::ModifiersChangedEvent {
+                    modifiers: crate::Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    capslock: Default::default(),
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: point(px(20.), px(20.)),
+                    button: MouseButton::Left,
+                    modifiers: crate::Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(drag.observed_drops.borrow().as_slice(), [path]);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
     }
 
     #[gpui::test]
