@@ -54,15 +54,12 @@ pub(crate) fn modifiers_from_xinput_info(modifier_info: xinput::ModifierInfo) ->
 }
 
 pub(crate) fn pressed_button_from_mask(button_mask: u32) -> Option<MouseButton> {
-    Some(if button_mask & 2 == 2 {
-        MouseButton::Left
-    } else if button_mask & 4 == 4 {
-        MouseButton::Middle
-    } else if button_mask & 8 == 8 {
-        MouseButton::Right
-    } else {
-        return None;
-    })
+    const BUTTON_BITS: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 8) | (1 << 9);
+    let detail = (button_mask & BUTTON_BITS).trailing_zeros();
+    match button_or_scroll_from_event_detail(detail) {
+        Some(ButtonOrScroll::Button(button)) => Some(button),
+        Some(ButtonOrScroll::Scroll(_)) | None => None,
+    }
 }
 
 pub(crate) fn get_valuator_axis_index(
@@ -125,6 +122,50 @@ fn keep_bits_upto(bits: u32, bit_index: u16) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pressed_button_from_mask_navigation_back() {
+        assert_eq!(
+            pressed_button_from_mask(1 << 8),
+            Some(MouseButton::Navigate(NavigationDirection::Back))
+        );
+        assert_eq!(
+            pressed_button_from_mask((1 << 4) | (1 << 8) | (1 << 9)),
+            Some(MouseButton::Navigate(NavigationDirection::Back))
+        );
+    }
+
+    #[test]
+    fn test_pressed_button_from_mask_navigation_forward() {
+        assert_eq!(
+            pressed_button_from_mask(1 << 9),
+            Some(MouseButton::Navigate(NavigationDirection::Forward))
+        );
+    }
+
+    #[test]
+    fn test_pressed_button_from_mask_keeps_primary_button_priority() {
+        let navigation_buttons = (1 << 8) | (1 << 9);
+        assert_eq!(
+            pressed_button_from_mask(navigation_buttons | (1 << 1) | (1 << 2) | (1 << 3)),
+            Some(MouseButton::Left)
+        );
+        assert_eq!(
+            pressed_button_from_mask(navigation_buttons | (1 << 2) | (1 << 3)),
+            Some(MouseButton::Middle)
+        );
+        assert_eq!(
+            pressed_button_from_mask(navigation_buttons | (1 << 3)),
+            Some(MouseButton::Right)
+        );
+    }
+
+    #[test]
+    fn test_pressed_button_from_mask_ignores_scroll_and_unknown_bits() {
+        assert_eq!(pressed_button_from_mask(0), None);
+        assert_eq!(pressed_button_from_mask(0b1111 << 4), None);
+        assert_eq!(pressed_button_from_mask((1 << 0) | (1 << 31)), None);
+    }
 
     #[test]
     fn test_get_valuator_axis_index() {
