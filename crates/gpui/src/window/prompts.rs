@@ -1,11 +1,11 @@
-use std::{ops::Deref, rc::Rc};
+use std::ops::Deref;
 
 use futures::channel::oneshot;
 
 use crate::{
-    AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
-    StatefulInteractiveElement, Styled, div, opaque_grey, white,
+    AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
+    StatefulInteractiveElement, Styled, Subscription, div, opaque_grey, white,
 };
 
 use super::Window;
@@ -37,58 +37,47 @@ impl PromptHandle {
         window: &mut Window,
         cx: &mut App,
     ) -> RenderablePromptHandle {
-        let mut sender = Some(self.sender);
         // A prompt that replaces another one returns focus to where the first one found it.
         let previous_focus = match &window.prompt {
-            Some(replaced) => replaced.previous_focus.clone(),
+            Some(replaced) => replaced.handle.previous_focus.clone(),
             None => window.focused(cx),
         };
-        let window_handle = window.window_handle();
-        // Один и тот же Entity может использоваться в нескольких диалогах.
-        let prompt_view = Rc::new(AnyView::from(view.clone()));
-        let response_view = Rc::downgrade(&prompt_view);
-        cx.subscribe(&view, move |_, e: &PromptResponse, cx| {
-            let Some(sender) = sender.take() else {
-                return;
-            };
-            sender.send(e.0).ok();
-
-            let Some(response_view) = response_view.upgrade() else {
-                return;
-            };
-            window_handle
-                .update(cx, |_, window, cx| {
-                    if window
-                        .prompt
-                        .as_ref()
-                        .is_some_and(|active| Rc::ptr_eq(&active.view, &response_view))
-                    {
-                        let previous_focus = window
-                            .prompt
-                            .take()
-                            .and_then(|prompt| prompt.previous_focus);
-                        if let Some(previous_focus) = previous_focus {
-                            window.focus(&previous_focus, cx);
-                        }
-                    }
-                })
-                .ok();
-        })
-        .detach();
-
         window.focus(&view.focus_handle(cx), cx);
 
         RenderablePromptHandle {
-            view: prompt_view,
+            view: Box::new(view),
             previous_focus,
+            sender: self.sender,
         }
     }
 }
 
 /// A prompt handle capable of being rendered in a window.
 pub struct RenderablePromptHandle {
-    pub(crate) view: Rc<AnyView>,
+    view: Box<dyn PromptViewHandle>,
     previous_focus: Option<FocusHandle>,
+    sender: oneshot::Sender<usize>,
+}
+
+impl RenderablePromptHandle {
+    pub(super) fn activate(self, window: AnyWindowHandle, cx: &mut App) -> ActivePrompt {
+        let response_subscription = self.view.subscribe_to_response(window, cx);
+        ActivePrompt {
+            handle: self,
+            _response_subscription: response_subscription,
+        }
+    }
+}
+
+pub(super) struct ActivePrompt {
+    handle: RenderablePromptHandle,
+    _response_subscription: Subscription,
+}
+
+impl ActivePrompt {
+    pub(super) fn any_view(&self) -> AnyView {
+        self.handle.view.any_view()
+    }
 }
 
 /// Use this function in conjunction with [App::set_prompt_builder] to force
@@ -206,6 +195,32 @@ impl EventEmitter<PromptResponse> for FallbackPromptRenderer {}
 impl Focusable for FallbackPromptRenderer {
     fn focus_handle(&self, _: &crate::App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+trait PromptViewHandle {
+    fn any_view(&self) -> AnyView;
+    fn subscribe_to_response(&self, window: AnyWindowHandle, cx: &mut App) -> Subscription;
+}
+
+impl<V: Prompt + Render> PromptViewHandle for Entity<V> {
+    fn any_view(&self) -> AnyView {
+        self.clone().into()
+    }
+
+    fn subscribe_to_response(&self, window_handle: AnyWindowHandle, cx: &mut App) -> Subscription {
+        cx.subscribe(self, move |_, response: &PromptResponse, cx| {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    if let Some(handle) = window.prompt.take().map(|prompt| prompt.handle) {
+                        handle.sender.send(response.0).ok();
+                        if let Some(previous_focus) = handle.previous_focus {
+                            window.focus(&previous_focus, cx);
+                        }
+                    }
+                })
+                .ok();
+        })
     }
 }
 
