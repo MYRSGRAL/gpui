@@ -1,4 +1,4 @@
-use std::ops::Deref;
+use std::{ops::Deref, rc::Rc};
 
 use futures::channel::oneshot;
 
@@ -44,28 +44,42 @@ impl PromptHandle {
             None => window.focused(cx),
         };
         let window_handle = window.window_handle();
-        cx.subscribe(&view, {
-            let previous_focus = previous_focus.clone();
-            move |_: Entity<V>, e: &PromptResponse, cx| {
-                if let Some(sender) = sender.take() {
-                    sender.send(e.0).ok();
-                    window_handle
-                        .update(cx, |_, window, cx| {
-                            window.prompt.take();
-                            if let Some(previous_focus) = &previous_focus {
-                                window.focus(previous_focus, cx);
-                            }
-                        })
-                        .ok();
-                }
-            }
+        // Один и тот же Entity может использоваться в нескольких диалогах.
+        let prompt_view = Rc::new(AnyView::from(view.clone()));
+        let response_view = Rc::downgrade(&prompt_view);
+        cx.subscribe(&view, move |_, e: &PromptResponse, cx| {
+            let Some(sender) = sender.take() else {
+                return;
+            };
+            sender.send(e.0).ok();
+
+            let Some(response_view) = response_view.upgrade() else {
+                return;
+            };
+            window_handle
+                .update(cx, |_, window, cx| {
+                    if window
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|active| Rc::ptr_eq(&active.view, &response_view))
+                    {
+                        let previous_focus = window
+                            .prompt
+                            .take()
+                            .and_then(|prompt| prompt.previous_focus);
+                        if let Some(previous_focus) = previous_focus {
+                            window.focus(&previous_focus, cx);
+                        }
+                    }
+                })
+                .ok();
         })
         .detach();
 
         window.focus(&view.focus_handle(cx), cx);
 
         RenderablePromptHandle {
-            view: Box::new(view),
+            view: prompt_view,
             previous_focus,
         }
     }
@@ -73,7 +87,7 @@ impl PromptHandle {
 
 /// A prompt handle capable of being rendered in a window.
 pub struct RenderablePromptHandle {
-    pub(crate) view: Box<dyn PromptViewHandle>,
+    pub(crate) view: Rc<AnyView>,
     previous_focus: Option<FocusHandle>,
 }
 
@@ -192,16 +206,6 @@ impl EventEmitter<PromptResponse> for FallbackPromptRenderer {}
 impl Focusable for FallbackPromptRenderer {
     fn focus_handle(&self, _: &crate::App) -> FocusHandle {
         self.focus.clone()
-    }
-}
-
-pub(crate) trait PromptViewHandle {
-    fn any_view(&self) -> AnyView;
-}
-
-impl<V: Prompt + Render> PromptViewHandle for Entity<V> {
-    fn any_view(&self) -> AnyView {
-        self.clone().into()
     }
 }
 

@@ -4296,7 +4296,7 @@ impl Window {
         let mut active_drag_element = None;
         let mut tooltip_element = None;
         if let Some(prompt) = self.prompt.take() {
-            let mut element = prompt.view.any_view().into_any_element();
+            let mut element = prompt.view.as_ref().clone().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
             self.layout_engine
                 .as_mut()
@@ -8977,6 +8977,7 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    use futures::channel::oneshot;
     use std::{
         cell::{Cell, RefCell},
         path::PathBuf,
@@ -10438,7 +10439,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn answering_a_replacement_prompt_restores_the_original_focus(cx: &mut TestAppContext) {
+    fn only_the_active_prompt_can_close_and_restore_focus(cx: &mut TestAppContext) {
         struct AnswerablePrompt(FocusHandle);
 
         impl crate::EventEmitter<crate::PromptResponse> for AnswerablePrompt {}
@@ -10465,19 +10466,56 @@ mod tests {
             });
         });
         let window = cx.add_window(|_, _| Empty);
-        let original_focus = window
+        let (original_focus, mut first_response, mut second_response) = window
             .update(cx, |_, window, cx| {
                 let original_focus = cx.focus_handle();
                 window.focus(&original_focus, cx);
-                drop(window.prompt(crate::PromptLevel::Info, "First", None, &["Ok"], cx));
-                drop(window.prompt(crate::PromptLevel::Info, "Second", None, &["Ok"], cx));
-                original_focus
+                let first = window.prompt(crate::PromptLevel::Info, "First", None, &["Ok"], cx);
+                let second =
+                    window.prompt(crate::PromptLevel::Info, "Second", None, &["Yes", "No"], cx);
+                (original_focus, first, second)
             })
             .unwrap();
 
+        let first = prompts.borrow()[0].clone();
         let second = prompts.borrow()[1].clone();
-        cx.update(|cx| second.update(cx, |_, cx| cx.emit(crate::PromptResponse(0))));
+        cx.update(|cx| first.update(cx, |_, cx| cx.emit(crate::PromptResponse(0))));
+        assert_eq!(first_response.try_recv(), Ok(Some(0)));
+        assert_eq!(second_response.try_recv(), Ok(None));
 
+        let other_focus = window
+            .update(cx, |_, window, cx| {
+                assert!(window.has_active_prompt());
+                assert_eq!(window.focused(cx), Some(second.read(cx).0.clone()));
+                let other_focus = cx.focus_handle();
+                window.focus(&other_focus, cx);
+                other_focus
+            })
+            .unwrap();
+
+        cx.update(|cx| second.update(cx, |_, cx| cx.emit(crate::PromptResponse(1))));
+        assert_eq!(second_response.try_recv(), Ok(Some(1)));
+
+        window
+            .update(cx, |_, window, cx| {
+                assert!(!window.has_active_prompt());
+                assert_eq!(window.focused(cx), Some(original_focus.clone()));
+            })
+            .unwrap();
+        drop(other_focus);
+
+        let mut canceled_response = window
+            .update(cx, |_, window, cx| {
+                let response = window.prompt(crate::PromptLevel::Info, "Third", None, &["Ok"], cx);
+                prompts.borrow_mut().clear();
+                drop(window.prompt(crate::PromptLevel::Info, "Fourth", None, &["Ok"], cx));
+                response
+            })
+            .unwrap();
+        assert_eq!(canceled_response.try_recv(), Err(oneshot::Canceled));
+
+        let fourth = prompts.borrow()[0].clone();
+        cx.update(|cx| fourth.update(cx, |_, cx| cx.emit(crate::PromptResponse(0))));
         window
             .update(cx, |_, window, cx| {
                 assert!(!window.has_active_prompt());
