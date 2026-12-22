@@ -1027,6 +1027,8 @@ mod test {
     struct FlipTestList {
         handle: Option<UniformListScrollHandle>,
         flip: bool,
+        count: usize,
+        height: Pixels,
         rows: Rc<RefCell<Vec<(usize, Pixels)>>>,
     }
 
@@ -1034,7 +1036,7 @@ mod test {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.rows.borrow_mut().clear();
             let rows = self.rows.clone();
-            let list = uniform_list("entries", 100, move |range, _, _| {
+            let list = uniform_list("entries", self.count, move |range, _, _| {
                 range
                     .map(|index| {
                         let rows = rows.clone();
@@ -1049,10 +1051,10 @@ mod test {
             })
             .y_flipped(self.flip)
             .w(px(100.))
-            .h(px(30.));
+            .h(self.height);
             match &self.handle {
                 Some(handle) => list.track_scroll(handle),
-                None => list.y_flipped(self.flip),
+                None => list,
             }
         }
     }
@@ -1064,6 +1066,8 @@ mod test {
         cx.add_window_view(|_, _| FlipTestList {
             handle: Some(handle.clone()),
             flip: true,
+            count: 100,
+            height: px(30.),
             rows: rows.clone(),
         });
         assert_eq!(*rows.borrow(), [(2, px(0.)), (1, px(10.)), (0, px(20.))]);
@@ -1078,6 +1082,8 @@ mod test {
         let (view, cx) = cx.add_window_view(|_, _| FlipTestList {
             handle: None,
             flip: true,
+            count: 100,
+            height: px(30.),
             rows: rows.clone(),
         });
         assert_eq!(*rows.borrow(), [(2, px(0.)), (1, px(10.)), (0, px(20.))]);
@@ -1102,6 +1108,47 @@ mod test {
             });
             cx.run_until_parked();
             assert_eq!(*rows.borrow(), expected);
+        }
+    }
+
+    #[gpui::test]
+    fn y_flipped_matches_tracked_layout_when_list_dimensions_change(cx: &mut TestAppContext) {
+        for handle in [None, Some(UniformListScrollHandle::new())] {
+            let tracked = handle.is_some();
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            let (view, cx) = cx.add_window_view(|_, _| FlipTestList {
+                handle,
+                flip: true,
+                count: 0,
+                height: px(30.),
+                rows: rows.clone(),
+            });
+            assert!(rows.borrow().is_empty());
+
+            for (flip, count, height, expected_indices) in [
+                (true, 100, 30., &[99, 98, 97][..]),
+                (false, 102, 40., &[97, 98, 99, 100]),
+                (true, 103, 30., &[101, 100, 99]),
+            ] {
+                rows.borrow_mut().clear();
+                view.update(cx, |view, cx| {
+                    view.flip = flip;
+                    view.count = count;
+                    view.height = px(height);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let expected_rows = expected_indices
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &index)| (index, px(10.) * slot))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    *rows.borrow(),
+                    expected_rows,
+                    "tracked={tracked}, flip={flip}, count={count}, height={height}"
+                );
+            }
         }
     }
 
