@@ -1286,10 +1286,8 @@ impl X11Client {
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
 
                 if state.composing && state.ximc.is_some() {
                     drop(state);
@@ -1364,10 +1362,8 @@ impl X11Client {
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_count = state.current_count;
@@ -1415,10 +1411,8 @@ impl X11Client {
                     };
                 }
                 let pressed_button = pressed_button_from_mask(event.button_mask[0]);
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
@@ -1458,10 +1452,8 @@ impl X11Client {
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.mouse_focused_window = None;
                 let pressed_button = pressed_button_from_mask(event.buttons[0]);
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
                 drop(state);
@@ -1502,10 +1494,8 @@ impl X11Client {
                 state.pinch_scale = 1.0;
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 drop(state);
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
@@ -1519,10 +1509,8 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 // scale is in FP16.16 format: divide by 65536 to get the float value
                 let new_absolute_scale = event.scale as f32 / 65536.0;
                 let previous_scale = state.pinch_scale;
@@ -1542,10 +1530,8 @@ impl X11Client {
                 state.pinch_scale = 1.0;
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
-                let position = point(
-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
-                );
+                let position =
+                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 drop(state);
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
                     position,
@@ -2293,6 +2279,14 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     window.set_visibility(visibility);
 }
 
+fn xinput_event_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32) -> Point<Pixels> {
+    const FP1616_DIVISOR: f32 = (1_u32 << 16) as f32;
+    point(
+        px(x as f32 / FP1616_DIVISOR / scale_factor),
+        px(y as f32 / FP1616_DIVISOR / scale_factor),
+    )
+}
+
 fn fp3232_to_f32(value: xinput::Fp3232) -> f32 {
     value.integral as f32 + value.frac as f32 / u32::MAX as f32
 }
@@ -2940,6 +2934,19 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xinput_event_position_keeps_double_click_at_distance_limit() {
+        let first = xinput_event_position(10 << 16, 10 << 16, 1.0);
+        let second = xinput_event_position(15 << 16, 10 << 16, 1.0);
+        assert!(is_within_click_distance(first, second));
+    }
+
+    #[test]
+    fn xinput_event_position_decodes_scaled_signed_fractions() {
+        let position = xinput_event_position(-(3 << 15), 5 << 15, 2.0);
+        assert_eq!(position, point(px(-0.75), px(1.25)));
+    }
 
     #[test]
     fn xdnd_enter_prefers_uri_list_for_inline_and_property_offers() {
