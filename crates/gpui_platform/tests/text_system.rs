@@ -811,6 +811,40 @@ fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn wrapped_hebrew_keeps_the_logical_start_on_the_first_row() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let font_size = px(16.);
+    let runs = |text: &str| {
+        [TextRun {
+            len: text.len(),
+            font: font("Noto Sans Hebrew"),
+            ..Default::default()
+        }]
+    };
+    let measure = |text: &'static str| system.layout_line(text, font_size, &runs(text), None).width;
+    let width = (measure("אאא") + measure("אאאא")) * 0.5;
+    let text = "אאאאא";
+    let lines = system.shape_text(text.into(), font_size, &runs(text), Some(width), None)?;
+    assert_eq!(lines.len(), 1);
+    let rows = lines[0]
+        .rows()
+        .map(|row| {
+            row.runs()
+                .flat_map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let letter = 'א'.len_utf8();
+    assert_eq!(
+        rows,
+        [vec![2 * letter, letter, 0], vec![4 * letter, 3 * letter]]
+    );
+    Ok(())
+}
+
 fn layout_with_script_fallbacks(
     text_system: &dyn PlatformTextSystem,
     text: &str,

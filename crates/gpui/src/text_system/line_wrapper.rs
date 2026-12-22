@@ -61,8 +61,12 @@ pub(super) struct WrapState<B> {
 
 impl<B: Copy + Ord> WrapState<B> {
     pub(super) fn new(start: B) -> Self {
+        Self::at((start, Pixels::ZERO))
+    }
+
+    pub(super) fn at(start: (B, Pixels)) -> Self {
         Self {
-            start: (start, Pixels::ZERO),
+            start,
             preferred: None,
         }
     }
