@@ -14,6 +14,9 @@ use smallvec::SmallVec;
 #[derive(Copy, Clone, Eq, PartialEq, Default)]
 pub struct KeymapVersion(usize);
 
+// Для коротких карт полный проход дешевле двух поисков и слияния результатов.
+const LINEAR_KEYMAP_LIMIT: usize = 16;
+
 /// A collection of key bindings for the user's application.
 #[derive(Default)]
 pub struct Keymap {
@@ -67,17 +70,8 @@ impl Keymap {
 
     /// Add more bindings to the keymap.
     pub fn add_bindings<T: IntoIterator<Item = KeyBinding>>(&mut self, bindings: T) {
+        let previous_len = self.bindings.len();
         for binding in bindings {
-            if let Some(first) = binding.keystrokes().first() {
-                // На Windows отображаемая клавиша может отличаться от используемой в should_match.
-                let key = &first.inner().key;
-                if let Some(indices) = self.binding_indices_by_first_key.get_mut(key) {
-                    indices.push(self.bindings.len());
-                } else {
-                    self.binding_indices_by_first_key
-                        .insert(key.clone(), vec![self.bindings.len()]);
-                }
-            }
             let action_id = binding.action().as_any().type_id();
             if is_no_action(&*binding.action) || is_unbind(&*binding.action) {
                 self.disabled_binding_indices.push(self.bindings.len());
@@ -88,6 +82,27 @@ impl Keymap {
                     .push(self.bindings.len());
             }
             self.bindings.push(binding);
+        }
+
+        if self.bindings.len() > LINEAR_KEYMAP_LIMIT {
+            let start = if previous_len <= LINEAR_KEYMAP_LIMIT {
+                0
+            } else {
+                previous_len
+            };
+            for ix in start..self.bindings.len() {
+                let Some(first) = self.bindings[ix].keystrokes().first() else {
+                    continue;
+                };
+                // На Windows отображаемая клавиша может отличаться от используемой в should_match.
+                let key = &first.inner().key;
+                if let Some(indices) = self.binding_indices_by_first_key.get_mut(key) {
+                    indices.push(ix);
+                } else {
+                    self.binding_indices_by_first_key
+                        .insert(key.clone(), vec![ix]);
+                }
+            }
         }
 
         self.version.0 += 1;
@@ -175,9 +190,10 @@ impl Keymap {
         &self,
         input: &[impl AsKeystroke],
     ) -> impl Iterator<Item = (usize, &KeyBinding)> {
-        let Some(first) = input.first().map(AsKeystroke::as_keystroke) else {
+        if self.bindings.len() <= LINEAR_KEYMAP_LIMIT || input.is_empty() {
             return Either::Left(self.bindings().enumerate().rev());
-        };
+        }
+        let first = input[0].as_keystroke();
         let indices = |key: &str| {
             self.binding_indices_by_first_key
                 .get(key)
@@ -1338,7 +1354,7 @@ mod tests {
 
     #[test]
     fn test_bindings_for_input_match_full_scan_for_physical_and_typed_keys() {
-        let keymap = Keymap::new(vec![
+        let mut keymap = Keymap::new(vec![
             KeyBinding::new("alt-s", ActionAlpha {}, None),
             KeyBinding::new("ß", ActionBeta {}, None),
             KeyBinding::new("alt-s", ActionGamma {}, None),
@@ -1347,6 +1363,10 @@ mod tests {
             KeyBinding::new("alt-s a", NoAction {}, Some("Null")),
             KeyBinding::new("ß", Unbind("test_only::ActionBeta".into()), Some("Unbound")),
         ]);
+        keymap.add_bindings(
+            (0..super::LINEAR_KEYMAP_LIMIT).map(|_| KeyBinding::new("f1", ActionAlpha {}, None)),
+        );
+        keymap.add_bindings([KeyBinding::new("ß", ActionDelta {}, None)]);
         let null = [KeyContext::parse("Null").unwrap()];
         let unbound = [KeyContext::parse("Unbound").unwrap()];
 
@@ -1368,6 +1388,9 @@ mod tests {
             KeyBinding::new("ß a", ActionBeta {}, None),
         ]);
         let old_input = [Keystroke::parse("alt-s->ß").unwrap()];
+        keymap.add_bindings(
+            (0..super::LINEAR_KEYMAP_LIMIT).map(|_| KeyBinding::new("f1", ActionAlpha {}, None)),
+        );
         assert_bindings_for_input_match_full_scan(&keymap, &old_input, &[]);
 
         keymap.clear();
@@ -1376,6 +1399,10 @@ mod tests {
 
         keymap.add_bindings([KeyBinding::new("x", ActionGamma {}, None)]);
         let new_input = [Keystroke::parse("x->x").unwrap()];
+        assert_bindings_for_input_match_full_scan(&keymap, &new_input, &[]);
+        keymap.add_bindings(
+            (0..super::LINEAR_KEYMAP_LIMIT).map(|_| KeyBinding::new("f1", ActionAlpha {}, None)),
+        );
         assert_bindings_for_input_match_full_scan(&keymap, &old_input, &[]);
         assert_bindings_for_input_match_full_scan(&keymap, &new_input, &[]);
         assert_bindings_for_input_match_full_scan(&keymap, &[], &[]);
