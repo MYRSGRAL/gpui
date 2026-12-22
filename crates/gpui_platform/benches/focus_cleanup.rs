@@ -1,6 +1,14 @@
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
-use gpui::{AppContext as _, BenchAppContext, Entity, EntityId, FocusHandle, WeakFocusHandle};
+use gpui::{
+    AppContext as _, BenchAppContext, Context, Element as _, Entity, EntityId, FocusHandle,
+    InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, ParentElement as _,
+    Render, Styled as _, WeakFocusHandle, Window, div, list, px, size,
+};
 
 const ENTITY_COUNT: usize = 10_000;
 
@@ -129,6 +137,75 @@ impl Drop for CompletedBatch {
     }
 }
 
+struct FocusableList {
+    state: ListState,
+    rows: Rc<Vec<FocusHandle>>,
+    outside: FocusHandle,
+    rendered_last: Rc<Cell<bool>>,
+}
+
+impl Render for FocusableList {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.rows.clone();
+        let rendered_last = self.rendered_last.clone();
+        rendered_last.set(false);
+        div().size_full().track_focus(&self.outside).child(
+            list(self.state.clone(), move |index, _, _| {
+                if index + 1 == rows.len() {
+                    rendered_last.set(true);
+                }
+                div().track_focus(&rows[index]).h(px(20.)).into_any()
+            })
+            .size_full(),
+        )
+    }
+}
+
+#[gpui::bench(inputs = [100usize, 1_000, 10_000], input_name = "rows", group = "ListFocus/outside")]
+fn scroll_with_outside_focus(count: &usize, cx: &mut BenchAppContext) {
+    scroll_focusable_list(*count, false, cx);
+}
+
+#[gpui::bench(inputs = [100usize, 1_000, 10_000], input_name = "rows", group = "ListFocus/offscreen")]
+fn scroll_with_offscreen_focus(count: &usize, cx: &mut BenchAppContext) {
+    scroll_focusable_list(*count, true, cx);
+}
+
+fn scroll_focusable_list(count: usize, focus_last: bool, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(320.), px(200.)));
+    let rendered_last = Rc::new(Cell::new(false));
+    let view = window.update(|window, cx| {
+        let rows = Rc::new((0..count).map(|_| cx.focus_handle()).collect::<Vec<_>>());
+        let outside = cx.focus_handle();
+        let state = ListState::new(0, ListAlignment::Top, px(0.)).with_uniform_item_height(px(20.));
+        state.splice_focusable(0..0, rows.iter().cloned().map(Some));
+        let focus = if focus_last {
+            &rows[count - 1]
+        } else {
+            &outside
+        };
+        window.focus(focus, cx);
+        window.replace_root(cx, |_, _| FocusableList {
+            state,
+            rows,
+            outside,
+            rendered_last: rendered_last.clone(),
+        })
+    });
+    cx.run_until_idle();
+    let mut top = 0;
+    cx.bench_renderer(view, |view, _, cx| {
+        top = 1 - top;
+        view.state.scroll_to(ListOffset {
+            item_ix: top,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    });
+    assert_eq!(rendered_last.get(), focus_last);
+}
+
 gpui::bench_group! {
     name = benches;
     config = criterion::Criterion::default()
@@ -136,6 +213,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3))
         .without_plots();
-    targets = no_drops, final_drops, final_drops_with_windows
+    targets = no_drops, final_drops, final_drops_with_windows, scroll_with_outside_focus, scroll_with_offscreen_focus
 }
 gpui::bench_main!(benches);

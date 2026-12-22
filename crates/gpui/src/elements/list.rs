@@ -9,8 +9,9 @@
 
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
-    Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, Overflow,
-    Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px, size,
+    Element, FocusHandle, FocusId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
+    size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -61,6 +62,7 @@ struct StateInner {
     last_layout_bounds: Option<Bounds<Pixels>>,
     last_padding: Option<Edges<Pixels>>,
     items: SumTree<ListItem>,
+    focused_item: RefCell<FocusedItem>,
     scroll_anchor: Option<ScrollAnchor>,
     alignment: ListAlignment,
     overdraw: Pixels,
@@ -74,6 +76,12 @@ struct StateInner {
     /// gave the items. Rows spliced in later and rows a width change forgets get it again,
     /// until a new hint replaces it or a reset without a height clears it.
     item_height_hint: Option<Pixels>,
+}
+
+#[derive(Default)]
+struct FocusedItem {
+    containers: Vec<FocusId>,
+    index: Option<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -316,6 +324,7 @@ impl ListState {
             last_layout_bounds: None,
             last_padding: None,
             items: Self::unmeasured_items(item_count, None),
+            focused_item: RefCell::default(),
             scroll_anchor: None,
             alignment,
             overdraw,
@@ -391,6 +400,7 @@ impl ListState {
         state.scrollbar_drag_start_height = None;
         state.item_height_hint = size_hint.map(|hint| hint.height);
         state.items = Self::unmeasured_items(count, size_hint);
+        state.focused_item.get_mut().containers.clear();
     }
 
     /// Remeasure all items while preserving proportional scroll position.
@@ -513,6 +523,7 @@ impl ListState {
             }
         });
         state.items = replace_item_range(&state.items, old_range.clone(), replacements);
+        state.focused_item.get_mut().containers.clear();
 
         if let Some(anchor) = state.scroll_anchor.as_mut() {
             if anchor.provisional && old_range.start <= anchor.position.item_ix {
@@ -1098,6 +1109,36 @@ impl StateInner {
         self.measuring_behavior = ListMeasuringBehavior::Measure(all_ready);
     }
 
+    fn focused_item_index(&self, window: &Window, cx: &App) -> Option<usize> {
+        if !self.items.summary().has_focus_handles {
+            return None;
+        }
+        let focused = window.focused(cx)?.id;
+        let mut cached = self.focused_item.borrow_mut();
+        // Родители фокуса могут меняться между кадрами, даже если сам фокус остался на месте.
+        if focused
+            .containers(window)
+            .eq(cached.containers.iter().copied())
+        {
+            return cached.index;
+        }
+
+        let mut cursor = self
+            .items
+            .filter::<_, Count>((), |summary| summary.has_focus_handles);
+        cursor.next();
+        while let Some(item) = cursor.item() {
+            if item.contains_focused(window, cx) {
+                break;
+            }
+            cursor.next();
+        }
+        cached.containers.clear();
+        cached.containers.extend(focused.containers(window));
+        cached.index = cursor.item().map(|_| cursor.start().0);
+        cached.index
+    }
+
     fn layout_items(
         &self,
         available_width: Option<Pixels>,
@@ -1308,24 +1349,15 @@ impl StateInner {
         // If none of the visible items are focused, check if an off-screen item is focused
         // and include it to be rendered after the visible items so keyboard interaction continues
         // to work for it.
-        if !rendered_focused_item {
-            let mut cursor = items.filter::<_, Count>((), |summary| summary.has_focus_handles);
-            cursor.next();
-            while let Some(item) = cursor.item() {
-                if item.contains_focused(window, cx) {
-                    let item_index = cursor.start().0;
-                    let mut element = render_item(cursor.start().0, window, cx);
-                    let size = element.layout_as_root(available_item_space, window, cx);
-                    item_layouts.push_back(ItemLayout {
-                        index: item_index,
-                        element,
-                        size,
-                        offscreen_focused: true,
-                    });
-                    break;
-                }
-                cursor.next();
-            }
+        if !rendered_focused_item && let Some(index) = self.focused_item_index(window, cx) {
+            let mut element = render_item(index, window, cx);
+            let size = element.layout_as_root(available_item_space, window, cx);
+            item_layouts.push_back(ItemLayout {
+                index,
+                element,
+                size,
+                offscreen_focused: true,
+            });
         }
 
         LayoutItemsResponse {
@@ -4283,6 +4315,90 @@ mod test {
             painted.borrow().iter().find(|(index, ..)| *index == 0),
             Some(&(0, px(100.), px(120.))),
         );
+    }
+
+    #[gpui::test]
+    fn test_offscreen_focused_item_follows_focus_and_list_changes(cx: &mut TestAppContext) {
+        struct FocusedRows {
+            state: ListState,
+            parents: [FocusHandle; 2],
+            child: FocusHandle,
+            include_first_parent: Rc<Cell<bool>>,
+            painted: Rc<RefCell<Vec<(usize, Pixels, Pixels)>>>,
+        }
+
+        impl Render for FocusedRows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted = self.painted.clone();
+                let focused_branch = div()
+                    .track_focus(&self.parents[1])
+                    .child(div().track_focus(&self.child));
+                let focused_branch = if self.include_first_parent.get() {
+                    div()
+                        .track_focus(&self.parents[0])
+                        .child(focused_branch)
+                        .into_any()
+                } else {
+                    focused_branch.into_any()
+                };
+                div().child(focused_branch).child(
+                    list(self.state.clone(), move |index, _, _| {
+                        painted_item(index, 20., &painted)
+                    })
+                    .w(px(100.))
+                    .h(px(60.)),
+                )
+            }
+        }
+
+        let (first_parent, second_parent, child) =
+            cx.update(|cx| (cx.focus_handle(), cx.focus_handle(), cx.focus_handle()));
+        let state = ListState::new(8, crate::ListAlignment::Top, px(0.));
+        state.splice_focusable(8..8, [Some(first_parent.clone()), Some(child.clone())]);
+
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let include_first_parent = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view(|_, _| FocusedRows {
+            state: state.clone(),
+            parents: [first_parent.clone(), second_parent.clone()],
+            child: child.clone(),
+            include_first_parent: include_first_parent.clone(),
+            painted: painted.clone(),
+        });
+        let draw_offscreen_rows = |cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            painted
+                .borrow()
+                .iter()
+                .filter_map(|&(index, top, _)| (top >= px(60.)).then_some(index))
+                .collect::<Vec<_>>()
+        };
+
+        cx.update(|window, cx| window.focus(&child, cx));
+        assert_eq!(draw_offscreen_rows(cx), [9]);
+        assert_eq!(draw_offscreen_rows(cx), [9]);
+
+        cx.update(|window, cx| window.focus(&first_parent, cx));
+        assert_eq!(draw_offscreen_rows(cx), [8]);
+        state.splice(7..7, 1);
+        assert_eq!(draw_offscreen_rows(cx), [9]);
+
+        cx.update(|window, cx| window.focus(&second_parent, cx));
+        assert!(draw_offscreen_rows(cx).is_empty());
+        state.splice_focusable(11..11, [Some(second_parent)]);
+        assert_eq!(draw_offscreen_rows(cx), [11]);
+
+        cx.update(|window, cx| window.focus(&child, cx));
+        assert_eq!(draw_offscreen_rows(cx), [10]);
+        include_first_parent.set(true);
+        // Поиск использует дерево предыдущего кадра. Строка 10 по-прежнему
+        // подходит, но новый предок даёт более раннюю строку 9.
+        draw_offscreen_rows(cx);
+        assert_eq!(draw_offscreen_rows(cx), [9]);
+
+        state.reset(12);
+        assert!(draw_offscreen_rows(cx).is_empty());
     }
 
     #[gpui::test]

@@ -508,6 +508,20 @@ impl DispatchTree {
             });
     }
 
+    /// В отличие от focus_path, учитываем все узлы с одним и тем же фокусом.
+    pub(crate) fn focus_containers(&self, child: FocusId) -> impl Iterator<Item = FocusId> + '_ {
+        let ancestors = self
+            .focusable_node_ids
+            .get(&child)
+            .into_iter()
+            .flatten()
+            .flat_map(|&node| {
+                std::iter::successors(self.node(node).parent, |&id| self.node(id).parent)
+                    .filter_map(|id| self.node(id).focus_id)
+            });
+        std::iter::once(child).chain(ancestors)
+    }
+
     pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool {
         if parent == child {
             return true;

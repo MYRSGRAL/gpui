@@ -53,6 +53,10 @@ pub struct FocusOutEvent {
 }
 
 impl FocusId {
+    pub(crate) fn containers(self, window: &Window) -> impl Iterator<Item = FocusId> + '_ {
+        window.rendered_frame.dispatch_tree.focus_containers(self)
+    }
+
     /// Obtains whether the element associated with this handle is currently focused.
     pub fn is_focused(&self, window: &Window) -> bool {
         window.focus == Some(*self)
