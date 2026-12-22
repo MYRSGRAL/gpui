@@ -1081,6 +1081,13 @@ impl StateInner {
             // Another gesture can arrive before the preceding row is measured.
             cursor.next();
             cursor.start().height - distance
+        } else if current.item_ix == self.items.summary().count
+            && current.offset_in_item == px(0.)
+            && !self.items.summary().has_unknown_height
+            && scroll_max > px(0.)
+            && delta > px(0.)
+        {
+            scroll_max
         } else {
             if self.scroll_anchor.is_some()
                 && cursor.item().is_none_or(|item| item.size_hint().is_none())
@@ -2968,6 +2975,23 @@ mod test {
         state.splice(0..0, 2);
         scroll(5., cx);
         assert_eq!(state.logical_scroll_top(), list_offset(6, 15.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_wheel_up_after_scroll_to_end_before_redraw(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+
+        state.scroll_to_end();
+        assert_eq!(state.logical_scroll_top(), list_offset(10, 0.));
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(20.))),
+            ..Default::default()
+        });
+
+        assert_eq!(state.logical_scroll_top(), list_offset(4, 0.));
     }
 
     #[gpui::test]
