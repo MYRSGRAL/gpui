@@ -18,10 +18,23 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
-/// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
-
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
+
+fn is_utf8_text(mime_type: &str) -> bool {
+    if mime_type == "UTF8_STRING" {
+        return true;
+    }
+
+    let Some((media_type, parameter)) = mime_type.split_once(';') else {
+        return false;
+    };
+    let parameter = parameter.trim_matches([' ', '\t']);
+    media_type
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("text/plain")
+        && (parameter.eq_ignore_ascii_case("charset=utf-8")
+            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
+}
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -103,11 +116,10 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|&allowed| allowed == mime_type)
-        })?;
+        let mime_type = self
+            .mime_types
+            .iter()
+            .find(|mime_type| is_utf8_text(mime_type))?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -424,6 +436,39 @@ mod tests {
         let (was_free, received) = reader.join().unwrap();
         assert!(was_free, "the event loop waited for the reader");
         assert!(received == bytes);
+    }
+
+    #[test]
+    fn request_utf8_text_with_the_offered_mime_type() {
+        struct Source(&'static str);
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                assert_eq!(mime_type, self.0);
+                File::from(fd.try_clone_to_owned().unwrap())
+                    .write_all("Привет\r\nмир".as_bytes())
+                    .unwrap();
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        for mime_type in [
+            "text/plain;charset=UTF-8",
+            "Text/Plain; Charset=\"utf-8\"",
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+        ] {
+            let mut offer = DataOffer::new(Source(mime_type));
+            offer.add_mime_type("text/plain;charset=iso-8859-1".into());
+            offer.add_mime_type("text/html;charset=utf-8".into());
+            offer.add_mime_type(mime_type.into());
+            assert_eq!(
+                offer.read_text(&connection),
+                Some(ClipboardItem::new_string("Привет\nмир".into())),
+                "{mime_type}"
+            );
+        }
     }
 
     #[test]
