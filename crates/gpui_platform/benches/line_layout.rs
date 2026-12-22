@@ -401,6 +401,40 @@ fn query(case: &Case, cx: &mut BenchAppContext) {
     window.update(|window, _| window.remove_window());
 }
 
+#[gpui::bench(inputs = [128usize, 1024, 8192], input_name = "styled_paragraphs", group = "LineLayout")]
+fn styled_paragraphs(count: &usize, cx: &mut BenchAppContext) {
+    let system = gpui_platform::current_text_system();
+    system
+        .add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
+            )),
+        ])
+        .unwrap();
+    let fonts = [
+        system.font_id(&font("IBM Plex Sans")).unwrap(),
+        system.font_id(&font("IBM Plex Sans").italic()).unwrap(),
+    ];
+    let paragraph = "word\u{2029}";
+    let text = paragraph.repeat(*count);
+    let runs = (0..*count)
+        .map(|i| gpui::FontRun {
+            font_id: fonts[i % 2],
+            len: paragraph.len(),
+        })
+        .collect::<Vec<_>>();
+    let layout = || system.layout_line(&text, px(16.), &runs);
+    let line = layout();
+    assert_eq!(line.len, text.len());
+    assert!(line.width > gpui::Pixels::ZERO);
+    cx.bench_iter(|_| {
+        black_box(layout());
+    });
+}
+
 // Bypass the window's glyph cache, as when measuring newly visible glyphs.
 #[gpui::bench(inputs = ["warm", "changing-size", "with-layout"], input_name = "bounds", group = "LineLayout")]
 fn glyph_bounds(case: &&str, cx: &mut BenchAppContext) {
@@ -497,6 +531,7 @@ gpui::bench_group!(
     selection,
     query,
     visual_caret,
+    styled_paragraphs,
     glyph_bounds
 );
 gpui::bench_main!(benches);

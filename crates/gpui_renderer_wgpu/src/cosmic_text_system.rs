@@ -17,7 +17,7 @@ use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{borrow::Cow, iter::Peekable, ops::Range, sync::Arc};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
@@ -1122,6 +1122,7 @@ impl CosmicTextSystemState {
             ..Default::default()
         };
         let mut paragraph_start = 0;
+        let mut font_runs = font_runs.iter().copied().peekable();
 
         for (separator_start, separator) in text
             .char_indices()
@@ -1132,14 +1133,14 @@ impl CosmicTextSystemState {
                 text,
                 paragraph_start..separator_start,
                 font_size,
-                font_runs,
+                &mut font_runs,
                 &mut layout,
             );
             self.shape_segment(
                 text,
                 separator_start..separator_end,
                 font_size,
-                font_runs,
+                &mut font_runs,
                 &mut layout,
             );
             paragraph_start = separator_end;
@@ -1149,7 +1150,7 @@ impl CosmicTextSystemState {
             text,
             paragraph_start..text.len(),
             font_size,
-            font_runs,
+            &mut font_runs,
             &mut layout,
         );
 
@@ -1161,14 +1162,14 @@ impl CosmicTextSystemState {
         text: &str,
         range: Range<usize>,
         font_size: Pixels,
-        font_runs: &[FontRun],
+        font_runs: &mut Peekable<impl Iterator<Item = FontRun>>,
         layout: &mut LineLayout,
     ) {
         if range.is_empty() {
             return;
         }
 
-        let segment_font_runs = clip_font_runs(font_runs, range.clone());
+        let segment_font_runs = take_font_runs(font_runs, range.len());
         let segment = self.layout_line_no_separators(
             &text[range.clone()],
             font_size,
@@ -1535,25 +1536,25 @@ fn contains_paragraph_separator(text: &str) -> bool {
     !text.is_ascii() && text.chars().any(is_paragraph_separator)
 }
 
-fn clip_font_runs(font_runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontRun; 4]> {
+fn take_font_runs(
+    runs: &mut Peekable<impl Iterator<Item = FontRun>>,
+    mut len: usize,
+) -> SmallVec<[FontRun; 4]> {
     let mut clipped = SmallVec::new();
-    let mut offs = 0;
-    for run in font_runs {
-        let run_start = offs;
-        offs += run.len;
-        if offs <= range.start {
-            continue;
-        }
-        if run_start >= range.end {
-            break;
-        }
-        let start = run_start.max(range.start);
-        let end = offs.min(range.end);
-        if start < end {
+    while len > 0
+        && let Some(run) = runs.peek_mut()
+    {
+        let taken = run.len.min(len);
+        if taken > 0 {
             clipped.push(FontRun {
-                len: end - start,
+                len: taken,
                 font_id: run.font_id,
             });
+            len -= taken;
+            run.len -= taken;
+        }
+        if run.len == 0 {
+            runs.next();
         }
     }
     clipped
@@ -2645,11 +2646,15 @@ mod tests {
     }
 
     #[test]
-    fn font_runs_are_clipped_to_segment() {
+    fn segments_share_font_runs_and_skip_empty_runs() {
         let runs = [
             FontRun {
                 len: 3,
                 font_id: fid(1),
+            },
+            FontRun {
+                len: 0,
+                font_id: fid(3),
             },
             FontRun {
                 len: 4,
@@ -2657,9 +2662,17 @@ mod tests {
             },
         ];
 
-        assert_eq!(clip_font_runs(&runs, 0..7).as_slice(), &runs);
+        let mut runs = runs.into_iter().peekable();
         assert_eq!(
-            clip_font_runs(&runs, 2..5).as_slice(),
+            take_font_runs(&mut runs, 2).as_slice(),
+            &[FontRun {
+                len: 2,
+                font_id: fid(1)
+            }]
+        );
+        assert!(take_font_runs(&mut runs, 0).is_empty());
+        assert_eq!(
+            take_font_runs(&mut runs, 3).as_slice(),
             &[
                 FontRun {
                     len: 1,
@@ -2672,13 +2685,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            clip_font_runs(&runs, 3..7).as_slice(),
+            take_font_runs(&mut runs, 3).as_slice(),
             &[FontRun {
-                len: 4,
+                len: 2,
                 font_id: fid(2)
             }]
         );
-        assert!(clip_font_runs(&runs, 5..5).is_empty());
+        assert!(take_font_runs(&mut runs, 1).is_empty());
     }
 
     #[test]
