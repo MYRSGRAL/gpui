@@ -66,10 +66,9 @@ impl Rgba {
         } else if other.a <= 0.0 {
             *self
         } else {
-            let background_alpha = self.a * (1.0 - other.a);
-            let alpha = background_alpha + other.a;
-            let background = background_alpha / alpha;
+            let alpha = other.a + self.a * (1.0 - other.a);
             let foreground = other.a / alpha;
+            let background = 1.0 - foreground;
             Rgba {
                 r: self.r * background + other.r * foreground,
                 g: self.g * background + other.g * foreground,
@@ -1138,6 +1137,12 @@ mod tests {
         let background = rgb(0xff0000).alpha(0.5);
         let foreground = rgb(0x00ffff).alpha(0.25);
         assert_rgba_close(background.blend(foreground), [0.6, 0.4, 0.4, 0.625]);
+    }
+
+    #[test]
+    fn test_rgba_blend_keeps_white_channels_in_range() {
+        let white = rgba(0xffffff01).blend(rgba(0xffffff24));
+        assert_eq!([white.r, white.g, white.b], [1.0; 3]);
     }
 
     #[test]
