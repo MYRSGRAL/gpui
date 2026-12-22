@@ -26,6 +26,10 @@ pub struct Keymap {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct BindingIndex(usize);
 
+fn binding_source_precedence(binding: &KeyBinding) -> u32 {
+    binding.meta.map_or(0, |meta| meta.0)
+}
+
 fn disabled_binding_matches_context(disabled_binding: &KeyBinding, binding: &KeyBinding) -> bool {
     match (
         &disabled_binding.context_predicate,
@@ -108,6 +112,7 @@ impl Keymap {
             if !binding.action().partial_eq(action) {
                 return None;
             }
+            let source_precedence = binding_source_precedence(binding);
 
             for disabled_ix in &self.disabled_binding_indices {
                 if disabled_ix > ix {
@@ -117,7 +122,9 @@ impl Keymap {
                     }
 
                     if is_no_action(&*disabled_binding.action) {
-                        if disabled_binding_matches_context(disabled_binding, binding) {
+                        if binding_source_precedence(disabled_binding) <= source_precedence
+                            && disabled_binding_matches_context(disabled_binding, binding)
+                        {
                             return None;
                         }
                     } else if is_unbind(&*disabled_binding.action)
@@ -241,7 +248,7 @@ impl Keymap {
         let mut no_action_meta: Option<u32> = None;
 
         for (_, ix, binding) in matched_bindings {
-            let meta = binding.meta.map_or(0, |meta| meta.0);
+            let meta = binding_source_precedence(binding);
             if is_no_action(&*binding.action) {
                 no_action_meta = Some(no_action_meta.map_or(meta, |existing| existing.min(meta)));
                 continue;
@@ -275,7 +282,11 @@ impl Keymap {
                 continue;
             }
             if is_no_action(&*binding.action) {
-                pending.retain(|pending_binding| pending_binding.keystrokes != binding.keystrokes);
+                let disabled_source_precedence = binding_source_precedence(binding);
+                pending.retain(|pending_binding| {
+                    pending_binding.keystrokes != binding.keystrokes
+                        || binding_source_precedence(pending_binding) < disabled_source_precedence
+                });
                 continue;
             }
             if is_unbind(&*binding.action) {
@@ -897,6 +908,51 @@ mod tests {
     }
 
     #[test]
+    fn test_bindings_for_action_respects_no_action_source_precedence() {
+        let action = ActionAlpha {};
+        let input = [Keystroke::parse("x").unwrap()];
+        let context = [KeyContext::parse("editor").unwrap()];
+
+        for (binding_meta, disabled_meta, expected_count) in [
+            (None, None, 0),
+            (Some(1), None, 0),
+            (Some(1), Some(1), 0),
+            (None, Some(1), 1),
+            (Some(1), Some(2), 1),
+        ] {
+            let mut binding = KeyBinding::new("x", ActionAlpha {}, None);
+            if let Some(meta) = binding_meta {
+                binding.set_meta(KeyBindingMetaIndex(meta));
+            }
+            let mut disabled = KeyBinding::new("x", NoAction {}, None);
+            if let Some(meta) = disabled_meta {
+                disabled.set_meta(KeyBindingMetaIndex(meta));
+            }
+            let keymap = Keymap::new(vec![binding, disabled]);
+
+            let (dispatched, pending) = keymap.bindings_for_input(&input, &context);
+            assert!(!pending);
+            assert_eq!(dispatched.len(), expected_count);
+            assert!(
+                dispatched
+                    .iter()
+                    .all(|binding| binding.action().partial_eq(&action))
+            );
+            assert_eq!(
+                keymap
+                    .bindings_for_action_in_context(&action, &context)
+                    .count(),
+                dispatched.len(),
+                "binding source {binding_meta:?}, NoAction source {disabled_meta:?}"
+            );
+            assert_eq!(
+                keymap.bindings_for_action(&action).count(),
+                dispatched.len()
+            );
+        }
+    }
+
+    #[test]
     fn test_targeted_unbind_ignores_target_context() {
         let bindings = [
             KeyBinding::new("tab", ActionAlpha {}, Some("Editor")),
@@ -1059,6 +1115,44 @@ mod tests {
             describe_bindings(&bindings),
             vec![("ctrl-k a".to_string(), "test_only::ActionBeta")]
         );
+    }
+
+    #[test]
+    fn test_pending_chord_respects_no_action_source_precedence() {
+        let action = ActionAlpha {};
+        let input = [
+            Keystroke::parse("ctrl-k").unwrap(),
+            Keystroke::parse("a").unwrap(),
+        ];
+        let prefix = &input[..1];
+        let context = [KeyContext::parse("Editor").unwrap()];
+
+        for (disabled_meta, enabled) in [(0, false), (1, false), (2, true)] {
+            let keymap = Keymap::new(vec![
+                KeyBinding::new("ctrl-k a", ActionAlpha {}, Some("Editor"))
+                    .with_meta(KeyBindingMetaIndex(1)),
+                KeyBinding::new("ctrl-k a", NoAction {}, Some("Editor"))
+                    .with_meta(KeyBindingMetaIndex(disabled_meta)),
+            ]);
+            let expected = usize::from(enabled);
+            let (dispatched, _) = keymap.bindings_for_input(&input, &context);
+            assert_eq!(dispatched.len(), expected);
+            assert_eq!(
+                keymap
+                    .bindings_for_action_in_context(&action, &context)
+                    .count(),
+                expected
+            );
+            assert_eq!(
+                keymap
+                    .possible_next_bindings_for_input(prefix, &context)
+                    .len(),
+                expected
+            );
+            let (prefix_bindings, pending) = keymap.bindings_for_input(prefix, &context);
+            assert!(prefix_bindings.is_empty());
+            assert_eq!(pending, enabled, "NoAction source {disabled_meta}");
+        }
     }
 
     #[test]
