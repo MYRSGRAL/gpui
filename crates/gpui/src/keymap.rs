@@ -449,6 +449,66 @@ mod tests {
     }
 
     #[test]
+    fn test_repeated_ancestor_with_negated_child() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([KeyBinding::new(
+            "ctrl-a",
+            ActionAlpha,
+            Some("Pane > (Toolbar && !Editor)"),
+        )]);
+        let input = [Keystroke::parse("ctrl-a").unwrap()];
+
+        let contexts = ["Workspace", "Pane", "Editor", "Pane", "Toolbar"]
+            .map(|context| KeyContext::parse(context).unwrap());
+        let (bindings, pending) = keymap.bindings_for_input(&input, &contexts);
+        assert!(!pending);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action.partial_eq(&ActionAlpha));
+
+        let contexts = ["Workspace", "Pane", "Pane", "Toolbar", "Editor"]
+            .map(|context| KeyContext::parse(context).unwrap());
+        let (bindings, pending) = keymap.bindings_for_input(&input, &contexts);
+        assert!(!pending);
+        assert!(bindings.is_empty());
+    }
+
+    #[test]
+    fn test_repeated_ancestor_in_positive_chain() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([KeyBinding::new(
+            "ctrl-a",
+            ActionAlpha,
+            Some("Pane > (Pane > Toolbar)"),
+        )]);
+        let input = [Keystroke::parse("ctrl-a").unwrap()];
+        let contexts = ["Workspace", "Pane", "Editor", "Pane", "Toolbar"]
+            .map(|context| KeyContext::parse(context).unwrap());
+
+        let (bindings, pending) = keymap.bindings_for_input(&input, &contexts);
+        assert!(!pending);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action.partial_eq(&ActionAlpha));
+    }
+
+    #[test]
+    fn test_repeated_ancestor_matches_middle_candidate() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([KeyBinding::new(
+            "ctrl-a",
+            ActionAlpha,
+            Some("Pane > ((Pane > Toolbar) && !Editor)"),
+        )]);
+        let input = [Keystroke::parse("ctrl-a").unwrap()];
+        let contexts = ["Pane", "Editor", "Pane", "Pane", "Toolbar"]
+            .map(|context| KeyContext::parse(context).unwrap());
+
+        let (bindings, pending) = keymap.bindings_for_input(&input, &contexts);
+        assert!(!pending);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].action.partial_eq(&ActionAlpha));
+    }
+
+    #[test]
     fn test_keymap_disabled() {
         let bindings = [
             KeyBinding::new("ctrl-a", ActionAlpha {}, Some("editor")),
