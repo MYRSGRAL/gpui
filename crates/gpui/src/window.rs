@@ -1354,7 +1354,7 @@ pub struct Window {
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
-    prompt: Option<ActivePrompt>,
+    prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
@@ -4296,7 +4296,7 @@ impl Window {
         let mut active_drag_element = None;
         let mut tooltip_element = None;
         if let Some(prompt) = self.prompt.take() {
-            let mut element = prompt.any_view().into_any_element();
+            let mut element = prompt.view.as_ref().clone().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
             self.layout_engine
                 .as_mut()
@@ -7686,8 +7686,7 @@ impl Window {
         let (sender, receiver) = oneshot::channel();
         let handle = PromptHandle::new(sender);
         let handle = (prompt_builder)(level, message, detail, answers, handle, self, cx);
-        let prompt = handle.activate(self.handle, cx);
-        drop(self.prompt.replace(prompt));
+        drop(self.prompt.replace(handle));
         receiver
     }
 
@@ -10582,6 +10581,29 @@ mod tests {
             replacement.borrow_mut().as_mut().unwrap().try_recv(),
             Ok(Some(1))
         );
+        assert!(
+            !window
+                .update(cx, |_, window, _| window.has_active_prompt())
+                .unwrap()
+        );
+    }
+
+    #[gpui::test]
+    fn a_prompt_can_respond_before_its_builder_returns(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        let mut response = window
+            .update(cx, |_, window, cx| {
+                cx.set_prompt_builder(|_, _, _, _, handle, window, cx| {
+                    let view = cx.new(|cx| AnswerablePrompt(cx.focus_handle()));
+                    let handle = handle.with_view(view.clone(), window, cx);
+                    view.update(cx, |_, cx| cx.emit(crate::PromptResponse(0)));
+                    handle
+                });
+                window.prompt(crate::PromptLevel::Info, "Prompt", None, &["Ok"], cx)
+            })
+            .unwrap();
+
+        assert_eq!(response.try_recv(), Ok(Some(0)));
         assert!(
             !window
                 .update(cx, |_, window, _| window.has_active_prompt())
