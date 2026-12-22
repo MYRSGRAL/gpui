@@ -288,7 +288,7 @@ impl LineWrapper {
 
                     width += self.width_for_grapheme(grapheme);
 
-                    if width.floor() > truncate_width {
+                    if width > truncate_width {
                         return Some(0..truncate_ix);
                     }
                 }
@@ -301,7 +301,7 @@ impl LineWrapper {
 
                     width += self.width_for_grapheme(grapheme);
 
-                    if width.floor() > truncate_width {
+                    if width > truncate_width {
                         return Some(trim_truncation_end(&line[..truncate_ix]).len()..line.len());
                     }
                 }

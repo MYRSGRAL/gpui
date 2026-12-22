@@ -1631,6 +1631,35 @@ mod tests {
     }
 
     #[crate::test]
+    fn text_layout_truncates_fractional_overflow(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for (overflow, truncated, multiline) in [
+            (TextOverflow::Truncate("…".into()), "a…", "a…\nd"),
+            (TextOverflow::TruncateStart("…".into()), "…c", "…c\nd"),
+        ] {
+            for (source, width, expected) in [
+                ("abc", 31., truncated),
+                ("abc\nd", 31., multiline),
+                ("abc", 31.5, "abc"),
+                ("abc", 32., "abc"),
+            ] {
+                let text = StyledText::new(source);
+                let layout = text.layout().clone();
+                window.draw(point(px(0.), px(0.)), size(px(width), px(60.)), |_, _| {
+                    div()
+                        .w_full()
+                        .text_size(px(17.5))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_overflow(overflow.clone())
+                        .child(text)
+                });
+                assert_eq!(layout.text(), expected, "{source:?} at {width}px");
+            }
+        }
+    }
+
+    #[crate::test]
     fn text_layout_truncates_each_hard_line_on_its_own(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         for (text, expected) in [
