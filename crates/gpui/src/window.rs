@@ -1215,6 +1215,9 @@ impl WindowGlyphCache {
         text_system: &WindowTextSystem,
         sprite_atlas: &dyn PlatformAtlas,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        if mask.is_empty() {
+            return Ok(None);
+        }
         let entry = match self.entries.get_mut(&params) {
             Some(entry) => entry,
             None => {
@@ -10153,12 +10156,33 @@ mod tests {
                 .resolve_glyph(params, origin, mask, &text_system, &atlas)
                 .unwrap()
         };
+        let check_empty_masks = |cache: &mut super::WindowGlyphCache| {
+            for (width, height) in [(0., 1.), (1., 0.), (0., 0.)] {
+                let empty = Bounds::new(
+                    point(ScaledPixels(2.), ScaledPixels(3.)),
+                    size(ScaledPixels(width), ScaledPixels(height)),
+                );
+                let glyph = cache
+                    .resolve_glyph(
+                        visible_glyph.clone(),
+                        Point::default(),
+                        empty,
+                        &text_system,
+                        &atlas,
+                    )
+                    .unwrap();
+                assert!(glyph.is_none(), "{empty:?}");
+            }
+        };
+        check_empty_masks(&mut cache);
+        assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 0);
         let outside = point(ScaledPixels(20.), ScaledPixels(0.));
         assert!(resolve(&mut cache, visible_glyph.clone(), outside).is_none());
         assert_eq!(atlas.lookup_calls.get(), 0);
         assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 0);
         let origin = Point::default();
         let (bounds, tile) = resolve(&mut cache, visible_glyph.clone(), origin).unwrap();
+        check_empty_masks(&mut cache);
         assert!(resolve(&mut cache, visible_glyph.clone(), outside).is_none());
         for _ in 0..4 {
             assert_eq!(
