@@ -68,6 +68,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "keymap"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "randomized_element_tree"
 harness = false
 required-features = ["bench-support"]
