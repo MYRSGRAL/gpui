@@ -1112,11 +1112,14 @@ impl<'a> VisualRow<'a> {
         }
         let mut first_index = None;
         let mut last_index = self.layout.len;
+        let mut last_x = Pixels::ZERO;
         for run in &self.layout.runs {
             let Some(first) = run.glyphs.first() else {
                 continue;
             };
             if first.index > last_index
+                || first.position.x < last_x
+                || run.glyphs.position_order == GlyphPositionOrder::Unordered
                 || !matches!(
                     run.glyphs.order,
                     GlyphIndexOrder::Descending | GlyphIndexOrder::Constant
@@ -1125,9 +1128,12 @@ impl<'a> VisualRow<'a> {
                 return None;
             }
             first_index.get_or_insert(first.index);
-            last_index = run.glyphs.last()?.index;
+            let last = run.glyphs.last()?;
+            last_index = last.index;
+            last_x = last.position.x;
         }
-        (last_index < first_index?).then_some((self.layout.len, last_index))
+        (last_index < first_index? && last_x <= self.layout.width)
+            .then_some((self.layout.len, last_index))
     }
 
     /// Returns the row's actual advance, independent of the wrapping constraint.
@@ -3882,6 +3888,34 @@ mod tests {
             assert_eq!(bounds.origin.x, px(x));
         }
         assert!(placed.caret_bounds(9, WrapAffinity::Upstream).is_none());
+    }
+
+    #[test]
+    fn rtl_carets_keep_existing_lookup_for_unordered_positions() {
+        for split in [false, true] {
+            let mut line = make_layout(vec![glyph_at(0., 4), glyph_at(20., 2), glyph_at(12., 0)]);
+            line.len = 6;
+            line.width = px(30.);
+            if split {
+                line.runs[0].glyphs =
+                    ShapedGlyphs::from_vec(vec![glyph_at(0., 4), glyph_at(20., 2)]);
+                line.runs.push(ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: ShapedGlyphs::from_vec(vec![glyph_at(12., 0)]),
+                });
+            }
+            let layout = WrappedLineLayout {
+                unwrapped_layout: Arc::new(line),
+                ..Default::default()
+            };
+            let placed = layout.placed(px(16.), TextAlign::Left, px(30.));
+            let caret = placed
+                .caret_bounds(2, WrapAffinity::Upstream)
+                .unwrap()
+                .origin;
+            assert_eq!(caret.x, px(20.));
+            assert_eq!(placed.closest_index_for_position(caret), Ok(2));
+        }
     }
 
     #[test]
