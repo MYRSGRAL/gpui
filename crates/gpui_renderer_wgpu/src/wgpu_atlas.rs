@@ -95,6 +95,7 @@ struct WgpuAtlasTextures {
     image_strip: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
     strip_bytes: Vec<u8>,
     pending_upload_bytes: usize,
+    pending_upload_padding_bytes: usize,
     /// Textures released while writes were queued, which may still be allocated.
     released_texture_bytes: usize,
     live_packed_bytes: usize,
@@ -133,6 +134,7 @@ impl WgpuAtlas {
             image_strip: None,
             strip_bytes: Vec::new(),
             pending_upload_bytes: 0,
+            pending_upload_padding_bytes: 0,
             released_texture_bytes: 0,
             live_packed_bytes: 0,
             live_dedicated_bytes: 0,
@@ -470,8 +472,13 @@ impl AtlasBackend for WgpuAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
-                if self.image_strip.is_some_and(|(target, _)| target == id) {
+                if let Some((target, bounds)) = self.image_strip
+                    && target == id
+                {
                     self.pending_upload_bytes -= self.strip_bytes.len();
+                    self.pending_upload_padding_bytes = self
+                        .pending_upload_padding_bytes
+                        .saturating_sub(texture.upload_padding_bytes(bounds.size));
                     self.image_strip = None;
                     self.strip_bytes.clear();
                 }
@@ -684,6 +691,7 @@ impl WgpuAtlasTextures {
         let Some(texture) = self.storage.get(id) else {
             return;
         };
+        let padding_bytes = texture.upload_padding_bytes(bounds.size);
         let can_batch = texture.is_image
             && !texture.dedicated
             && bytes.len() <= MAX_IMAGE_UPLOAD_BYTES / 2
@@ -713,6 +721,9 @@ impl WgpuAtlasTextures {
         }
         self.tiles_changed = true;
         self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(bytes.len());
+        self.pending_upload_padding_bytes = self
+            .pending_upload_padding_bytes
+            .saturating_add(padding_bytes);
         self.submit_past_limit();
     }
 
@@ -756,6 +767,7 @@ impl WgpuAtlasTextures {
     fn submit_past_limit(&mut self) {
         let held = self
             .pending_upload_bytes
+            .saturating_add(self.pending_upload_padding_bytes)
             .saturating_add(self.released_texture_bytes);
         if held >= MAX_STAGED_UPLOAD_BYTES {
             self.flush_image_strip();
@@ -768,6 +780,7 @@ impl WgpuAtlasTextures {
         self.image_strip = None;
         self.strip_bytes.clear();
         self.pending_upload_bytes = 0;
+        self.pending_upload_padding_bytes = 0;
         self.released_texture_bytes = 0;
     }
 }
@@ -860,6 +873,15 @@ impl WgpuAtlasTexture {
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm => 4,
             _ => 4,
         }
+    }
+
+    fn upload_padding_bytes(&self, size: Size<DevicePixels>) -> usize {
+        // wgpu выравнивает строки во временном буфере, а шаг выравнивания
+        // очереди зависит от бэкенда и недоступен через публичный API.
+        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let row_bytes = (size.width.0 as usize).saturating_mul(self.bytes_per_pixel() as usize);
+        let padding_per_row = (alignment - row_bytes % alignment) % alignment;
+        padding_per_row.saturating_mul(size.height.0 as usize)
     }
 
     fn decrement_ref_count(&mut self) {
@@ -1599,6 +1621,58 @@ mod tests {
                 .get_or_insert_with(key.clone(), &mut || Ok(Some((size, Cow::Borrowed(&bytes)))))?;
             atlas.remove(&key);
             assert!(atlas.memory_stats().pending_upload_bytes < MAX_STAGED_UPLOAD_BYTES);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_tile_uploads_account_for_row_padding() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        // Высота 512 допускает склейку в полосу, высота 1024 требует отдельной загрузки.
+        for height in [512, 1024] {
+            let atlas = WgpuAtlas::new(
+                device.clone(),
+                queue.clone(),
+                wgpu::TextureFormat::Bgra8Unorm,
+            );
+            let size = Size {
+                width: DevicePixels(1),
+                height: DevicePixels(height),
+            };
+            let bytes = vec![0u8; height as usize * 4];
+            let padded_tile_bytes = height as usize * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+            let tiles_per_submit = MAX_STAGED_UPLOAD_BYTES / padded_tile_bytes;
+
+            if !is_dedicated_size(size) {
+                // Отменённая полоса не должна приближать отправку следующей партии.
+                let key = AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(0),
+                    frame_index: 0,
+                });
+                atlas
+                    .get_or_insert_with(key.clone(), &mut || {
+                        Ok(Some((size, Cow::Borrowed(&bytes))))
+                    })?
+                    .context("missing pending strip")?;
+                atlas.remove(&key);
+            }
+
+            for image in 0..=tiles_per_submit {
+                let key = AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(image),
+                    frame_index: 0,
+                });
+                atlas
+                    .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&bytes)))))?
+                    .context("narrow tile should be allocated")?;
+                let pending_tiles = (image + 1) % tiles_per_submit;
+                assert_eq!(
+                    atlas.memory_stats().pending_upload_bytes,
+                    pending_tiles * bytes.len(),
+                    "after uploading {} tiles of height {height}",
+                    image + 1,
+                );
+            }
         }
         Ok(())
     }
