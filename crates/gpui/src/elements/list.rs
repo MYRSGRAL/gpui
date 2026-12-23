@@ -9,10 +9,10 @@
 
 use crate::window::ClipBounds;
 use crate::{
-    Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, DispatchPhase, Display, Edges,
-    Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, Overflow,
-    Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Visibility, Window, point,
-    px, size,
+    Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Display,
+    Edges, Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Visibility, Window,
+    point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -230,7 +230,7 @@ struct ListLayout {
 struct ListViewport {
     bounds: Bounds<Pixels>,
     padding: Edges<Pixels>,
-    content_clip: Option<ClipBounds>,
+    border_clip: Option<ClipBounds>,
 }
 
 struct ItemLayout {
@@ -1482,7 +1482,7 @@ impl StateInner {
         let ListViewport {
             bounds,
             padding,
-            content_clip,
+            border_clip,
         } = *viewport;
         let item_width = bounds.size.width - padding.along(Axis::Horizontal);
         window.transact(|window| {
@@ -1524,8 +1524,10 @@ impl StateInner {
                         // The last visible row can end above the bottom padding.
                         item_origin.y = item_origin.y.max(bounds.bottom());
                     }
-                    window.with_content_clip(content_clip, |window| {
-                        item.element.prepaint_at(item_origin, window, cx);
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        window.with_content_clip(border_clip, |window| {
+                            item.element.prepaint_at(item_origin, window, cx);
+                        });
                     });
 
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
@@ -1772,12 +1774,14 @@ impl Element for List {
 
         // Список всегда ограничивает область отрисовки строк, в том числе при overflow: visible.
         style.overflow.y = Overflow::Scroll;
-        let content_clip = window.overflow_clip(bounds, &style);
+        let content_clip = window
+            .overflow_clip(bounds, &style)
+            .map(|clip| clip.intersect(bounds.into()));
         let padding = window.element_padding() + style.border_widths.to_pixels(window.rem_size());
         let viewport = ListViewport {
             bounds,
             padding,
-            content_clip,
+            border_clip: content_clip.filter(|clip| *clip != ClipBounds::from(bounds)),
         };
 
         // If the width of the list or the list content insets have changed,

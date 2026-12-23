@@ -1,8 +1,7 @@
-use super::ClipBounds;
 use crate::window::frame_records::FrameRecordId;
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, EntityId, GlobalElementId, Pixels, Size, TextStyle,
-    Window,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels, Size,
+    TextStyle, Window,
 };
 use gpui_util::collections::FxHashSet;
 
@@ -16,7 +15,8 @@ struct ViewRecording {
 #[derive(PartialEq)]
 struct ViewCacheKey {
     bounds: Bounds<Pixels>,
-    content_clip: ClipBounds,
+    content_mask: ContentMask<Pixels>,
+    content_clip_end: Option<crate::Point<Pixels>>,
     text_style: TextStyle,
     image_cache_id: Option<EntityId>,
     rem_size: Pixels,
@@ -45,7 +45,8 @@ impl Window {
             window.with_element_state_mut::<ViewRecording, _>(global_id.unwrap(), |slot, window| {
                 let cache_key = ViewCacheKey {
                     bounds,
-                    content_clip: window.content_clip(),
+                    content_mask: window.content_mask(),
+                    content_clip_end: window.content_clip_end,
                     text_style: window.text_style(),
                     image_cache_id: window
                         .image_cache_stack

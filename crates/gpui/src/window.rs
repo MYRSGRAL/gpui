@@ -1366,6 +1366,8 @@ pub struct Window {
     /// This is used by `with_rem_size` to allow rendering an element tree with
     /// a given rem size.
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
+    /// Дальний край текущей маски до преобразования в origin и size.
+    content_clip_end: Option<Point<Pixels>>,
     viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
     prepaint_layout_id: Option<LayoutId>,
@@ -1376,7 +1378,7 @@ pub struct Window {
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
     pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
-    content_mask_stack: Vec<ClipBounds>,
+    content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -1403,8 +1405,6 @@ pub struct Window {
     pub(crate) pointer_left: bool,
     /// Buttons whose press this window has received and whose release it has not.
     pub(crate) pressed_buttons: FxHashSet<MouseButton>,
-    /// Меняется при отпускании кнопки или деактивации окна и завершает активные стили.
-    pub(crate) mouse_press_generation: u64,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2418,10 +2418,6 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
-                        if !active {
-                            window.mouse_press_generation =
-                                window.mouse_press_generation.wrapping_add(1);
-                        }
                         #[cfg(target_os = "macos")]
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
@@ -2584,6 +2580,7 @@ impl Window {
             drawn_text_rendering_mode: cx.text_rendering_mode.get(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
+            content_clip_end: None,
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             prepaint_layout_id: None,
@@ -2615,7 +2612,6 @@ impl Window {
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
             pressed_buttons: FxHashSet::default(),
-            mouse_press_generation: 0,
             modifiers,
             capslock,
             scale_factor,
@@ -4995,7 +4991,8 @@ impl Window {
         self.invalidator.debug_assert_paint_or_prepaint();
         if let Some(clip) = clip {
             let clip = clip.intersect(self.content_clip());
-            self.content_mask_stack.push(clip);
+            let previous_end = self.content_clip_end.replace(clip.max);
+            self.content_mask_stack.push(clip.content_mask());
             let record_group = self.invalidator.is_paint()
                 && self.rendered_frame.records.is_at_root()
                 && self.rendered_frame.scene.composite_recording();
@@ -5010,6 +5007,7 @@ impl Window {
                 self.rendered_frame.scene.pop_composite_group();
             }
             self.content_mask_stack.pop();
+            self.content_clip_end = previous_end;
             result
         } else {
             f(self)
@@ -5143,15 +5141,21 @@ impl Window {
 
     /// Obtain the current content mask. This method should only be called during element drawing.
     pub fn content_mask(&self) -> ContentMask<Pixels> {
-        self.content_clip().content_mask()
-    }
-
-    pub(crate) fn content_clip(&self) -> ClipBounds {
         self.invalidator.debug_assert_paint_or_prepaint();
         self.content_mask_stack
             .last()
             .copied()
-            .unwrap_or_else(|| ClipBounds::new(Point::default(), Point::from(self.viewport_size)))
+            .unwrap_or_else(|| ContentMask {
+                bounds: Bounds::new(Point::default(), self.viewport_size),
+            })
+    }
+
+    pub(crate) fn content_clip(&self) -> ClipBounds {
+        let bounds = self.content_mask().bounds;
+        let end = self
+            .content_clip_end
+            .unwrap_or_else(|| bounds.bottom_right());
+        ClipBounds::new(bounds.origin, end)
     }
 
     /// Provide elements in the called function with a new namespace in which their identifiers must be unique.
@@ -6987,9 +6991,6 @@ impl Window {
             | PlatformInput::ModifiersChanged(_) => false,
         };
 
-        if matches!(&event, PlatformInput::MouseUp(_)) {
-            self.mouse_press_generation = self.mouse_press_generation.wrapping_add(1);
-        }
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -8386,11 +8387,10 @@ impl Window {
                         click_count: 1,
                     });
                     let pointer_position = self.mouse_position;
-                    let pointer_left = self.pointer_left;
                     self.dispatch_event(mouse_down, cx);
                     self.dispatch_event(mouse_up, cx);
+                    // The pointer has not moved, so the node must not stay hovered.
                     self.mouse_position = pointer_position;
-                    self.pointer_left = pointer_left;
                     self.mouse_hit_test = self.rendered_frame.hit_test(pointer_position);
                     self.reset_cursor_style(cx);
                 }
@@ -11635,51 +11635,32 @@ mod tests {
             move |_, _| ButtonView { clicks, hovered }
         });
         cx.simulate_accessibility_activation();
-        let inside_button = point(px(10.), px(10.));
-        for (pointer, exits_window) in [(point(px(200.), px(200.)), false), (inside_button, true)] {
-            cx.simulate_mouse_move(pointer, None, crate::Modifiers::default());
-            if exits_window {
-                cx.update(|window, cx| {
-                    window.draw(cx).clear(cx);
-                    assert!(hovered.get());
-                });
-                cx.simulate_event(crate::MouseExitEvent {
-                    position: pointer,
-                    ..Default::default()
-                });
-            }
+        let pointer = point(px(200.), px(200.));
+        cx.simulate_mouse_move(pointer, None, crate::Modifiers::default());
 
-            cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                assert!(!hovered.get());
-                let update = window.last_a11y_tree_update().unwrap();
-                let (target_node, target_tree) = update
-                    .nodes
-                    .iter()
-                    .find(|(_, node)| node.role() == accesskit::Role::Button)
-                    .map(|(id, _)| (*id, update.tree_id))
-                    .unwrap();
-                window.handle_a11y_action(
-                    accesskit::ActionRequest {
-                        action: accesskit::Action::Click,
-                        target_tree,
-                        target_node,
-                        data: None,
-                    },
-                    cx,
-                );
-                assert_eq!(clicks.replace(0), 1);
-
-                window.draw(cx).clear(cx);
-                assert!(!hovered.get(), "the button looks hovered");
-                assert_eq!(window.mouse_position(), pointer);
-            });
-        }
-
-        cx.simulate_mouse_move(inside_button, None, crate::Modifiers::default());
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            assert!(hovered.get());
+            let update = window.last_a11y_tree_update().unwrap();
+            let (target_node, target_tree) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Button)
+                .map(|(id, _)| (*id, update.tree_id))
+                .unwrap();
+            window.handle_a11y_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree,
+                    target_node,
+                    data: None,
+                },
+                cx,
+            );
+            assert_eq!(clicks.get(), 1);
+
+            window.draw(cx).clear(cx);
+            assert!(!hovered.get(), "the button looks hovered");
+            assert_eq!(window.mouse_position(), pointer);
         });
     }
 
@@ -13347,16 +13328,24 @@ mod tests {
                     let right = ContentMask {
                         bounds: Bounds::from_corners(Point::default(), point(px(15.17), px(50.))),
                     };
+                    let outer = window.content_clip();
                     window.with_content_mask(Some(left), |window| {
+                        let parent = window.content_clip();
                         window.with_content_clip(border_clip, |window| {
+                            let inside_border = window.content_clip();
                             window.with_content_mask(Some(right), |window| {
                                 let mask = window.snapped_content_mask();
                                 assert_eq!(mask.bounds.left(), ScaledPixels(7.));
                                 assert_eq!(mask.bounds.right(), ScaledPixels(19.));
                                 window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
                             });
+                            assert_eq!(window.content_clip(), inside_border);
+                            assert!(window.content_clip().contains(point(px(15.18), px(20.))));
                         });
+                        assert_eq!(window.content_clip(), parent);
+                        assert!(window.content_clip().contains(point(px(75.), px(20.))));
                     });
+                    assert_eq!(window.content_clip(), outer);
                 },
                 |_, _, _, _| {},
             )
@@ -13580,10 +13569,12 @@ mod tests {
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
-                    window.content_mask_stack.push(super::ClipBounds::new(
-                        point(px(-1000.), px(-1000.)),
-                        point(px(1000.), px(1000.)),
-                    ));
+                    window.content_mask_stack.push(ContentMask {
+                        bounds: Bounds::from_corners(
+                            point(px(-1000.), px(-1000.)),
+                            point(px(1000.), px(1000.)),
+                        ),
+                    });
                     paint(window);
                     window.content_mask_stack.pop();
                 },
