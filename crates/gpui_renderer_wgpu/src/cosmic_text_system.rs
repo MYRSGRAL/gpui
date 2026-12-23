@@ -1590,6 +1590,7 @@ fn mark_right_to_left_spans(text: &str, covered_len: usize, attrs_list: &mut Att
     let is_isolated = has_override || covered_len < text.len();
     let levels = shaped_levels(&bidi);
     let mut marked = Vec::new();
+    let mut spans = attrs_list.spans_iter().peekable();
     let mut end = 0;
     for run in levels.chunk_by(|a, b| a.is_rtl() == b.is_rtl()) {
         let start = end;
@@ -1603,15 +1604,25 @@ fn mark_right_to_left_spans(text: &str, covered_len: usize, attrs_list: &mut Att
             continue;
         }
 
-        for (span, attrs) in attrs_list.spans_iter() {
+        // Оба набора диапазонов упорядочены по смещению в тексте. Один шрифт
+        // может покрывать несколько RTL-фрагментов, разделённых LTR-текстом.
+        while let Some(&(span, attrs)) = spans.peek() {
+            if span.start >= end {
+                break;
+            }
             let range = span.start.max(start)..span.end.min(end);
             if !range.is_empty() {
                 let mut attrs = attrs.clone();
                 attrs.metadata = span_metadata(span_font_id(attrs.metadata), true);
                 marked.push((range, attrs));
             }
+            if span.end > end {
+                break;
+            }
+            spans.next();
         }
     }
+    drop(spans);
     for (range, attrs) in marked {
         attrs_list.add_span(range, &attrs.as_attrs());
     }
@@ -2548,6 +2559,47 @@ mod tests {
         layout_text(&system, "\u{05d0}")?;
         assert_eq!(receiver.try_recv()?.grapheme(), "\u{05d0}");
         Ok(())
+    }
+
+    #[test]
+    fn rtl_span_marking_preserves_fonts_across_direction_changes() {
+        let text = "a א-ב c א-ב d";
+        let first = fid(7);
+        let second = fid(9);
+        let font_boundary = "a א-".len();
+        let mut attrs_list = AttrsList::new(&Attrs::new());
+        attrs_list.add_span(
+            0..font_boundary,
+            &Attrs::new().metadata(span_metadata(first, false)),
+        );
+        attrs_list.add_span(
+            font_boundary..text.len(),
+            &Attrs::new().metadata(span_metadata(second, false)),
+        );
+
+        assert!(!mark_right_to_left_spans(text, text.len(), &mut attrs_list));
+
+        let mut start = 0;
+        for (fragment, font_id, right_to_left) in [
+            ("a ", first, false),
+            ("א-", first, true),
+            ("ב", second, true),
+            (" c ", second, false),
+            ("א-ב", second, true),
+            (" d", second, false),
+        ] {
+            let end = start + fragment.len();
+            assert_eq!(&text[start..end], fragment);
+            for byte in start..end {
+                assert_eq!(
+                    attrs_list.get_span(byte).metadata,
+                    span_metadata(font_id, right_to_left),
+                    "Байт {byte} во фрагменте {fragment:?}",
+                );
+            }
+            start = end;
+        }
+        assert_eq!(start, text.len());
     }
 
     #[test]

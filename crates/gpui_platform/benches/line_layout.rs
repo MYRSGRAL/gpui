@@ -403,9 +403,7 @@ fn query(case: &Case, cx: &mut BenchAppContext) {
     window.update(|window, _| window.remove_window());
 }
 
-#[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts"], input_name = "styled_line", group = "LineLayout")]
-fn styled_line(case: &&str, cx: &mut BenchAppContext) {
-    let system = gpui_platform::current_text_system();
+fn styled_fonts(system: &dyn gpui::PlatformTextSystem) -> [gpui::FontId; 2] {
     system
         .add_fonts(vec![
             std::borrow::Cow::Borrowed(include_bytes!(
@@ -416,8 +414,16 @@ fn styled_line(case: &&str, cx: &mut BenchAppContext) {
             )),
         ])
         .unwrap();
-    let regular = system.font_id(&font("IBM Plex Sans")).unwrap();
-    let italic = system.font_id(&font("IBM Plex Sans").italic()).unwrap();
+    [
+        system.font_id(&font("IBM Plex Sans")).unwrap(),
+        system.font_id(&font("IBM Plex Sans").italic()).unwrap(),
+    ]
+}
+
+#[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts"], input_name = "styled_line", group = "LineLayout")]
+fn styled_line(case: &&str, cx: &mut BenchAppContext) {
+    let system = gpui_platform::current_text_system();
+    let [regular, italic] = styled_fonts(system.as_ref());
     let (span, count) = match *case {
         "single" => ("abcdefgh", 1),
         "short" => ("abcdefgh", 8),
@@ -449,20 +455,7 @@ fn styled_line(case: &&str, cx: &mut BenchAppContext) {
 #[gpui::bench(inputs = [128usize, 1024, 8192], input_name = "styled_paragraphs", group = "LineLayout")]
 fn styled_paragraphs(count: &usize, cx: &mut BenchAppContext) {
     let system = gpui_platform::current_text_system();
-    system
-        .add_fonts(vec![
-            std::borrow::Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
-            )),
-            std::borrow::Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
-            )),
-        ])
-        .unwrap();
-    let fonts = [
-        system.font_id(&font("IBM Plex Sans")).unwrap(),
-        system.font_id(&font("IBM Plex Sans").italic()).unwrap(),
-    ];
+    let fonts = styled_fonts(system.as_ref());
     let paragraph = "word\u{2029}";
     let text = paragraph.repeat(*count);
     let runs = (0..*count)
@@ -475,6 +468,75 @@ fn styled_paragraphs(count: &usize, cx: &mut BenchAppContext) {
     let line = layout();
     assert_eq!(line.len, text.len());
     assert!(line.width > gpui::Pixels::ZERO);
+    cx.bench_iter(|_| {
+        black_box(layout());
+    });
+}
+
+enum BidiCase {
+    Mixed(usize),
+    Rtl(usize),
+    Ascii(usize),
+}
+
+impl fmt::Display for BidiCase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Mixed(count) => write!(f, "mixed-{count}"),
+            Self::Rtl(count) => write!(f, "rtl-{count}"),
+            Self::Ascii(count) => write!(f, "ascii-{count}"),
+        }
+    }
+}
+
+#[gpui::bench(
+    inputs = [
+        BidiCase::Mixed(64),
+        BidiCase::Mixed(512),
+        BidiCase::Mixed(2048),
+        BidiCase::Mixed(8192),
+        BidiCase::Rtl(2048),
+        BidiCase::Ascii(2048),
+    ],
+    input_name = "layout",
+    group = "StyledBidi"
+)]
+fn styled_bidi(case: &BidiCase, cx: &mut BenchAppContext) {
+    let (unit, count) = match *case {
+        // Дефис внутри RTL-фрагмента заставляет перебрать атрибуты шрифтов.
+        BidiCase::Mixed(count) => ("a א-ב ", count),
+        BidiCase::Rtl(count) => ("אבגדהו", count),
+        BidiCase::Ascii(count) => ("a cat ", count),
+    };
+    let system = gpui_platform::current_text_system();
+    let fonts = styled_fonts(system.as_ref());
+    assert_ne!(fonts[0], fonts[1]);
+    let text = unit.repeat(count);
+    let runs = (0..count)
+        .map(|i| gpui::FontRun {
+            font_id: fonts[i % 2],
+            len: unit.len(),
+        })
+        .collect::<Vec<_>>();
+    let layout = || system.layout_line(&text, px(16.), &runs);
+
+    let line = layout();
+    assert_eq!(line.len, text.len());
+    assert!(line.width > gpui::Pixels::ZERO);
+    let visible_glyphs = line
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter())
+        .filter(|glyph| {
+            assert!(glyph.index < text.len() && text.is_char_boundary(glyph.index));
+            text.as_bytes()[glyph.index] != b' '
+        })
+        .count();
+    assert_eq!(
+        visible_glyphs,
+        count * unit.chars().filter(|&ch| ch != ' ').count()
+    );
+
     cx.bench_iter(|_| {
         black_box(layout());
     });
@@ -578,6 +640,7 @@ gpui::bench_group!(
     visual_caret,
     styled_line,
     styled_paragraphs,
+    styled_bidi,
     glyph_bounds
 );
 gpui::bench_main!(benches);
