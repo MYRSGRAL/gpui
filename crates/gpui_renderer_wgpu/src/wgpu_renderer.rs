@@ -4484,6 +4484,9 @@ impl WgpuHeadlessRenderer {
 }
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+mod headless_readback;
+
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     fn render_scene_to_image(
         &mut self,
@@ -4491,7 +4494,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
         size: Size<DevicePixels>,
     ) -> anyhow::Result<gpui::BgraImage> {
         self.render(scene, size, false)?;
-        self.read_image()
+        self.read_image_with_limit(self.core.resources.device.limits().max_buffer_size)
     }
 
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
