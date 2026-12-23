@@ -92,7 +92,18 @@ impl Element for ContainerQuery {
             return None;
         }
         let render = self.render.take()?;
-        let content_bounds = window.element_content_bounds();
+        let mut content_bounds = window.element_content_bounds();
+        if style
+            .border_color
+            .is_some_and(|color| !color.is_transparent())
+            && style.border_widths.any(|width| !width.is_zero())
+        {
+            // Отдельное округление рамки при отрисовке может сдвинуть её внутренний край.
+            let inside_border = bounds.extend(window.element_border().map(|width| -*width));
+            if !content_bounds.is_contained_within(&inside_border) {
+                content_bounds = window.pixel_snap_bounds(content_bounds.intersect(&inside_border));
+            }
+        }
         let clip = window.overflow_clip(bounds, style);
         let invisible = style.visibility == Visibility::Hidden;
         window.with_invisible_contents(invisible, |window| {
@@ -291,6 +302,56 @@ mod tests {
                 Some(expected),
                 "scale factor {scale_factor}",
             );
+        }
+    }
+
+    #[gpui::test]
+    fn query_contents_stay_inside_the_painted_border(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.));
+        for clip_contents in [false, true] {
+            let queried_size = Rc::new(Cell::new(None));
+            cx.draw(point(px(10.), px(0.)), size(px(128.), px(128.)), |_, _| {
+                let queried_size = queried_size.clone();
+                div().flex().size_full().child(
+                    container_query(move |size, _, _| {
+                        queried_size.set(Some(size));
+                        div().w(px(1.)).h_full().bg(black())
+                    })
+                    .size(px(50.))
+                    .relative()
+                    .left(relative(-3. / 256.))
+                    .border_2()
+                    .border_color(red())
+                    .when(clip_contents, Styled::overflow_hidden),
+                )
+            });
+
+            cx.update(|window, _| {
+                let quads = &window.rendered_frame.scene.quads;
+                let marker = quads
+                    .iter()
+                    .find(|quad| quad.background == black().into())
+                    .expect("expected the content marker");
+                let left_border = quads
+                    .iter()
+                    .find(|quad| {
+                        let strip = quad.content_mask.bounds;
+                        quad.background == red().into()
+                            && strip.origin.x == ScaledPixels(9.)
+                            && strip.size.width == ScaledPixels(2.)
+                    })
+                    .expect("expected the left border");
+                assert_eq!(
+                    marker.bounds.origin.x,
+                    left_border.content_mask.bounds.right(),
+                    "overflow hidden: {clip_contents}",
+                );
+                if clip_contents {
+                    assert!(marker.content_mask.bounds.contains(&marker.bounds.origin));
+                }
+            });
+            assert_eq!(queried_size.get(), Some(size(px(45.), px(46.))));
         }
     }
 
