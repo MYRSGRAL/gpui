@@ -4699,6 +4699,13 @@ impl ChildBounds {
     }
 }
 
+fn allows_programmatic_scroll(overflow: Overflow) -> bool {
+    match overflow {
+        Overflow::Scroll | Overflow::Hidden => true,
+        Overflow::Visible | Overflow::Clip => false,
+    }
+}
+
 impl ScrollHandleState {
     /// The bounds without the border, which covers the children under it.
     fn inner_bounds(&self) -> Bounds<Pixels> {
@@ -4710,17 +4717,20 @@ impl ScrollHandleState {
 
     fn logical_position(&self, edge: ViewportEdge) -> (usize, Pixels) {
         let viewport = edge.position(&self.bounds);
-        let offset = self.offset.borrow().y;
+        let offset = *self.offset.borrow();
         match &self.child_bounds {
             ChildBounds::Explicit(children) => {
-                let inner = self.inner_bounds();
-                let top = ViewportEdge::Top.position(&inner) - offset;
-                let bottom = ViewportEdge::Bottom.position(&inner) - offset;
+                let inner = self.inner_bounds().map(PrecisePixels::from) - offset;
                 // Hidden and absolutely positioned children can be out of order.
                 let is_visible = |child: &Bounds<Pixels>| {
-                    !child.size.height.is_zero()
-                        && ViewportEdge::Bottom.position(child) > top
-                        && ViewportEdge::Top.position(child) < bottom
+                    let child = child.map(PrecisePixels::from);
+                    if allows_programmatic_scroll(self.overflow.x) {
+                        inner.intersects(&child)
+                    } else {
+                        child.size.height > PrecisePixels::ZERO
+                            && child.bottom() > inner.top()
+                            && child.top() < inner.bottom()
+                    }
                 };
                 let index = match edge {
                     ViewportEdge::Top => children.iter().position(is_visible),
@@ -4729,11 +4739,11 @@ impl ScrollHandleState {
                 let Some(index) = index else {
                     return (0, Pixels::ZERO);
                 };
-                let distance = Pixels::from(edge.position(&children[index]) + offset - viewport);
+                let distance = Pixels::from(edge.position(&children[index]) + offset.y - viewport);
                 (index, distance)
             }
             ChildBounds::Uniform(children) => {
-                let rows = children.visible_rows(offset);
+                let rows = children.visible_rows(offset.y);
                 if rows.is_empty() {
                     return (0, Pixels::ZERO);
                 }
@@ -4741,7 +4751,7 @@ impl ScrollHandleState {
                     ViewportEdge::Top => (rows.start, rows.start),
                     ViewportEdge::Bottom => (rows.end - 1, rows.end),
                 };
-                let y = PrecisePixels::from(children.first.size.height) * boundary + offset;
+                let y = PrecisePixels::from(children.first.size.height) * boundary + offset.y;
                 let distance =
                     Pixels::from(PrecisePixels::from(children.first.top()) - viewport + y);
                 (children.flip_index(row), distance)
@@ -4898,12 +4908,9 @@ impl ScrollHandle {
                 let mut scroll_offset = state.offset.borrow_mut();
                 let viewport = state.inner_bounds().map(PrecisePixels::from);
 
-                // A hidden overflow ignores the wheel, but code can still scroll it.
-                let scrolls = |overflow| matches!(overflow, Overflow::Scroll | Overflow::Hidden);
-
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
-                        if scrolls(state.overflow.y) {
+                        if allows_programmatic_scroll(state.overflow.y) {
                             let child_height = bounds.size.height;
                             // A child that already fills the viewport stays where it is.
                             if bounds.top() + scroll_offset.y <= viewport.top()
@@ -4925,7 +4932,7 @@ impl ScrollHandle {
                     }
                 }
 
-                if scrolls(state.overflow.x) {
+                if allows_programmatic_scroll(state.overflow.x) {
                     let child_width = bounds.size.width;
                     if bounds.left() + scroll_offset.x <= viewport.left()
                         && bounds.right() + scroll_offset.x >= viewport.right()
@@ -7958,6 +7965,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn scroll_handle_skips_columns_outside_the_viewport(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        for (x, first, last) in [(-70., 1, 3), (-80., 2, 3), (-160., 4, 5)] {
+            handle.set_offset(point(px(x), px(0.)));
+            cx.draw(point(px(17.), px(9.)), size(px(88.), px(48.)), |_, cx| {
+                let strip = div()
+                    .id("strip")
+                    .size_full()
+                    .flex()
+                    .border(px(4.))
+                    .border_color(crate::red())
+                    .overflow_x_scroll()
+                    .track_scroll(&handle)
+                    .children((0..6).map(|_| div().flex_none().size(px(40.))));
+                ScrollView::wrap(strip, cx)
+            });
+            assert_eq!(handle.offset(), point(px(x), px(0.)));
+            assert_eq!((handle.top_item(), handle.bottom_item()), (first, last));
+            assert_eq!(handle.logical_scroll_top(), (first, px(4.)));
+            assert_eq!(handle.logical_scroll_bottom(), (last, px(-4.)));
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_handle_checks_both_axes_when_scrolled_diagonally(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        handle.set_offset(point(px(-40.), px(-20.)));
+        cx.draw(Point::default(), size(px(40.), px(40.)), |_, cx| {
+            let grid = div()
+                .id("grid")
+                .size_full()
+                .overflow_scroll()
+                .track_scroll(&handle)
+                .children((0..9).map(|i| {
+                    div()
+                        .absolute()
+                        .left(px((i % 3) as f32 * 40.))
+                        .top(px((i / 3) as f32 * 40.))
+                        .size(px(40.))
+                }));
+            ScrollView::wrap(grid, cx)
+        });
+        assert_eq!(handle.offset(), point(px(-40.), px(-20.)));
+        assert_eq!(handle.logical_scroll_top(), (1, px(-20.)));
+        assert_eq!(handle.logical_scroll_bottom(), (4, px(20.)));
+    }
+
+    #[gpui::test]
     fn scroll_handle_ignores_collapsed_rows_inside_gaps(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let column = ScrollColumn {
@@ -8054,6 +8111,7 @@ mod tests {
             ScrollView::wrap(strip, cx)
         });
         assert_eq!(handle.offset().x, px(-100.));
+        assert_eq!((handle.top_item(), handle.bottom_item()), (2, 4));
     }
 
     #[gpui::test]
