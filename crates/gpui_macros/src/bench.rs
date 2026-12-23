@@ -291,7 +291,7 @@ fn parse_sample_size(literal: LitInt) -> syn::Result<usize> {
     if value < MIN_SAMPLE_SIZE {
         return Err(syn::Error::new(
             literal.span(),
-            format!("#[gpui::bench] `sample_size` должен быть не меньше {MIN_SAMPLE_SIZE}"),
+            format!("#[gpui::bench] `sample_size` must be at least {MIN_SAMPLE_SIZE}"),
         ));
     }
     Ok(value)
@@ -322,7 +322,7 @@ mod tests {
             let error = parse_sample_size(literal).expect_err(input);
             assert_eq!(
                 error.to_string(),
-                "#[gpui::bench] `sample_size` должен быть не меньше 10",
+                "#[gpui::bench] `sample_size` must be at least 10",
                 "sample_size = {input}",
             );
         }
