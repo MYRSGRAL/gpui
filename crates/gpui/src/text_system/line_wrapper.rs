@@ -371,7 +371,7 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
-        let (text, runs, _) = self.truncate_line_with_cut_start(
+        let (text, runs, _) = self.truncate_line_with_end_cut(
             line,
             truncate_width,
             truncation_affix,
@@ -381,7 +381,7 @@ impl LineWrapper {
         (text, runs)
     }
 
-    pub(crate) fn truncate_line_with_cut_start<'a>(
+    pub(crate) fn truncate_line_with_end_cut<'a>(
         &mut self,
         line: SharedString,
         truncate_width: Pixels,
@@ -397,16 +397,17 @@ impl LineWrapper {
                 &line[..removed.start],
                 &line[removed.end..],
             ));
-            let cut_start = removed.start;
+            let end_cut = (truncate_from == TruncateFrom::End && !truncation_affix.is_empty())
+                .then_some(removed.start);
             let runs = truncate_runs(runs, removed, truncation_affix, truncate_from);
-            (result, Cow::Owned(runs), Some(cut_start))
+            (result, Cow::Owned(runs), end_cut)
         } else {
             (line, Cow::Borrowed(runs), None)
         }
     }
 
     /// Обрезает каждую строку из `lines`, ширина которой превышает `truncate_width`.
-    /// Возвращает диапазоны обрезки от конца исходного текста к началу.
+    /// Возвращает также диапазоны обрезки с конца, в порядке от конца `text` к началу.
     pub(crate) fn truncate_hard_lines<'a>(
         &mut self,
         text: &str,
@@ -422,7 +423,7 @@ impl LineWrapper {
     ) {
         let mut result = String::from(text);
         let mut runs = Cow::Borrowed(runs);
-        let mut cuts = SmallVec::new();
+        let mut end_cuts = SmallVec::new();
         let mut line_end = text.len();
         // Go backwards so that the offsets of the earlier lines stay valid.
         for line in lines.iter().rev() {
@@ -436,7 +437,9 @@ impl LineWrapper {
                 )
             {
                 let removed = line_start + removed.start..line_start + removed.end;
-                cuts.push(removed.clone());
+                if truncate_from == TruncateFrom::End {
+                    end_cuts.push(removed.clone());
+                }
                 result.replace_range(removed.clone(), truncation_affix);
                 runs = Cow::Owned(truncate_runs(
                     &runs,
@@ -447,7 +450,7 @@ impl LineWrapper {
             }
             line_end = line_start.saturating_sub(1);
         }
-        (result.into(), runs, cuts)
+        (result.into(), runs, end_cuts)
     }
 
     /// Truncate text to fit within a given number of wrapped lines.
@@ -468,7 +471,7 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
-        let (text, runs, _) = self.truncate_wrapped_line_with_cut_start(
+        let (text, runs, _) = self.truncate_wrapped_line_with_end_cut(
             text,
             wrap_width,
             max_lines,
@@ -479,7 +482,7 @@ impl LineWrapper {
         (text, runs)
     }
 
-    pub(crate) fn truncate_wrapped_line_with_cut_start<'a>(
+    pub(crate) fn truncate_wrapped_line_with_end_cut<'a>(
         &mut self,
         text: SharedString,
         wrap_width: Pixels,
@@ -493,17 +496,18 @@ impl LineWrapper {
         }
         match truncate_from {
             TruncateFrom::Start => {
-                return self.truncate_wrapped_line_start(
+                let (text, runs) = self.truncate_wrapped_line_start(
                     text,
                     wrap_width,
                     max_lines,
                     truncation_affix,
                     runs,
                 );
+                return (text, runs, None);
             }
             TruncateFrom::End => {}
             TruncateFrom::Middle => {
-                return self.truncate_line_with_cut_start(
+                return self.truncate_line_with_end_cut(
                     text,
                     wrap_width,
                     truncation_affix,
@@ -598,14 +602,14 @@ impl LineWrapper {
         if needs_truncation {
             let truncated = trim_truncation_end(&text[..truncate_ix]);
             let result = SharedString::from(format!("{truncated}{truncation_affix}"));
-            let cut_start = truncated.len();
             let runs = truncate_runs(
                 runs,
-                cut_start..text.len(),
+                truncated.len()..text.len(),
                 truncation_affix,
                 TruncateFrom::End,
             );
-            (result, Cow::Owned(runs), Some(cut_start))
+            let end_cut = (!truncation_affix.is_empty()).then_some(truncated.len());
+            (result, Cow::Owned(runs), end_cut)
         } else {
             (text, Cow::Borrowed(runs), None)
         }
@@ -643,7 +647,7 @@ impl LineWrapper {
         max_lines: usize,
         truncation_affix: &str,
         runs: &'a [TextRun],
-    ) -> (SharedString, Cow<'a, [TextRun]>, Option<usize>) {
+    ) -> (SharedString, Cow<'a, [TextRun]>) {
         // Hard breaks consume rows but no horizontal space. Keep exact fits
         // as candidates until word wrapping decides how much fits.
         let hard_cut = text
@@ -671,7 +675,7 @@ impl LineWrapper {
             && width.floor() <= budget
             && self.wraps_within(&text, wrap_width, max_lines)
         {
-            return (text, Cow::Borrowed(runs), None);
+            return (text, Cow::Borrowed(runs));
         }
 
         let cut = text[min_cut..]
@@ -688,7 +692,7 @@ impl LineWrapper {
             .unwrap_or(text.len());
         let result = SharedString::from(format!("{truncation_affix}{}", &text[cut..]));
         let runs = truncate_runs(runs, 0..cut, truncation_affix, TruncateFrom::Start);
-        (result, Cow::Owned(runs), Some(0))
+        (result, Cow::Owned(runs))
     }
 
     fn wraps_within(&mut self, text: &str, wrap_width: Pixels, max_lines: usize) -> bool {
