@@ -1338,6 +1338,19 @@ fn compose_state_from_env(
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn is_utf8_plain_text(mime_type: &str) -> bool {
+    let Some((media_type, parameter)) = mime_type.split_once(';') else {
+        return false;
+    };
+    let parameter = parameter.trim_matches([' ', '\t']);
+    media_type
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("text/plain")
+        && (parameter.eq_ignore_ascii_case("charset=utf-8")
+            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
 pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
     item.entries().iter().find_map(|entry| match entry {
         gpui::ClipboardEntry::Image(image) => Some(image),

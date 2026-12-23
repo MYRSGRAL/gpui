@@ -48,7 +48,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::linux::platform::clipboard_image;
+use crate::linux::platform::{clipboard_image, is_utf8_plain_text};
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
@@ -326,7 +326,7 @@ impl Inner {
         &self,
         selection: ClipboardKind,
         preferences: &ClipboardImagePreferences,
-        text_formats: &[Atom],
+        text_formats: &TextFormats<'_>,
     ) -> Result<ReadData> {
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
@@ -387,8 +387,8 @@ impl Inner {
                 (atom != NONE).then_some((atom, format))
             })
             .collect::<Vec<_>>();
-        let images = match &targets {
-            Some(targets) => advertised_images(
+        let (images, utf8_aliases) = match &targets {
+            Some(targets) => advertised_formats(
                 targets,
                 images.into_iter().collect(),
                 text_formats,
@@ -413,13 +413,14 @@ impl Inner {
             ),
             None => {
                 log::trace!("Falling back on attempting to convert clipboard to each format.");
-                images
+                (images, Vec::new())
             }
         };
 
         read_representations(
             &images,
             text_formats,
+            &utf8_aliases,
             targets.as_deref(),
             Instant::now() + LONG_TIMEOUT_DUR,
             |atom, deadline| self.read_single(&reader, selection, atom, deadline),
@@ -955,14 +956,26 @@ impl Inner {
     }
 }
 
-fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
+struct TextFormats<'a> {
+    utf8: &'a [Atom],
+    fallback: &'a [Atom],
+}
+
+impl TextFormats<'_> {
+    fn contains(&self, atom: &Atom) -> bool {
+        self.utf8.contains(atom) || self.fallback.contains(atom)
+    }
+}
+
+fn advertised_formats<F: FnOnce() -> Option<Vec<u8>>>(
     targets: &[Atom],
     mut images: FxHashMap<Atom, ImageFormat>,
-    text_formats: &[Atom],
+    text_formats: &TextFormats<'_>,
     control_targets: &[Atom],
     preferences: &ClipboardImagePreferences,
     mut request_name: impl FnMut(Atom) -> Option<F>,
-) -> Vec<(Atom, ImageFormat)> {
+) -> (Vec<(Atom, ImageFormat)>, Vec<Atom>) {
+    let mut utf8_aliases = Vec::new();
     let mut seen = FxHashSet::default();
     let names = targets
         .iter()
@@ -981,10 +994,11 @@ fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
         let Ok(name) = std::str::from_utf8(&name) else {
             continue;
         };
-        let Some(format) = ImageFormat::from_mime_type(name) else {
-            continue;
-        };
-        images.insert(atom, format);
+        if is_utf8_plain_text(name) {
+            utf8_aliases.push(atom);
+        } else if let Some(format) = ImageFormat::from_mime_type(name) {
+            images.insert(atom, format);
+        }
     }
 
     let mut candidates = targets
@@ -992,19 +1006,24 @@ fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
         .filter_map(|atom| Some((*atom, images.remove(atom)?)))
         .collect::<Vec<_>>();
     candidates.sort_by_key(|(_, format)| preferences.rank(format));
-    candidates
+    (candidates, utf8_aliases)
 }
 
 fn read_representations(
     images: &[(Atom, ImageFormat)],
-    text_formats: &[Atom],
+    text_formats: &TextFormats<'_>,
+    utf8_aliases: &[Atom],
     advertised: Option<&[Atom]>,
     deadline: Instant,
     mut convert: impl FnMut(Atom, Instant) -> Result<ClipboardData>,
 ) -> Result<ReadData> {
+    let offered = |atom: &&Atom| advertised.is_none_or(|targets| targets.contains(atom));
     let text = text_formats
+        .utf8
         .iter()
-        .filter(|atom| advertised.is_none_or(|targets| targets.contains(atom)));
+        .filter(offered)
+        .chain(utf8_aliases)
+        .chain(text_formats.fallback.iter().filter(offered));
     let candidates = images
         .iter()
         .map(|(atom, format)| (*atom, Some(format)))
@@ -1028,7 +1047,15 @@ fn read_representations(
         if bytes.is_empty() && (image.is_some() || format == NONE) {
             continue;
         }
-        if text_formats.contains(&format) {
+        // Непригодный ответ на новый вариант MIME не должен мешать вставке через STRING.
+        let requested_alias = image.is_none() && !text_formats.contains(&target);
+        if requested_alias
+            && format != Atom::from(AtomEnum::STRING)
+            && std::str::from_utf8(&bytes).is_err()
+        {
+            continue;
+        }
+        if text_formats.contains(&format) || utf8_aliases.contains(&format) {
             let data = ClipboardData { bytes, format };
             if image.is_none() {
                 return Ok(ReadData::Text(data));
@@ -1051,7 +1078,7 @@ fn read_representations(
                 return Ok(ReadData::Image(Image::from_bytes(image.clone(), bytes)));
             }
             Some(_) => continue,
-            None if advertised.is_none() => {
+            None if advertised.is_none() || requested_alias => {
                 log::trace!("Conversion to atom {target} responded with unsupported atom {format}");
             }
             None => return Err(Error::ConversionFailure),
@@ -1242,16 +1269,13 @@ impl Clipboard {
         selection: ClipboardKind,
         preferences: &ClipboardImagePreferences,
     ) -> Result<ClipboardItem> {
-        let text_format_atoms: &[Atom] = &[
-            self.inner.atoms.UTF8_STRING,
-            self.inner.atoms.UTF8_MIME_0,
-            self.inner.atoms.UTF8_MIME_1,
-            self.inner.atoms.STRING,
-            self.inner.atoms.TEXT,
-            self.inner.atoms.TEXT_MIME_UNKNOWN,
-        ];
+        let atoms = &self.inner.atoms;
+        let text_formats = TextFormats {
+            utf8: &[atoms.UTF8_STRING, atoms.UTF8_MIME_0, atoms.UTF8_MIME_1],
+            fallback: &[atoms.STRING, atoms.TEXT, atoms.TEXT_MIME_UNKNOWN],
+        };
 
-        let result = match self.inner.read(selection, preferences, text_format_atoms)? {
+        let result = match self.inner.read(selection, preferences, &text_formats)? {
             ReadData::Image(image) => return Ok(image.into()),
             ReadData::Text(data) => data,
         };
@@ -1671,10 +1695,13 @@ mod tests {
         targets.extend(1001..1000 + MAX_UNKNOWN_TARGET_NAMES as Atom);
         targets.extend([3000, 2, 1, 3, 2]);
         let mut lookups = Vec::new();
-        let candidates = advertised_images(
+        let (candidates, utf8_aliases) = advertised_formats(
             &targets,
             known.into_iter().collect(),
-            &[4],
+            &TextFormats {
+                utf8: &[4],
+                fallback: &[],
+            },
             &[5],
             &preferences,
             |atom| {
@@ -1687,6 +1714,7 @@ mod tests {
                 })
             },
         );
+        assert!(utf8_aliases.is_empty());
         assert_eq!(
             lookups,
             (1000..1000 + MAX_UNKNOWN_TARGET_NAMES as Atom).collect::<Vec<_>>()
@@ -1715,7 +1743,11 @@ mod tests {
         let mut attempts = Vec::new();
         let result = read_representations(
             &images,
-            &[4],
+            &TextFormats {
+                utf8: &[4],
+                fallback: &[],
+            },
+            &[],
             Some(&[4, 3, 2, 1]),
             deadline,
             |target, attempt_deadline| {
@@ -1750,7 +1782,11 @@ mod tests {
             let mut attempts = Vec::new();
             let result = read_representations(
                 &[(1, ImageFormat::PNG)],
-                &[2],
+                &TextFormats {
+                    utf8: &[2],
+                    fallback: &[],
+                },
+                &[],
                 advertised,
                 Instant::now() + LONG_TIMEOUT_DUR,
                 |target, _| {
@@ -1772,6 +1808,93 @@ mod tests {
     }
 
     #[test]
+    fn pasted_utf8_uses_the_advertised_mime_atom() {
+        let latin1 = Atom::from(AtomEnum::STRING);
+        let known_text = TextFormats {
+            utf8: &[1, 2, 3],
+            fallback: &[latin1, 5, 6],
+        };
+        let utf8 = "Привет\r\nмир".as_bytes();
+        for (mime, format, bytes, expected) in [
+            ("text/plain; charset=UTF-8", 9, utf8, "Привет\nмир"),
+            ("Text/Plain; Charset=\"utf-8\"", 9, utf8, "Привет\nмир"),
+            ("text/plain; charset=UTF-8", latin1, &[0xe9], "é"),
+        ] {
+            let targets = [latin1, 7, 8, 9, 9];
+            let (images, utf8_aliases) = advertised_formats(
+                &targets,
+                FxHashMap::default(),
+                &known_text,
+                &[],
+                &ClipboardImagePreferences::new(&[]),
+                |atom| {
+                    Some(move || match atom {
+                        7 => Some(b"text/html; charset=utf-8".to_vec()),
+                        8 => Some(b"text/plain; charset=iso-8859-1".to_vec()),
+                        9 => Some(mime.as_bytes().to_vec()),
+                        _ => None,
+                    })
+                },
+            );
+            assert_eq!(utf8_aliases, [9]);
+            let data = read_representations(
+                &images,
+                &known_text,
+                &utf8_aliases,
+                Some(&targets),
+                Instant::now() + LONG_TIMEOUT_DUR,
+                |target, _| {
+                    assert_eq!(target, 9);
+                    Ok(ClipboardData {
+                        bytes: bytes.to_vec(),
+                        format,
+                    })
+                },
+            )
+            .expect("владелец предлагает текст в UTF-8");
+            let ReadData::Text(data) = data else {
+                panic!("ожидался текст");
+            };
+            assert_eq!(data.into_text(latin1).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn unusable_utf8_targets_fall_back_to_string_in_order() {
+        let mut attempts = Vec::new();
+        let result = read_representations(
+            &[],
+            &TextFormats {
+                utf8: &[1, 2, 3],
+                fallback: &[4, 5, 6],
+            },
+            &[9, 10, 11],
+            Some(&[4, 9, 10, 11, 1]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                attempts.push(target);
+                let (format, byte) = match target {
+                    1 | 9 => return Err(Error::ContentNotAvailable),
+                    10 => (10, 0xe9), // Невалидный UTF-8.
+                    11 => (12, 42),   // Неизвестный тип ответа.
+                    4 => (4, 0xe9),   // STRING в Latin-1.
+                    _ => panic!("неожиданный формат {target}"),
+                };
+                Ok(ClipboardData {
+                    bytes: vec![byte],
+                    format,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [1, 9, 10, 11, 4]);
+        let ReadData::Text(data) = result else {
+            panic!("ожидался текст");
+        };
+        assert_eq!(data.into_text(4).unwrap(), "é");
+    }
+
+    #[test]
     fn pasted_text_has_unix_line_endings() {
         let (latin1, utf8) = (1, 2);
         for (format, bytes) in [
@@ -1790,7 +1913,11 @@ mod tests {
     fn exhausted_conversion_budget_does_not_probe_targets() {
         let result = read_representations(
             &[(1, ImageFormat::PNG)],
-            &[2],
+            &TextFormats {
+                utf8: &[2],
+                fallback: &[],
+            },
+            &[],
             Some(&[1, 2]),
             Instant::now(),
             |target, _| panic!("unexpected conversion to atom {target}"),

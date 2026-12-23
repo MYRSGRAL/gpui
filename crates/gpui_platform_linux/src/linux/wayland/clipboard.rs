@@ -10,7 +10,9 @@ use uuid::Uuid;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
+use crate::linux::platform::{
+    PIPE_READ_TIMEOUT, clipboard_image, is_utf8_plain_text, read_fd_with_timeout,
+};
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::ResultExt as _;
 
@@ -22,18 +24,6 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 const PREFERRED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
-
-fn is_utf8_plain_text(mime_type: &str) -> bool {
-    let Some((media_type, parameter)) = mime_type.split_once(';') else {
-        return false;
-    };
-    let parameter = parameter.trim_matches([' ', '\t']);
-    media_type
-        .trim_matches([' ', '\t'])
-        .eq_ignore_ascii_case("text/plain")
-        && (parameter.eq_ignore_ascii_case("charset=utf-8")
-            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
-}
 
 pub(crate) struct Clipboard {
     connection: Connection,
