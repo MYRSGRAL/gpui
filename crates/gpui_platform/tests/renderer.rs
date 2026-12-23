@@ -8,10 +8,10 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    CornerCurve, Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PaintedPath,
-    PathBuilder, PlatformAtlas, PlatformHeadlessRenderer, Point, PolychromeSprite, Primitive, Quad,
-    RenderImageParams, RenderSvgParams, ScaledPixels, Scene, Shadow, SharedString, Size,
-    TransformationMatrix, Underline, linear_color_stop, linear_gradient, pattern_slash, px, size,
+    CornerCurve, Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
+    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
+    ScaledPixels, Scene, Shadow, SharedString, Size, TransformationMatrix, Underline,
+    linear_color_stop, linear_gradient,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -74,6 +74,8 @@ fn colors_match(actual: [u8; 4], expected: [u8; 4]) -> bool {
 
 #[test]
 fn slash_patterns_preserve_wide_gaps_in_quads_and_paths() -> Result<()> {
+    use gpui::{PaintedPath, PathBuilder, Primitive, pattern_slash, px, size};
+
     let (width, height) = (440, 32);
     let background = pattern_slash(gpui::white(), 8., 400.);
     let base = solid_quad(0., 0., width as f32, height as f32, gpui::black());
