@@ -9,7 +9,10 @@ use std::{
 
 use calloop::EventLoop;
 use gpui::{GraphicalEnvironment, WindowKind};
-use wayland_client::{Connection, Dispatch, Proxy};
+use wayland_client::{
+    Connection, Dispatch, Proxy, WEnum,
+    protocol::{wl_keyboard, wl_seat},
+};
 
 use super::{WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow};
 use crate::linux::LinuxCommon;
@@ -137,6 +140,17 @@ impl TestClient {
 
     pub(super) fn state(&self) -> Ref<'_, WaylandClientState> {
         self.wayland.0.borrow()
+    }
+
+    pub(super) fn enable_keyboard(&self) -> wl_keyboard::WlKeyboard {
+        let seat = self.state().wl_seat.clone();
+        self.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Keyboard),
+            },
+        );
+        self.state().wl_keyboard.clone().expect("клавиатура")
     }
 
     pub(super) fn connection(&self) -> Connection {

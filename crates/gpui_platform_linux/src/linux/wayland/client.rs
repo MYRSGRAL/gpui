@@ -542,6 +542,20 @@ pub(crate) struct WaylandClientState {
 }
 
 impl WaylandClientState {
+    fn take_keyboard_focus(&mut self) -> Option<WaylandWindowStatePtr> {
+        self.enter_token = None;
+        // После потери фокуса клиент больше не получает отпускания клавиш.
+        self.repeat.current_id += 1;
+        self.repeat.composed = None;
+        self.modifiers = Modifiers::default();
+        self.restore_cursor_after_hide();
+        if let Some(compose) = &mut self.compose_state {
+            compose.reset();
+        }
+        self.pre_edit_text = None;
+        self.keyboard_focused_window.take()
+    }
+
     /// Where the pointer is in `window`, if it is over that window.
     pub(super) fn mouse_position_in(
         &self,
@@ -2414,10 +2428,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             if !capabilities.contains(wl_seat::Capability::Keyboard) {
                 if let Some(wl_keyboard) = state.wl_keyboard.take() {
                     wl_keyboard.release();
-                    // No key release will follow.
-                    state.repeat.current_id += 1;
-                    state.repeat.composed = None;
-                    state.modifiers = Modifiers::default();
+                    if let Some(window) = state.take_keyboard_focus() {
+                        drop(state);
+                        window.handle_ime(ImeInput::DeleteText);
+                        window.set_focused(false);
+                        state = client.borrow_mut();
+                    }
                 }
             } else if state.wl_keyboard.is_none() {
                 let keyboard = seat.get_keyboard(qh, ());
@@ -2496,7 +2512,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
@@ -2504,6 +2520,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+        // События освобождённой клавиатуры могли остаться в очереди.
+        if state.wl_keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.repeat.interval = Duration::from_secs(1)
@@ -2562,24 +2582,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.enter_token = Some(());
             }
             wl_keyboard::Event::Leave { surface, .. } => {
-                let keyboard_focused_window = get_window(&mut state, &surface.id());
-                state.keyboard_focused_window = None;
-                state.enter_token.take();
-                // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
-                state.repeat.current_id += 1;
-                state.repeat.composed = None;
-                // Leaving lifts every key, and the client is not told about later releases.
-                state.modifiers = Modifiers::default();
-                state.restore_cursor_after_hide();
-
-                // Also when the window is closed, so that the next one doesn't continue its
-                // composition.
-                if let Some(ref mut compose) = state.compose_state {
-                    compose.reset();
+                if state
+                    .keyboard_focused_window
+                    .as_ref()
+                    .is_some_and(|window| window.surface() != surface)
+                {
+                    return;
                 }
-                state.pre_edit_text.take();
-
-                if let Some(window) = keyboard_focused_window {
+                if let Some(window) = state.take_keyboard_focus() {
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
                     window.set_focused(false);
@@ -4039,6 +4049,80 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_seat_clears_its_keyboard_focus() {
+        let mut client = TestClient::connect_with(&[RegistryEvent::Global(100, "wl_seat", 7)], &[]);
+        let first = client.open_window();
+        let second = client.open_window();
+        let first_activation = Rc::new(RefCell::new(Vec::new()));
+        first.on_active_status_change(Box::new({
+            let first_activation = first_activation.clone();
+            let state = Rc::downgrade(&client.wayland.0);
+            move |active| {
+                let state = state.upgrade().expect("клиент Wayland");
+                assert_eq!(state.borrow().keyboard_focused_window.is_some(), active);
+                first_activation.borrow_mut().push(active);
+            }
+        }));
+
+        let focus = |client: &TestClient, window: &WaylandWindow, serial| {
+            let keyboard = client.enable_keyboard();
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Enter {
+                    serial,
+                    surface: window.0.surface(),
+                    keys: Vec::new(),
+                },
+            );
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Modifiers {
+                    serial,
+                    mods_depressed: 0,
+                    mods_latched: 0,
+                    mods_locked: 0,
+                    group: 0,
+                },
+            );
+            keyboard
+        };
+
+        let old_keyboard = focus(&client, &first, 1);
+        assert_eq!(*first_activation.borrow(), [true]);
+        assert_eq!(client.wayland.active_window(), Some(first.0.handle()));
+        assert!(first.is_active());
+        assert!(!second.is_active());
+
+        remove_first_seat(&mut client);
+        assert_eq!(*first_activation.borrow(), [true, false]);
+        assert!(client.wayland.active_window().is_none());
+        assert!(!first.is_active());
+
+        let new_keyboard = focus(&client, &second, 2);
+        assert_ne!(old_keyboard, new_keyboard);
+        client.send(
+            &old_keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 3,
+                surface: first.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        assert_eq!(client.wayland.active_window(), Some(second.0.handle()));
+        client.send(
+            &old_keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 4,
+                surface: second.0.surface(),
+            },
+        );
+        assert_eq!(*first_activation.borrow(), [true, false]);
+        assert_eq!(client.wayland.active_window(), Some(second.0.handle()));
+        assert!(!first.is_active());
+        assert!(second.is_active());
+    }
+
+    #[test]
     fn a_replaced_seat_takes_over_the_clipboard_and_window_moves() {
         let mut client = TestClient::connect_with(
             &[
@@ -4787,7 +4871,7 @@ mod tests {
     #[test]
     fn held_key_uses_the_current_repeat_rate_until_disabled() {
         let client = TestClient::connect();
-        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let keyboard = client.enable_keyboard();
         let set_rate = |rate| {
             client.send(
                 &keyboard,
@@ -4858,7 +4942,7 @@ mod tests {
             }
         }));
 
-        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let keyboard = client.enable_keyboard();
         // `keymap_file` names files after their length, and other tests use the shorter one.
         let keymap = format!(
             "{TEST_KEYMAP}
@@ -5200,7 +5284,7 @@ mod tests {
             }
         }));
 
-        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let keyboard = client.enable_keyboard();
         client.send(
             &keyboard,
             wl_keyboard::Event::Keymap {
@@ -5343,7 +5427,7 @@ mod tests {
 
         let client = TestClient::connect();
         let backend = client.connection().backend().downgrade();
-        let keyboard = wl_keyboard::WlKeyboard::inert(backend.clone());
+        let keyboard = client.enable_keyboard();
         let keymap = TEST_KEYMAP.as_bytes();
         client.send(
             &keyboard,
@@ -5379,7 +5463,7 @@ mod tests {
     fn a_dead_key_is_dropped_when_its_window_closes() {
         let client = TestClient::connect();
         let backend = client.connection().backend().downgrade();
-        let keyboard = wl_keyboard::WlKeyboard::inert(backend.clone());
+        let keyboard = client.enable_keyboard();
         let context = new_xkb_context().expect("xkb context");
         let table = xkb::compose::Table::new_from_buffer(
             &context,
@@ -5420,7 +5504,7 @@ mod tests {
         const LETTER_A: Keycode = Keycode::new(38);
 
         let client = TestClient::connect();
-        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let keyboard = client.enable_keyboard();
         let send_keymap = || {
             let keymap = TWO_LAYOUT_KEYMAP.as_bytes();
             client.send(
@@ -5471,7 +5555,7 @@ mod tests {
     #[test]
     fn a_new_keymap_keeps_a_dead_key() {
         let client = TestClient::connect();
-        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let keyboard = client.enable_keyboard();
         let context = new_xkb_context().expect("xkb context");
         let table = xkb::compose::Table::new_from_buffer(
             &context,
@@ -5535,8 +5619,7 @@ mod tests {
             wl_keyboard::KeymapFormat::XkbV1,
         ] {
             let client = TestClient::connect();
-            let keyboard =
-                wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+            let keyboard = client.enable_keyboard();
             client.send(
                 &keyboard,
                 wl_keyboard::Event::Keymap {
@@ -6213,7 +6296,7 @@ mod tests {
         }));
 
         let backend = client.connection().backend().downgrade();
-        let keyboard = wl_keyboard::WlKeyboard::inert(backend.clone());
+        let keyboard = client.enable_keyboard();
         client.send(
             &keyboard,
             wl_keyboard::Event::Enter {
