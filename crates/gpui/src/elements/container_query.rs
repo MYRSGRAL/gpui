@@ -5,9 +5,9 @@
 use refineable::Refineable as _;
 
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, DefiniteLength, Display, Edges, Element, ElementId,
-    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style,
-    StyleRefinement, Styled, Visibility, Window, relative,
+    AnyElement, App, AvailableSpace, Bounds, Display, Edges, Element, ElementId, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, StyleRefinement, Styled,
+    Visibility, Window, relative,
 };
 
 /// Construct a container query element with the given render callback.
@@ -92,7 +92,7 @@ impl Element for ContainerQuery {
             return None;
         }
         let render = self.render.take()?;
-        let mut content_bounds = window.element_content_bounds();
+        let (mut content_bounds, negative_padding) = window.element_content_layout();
         if style
             .border_color
             .is_some_and(|color| !color.is_transparent())
@@ -101,12 +101,7 @@ impl Element for ContainerQuery {
             // Отдельное округление рамки может сдвинуть её внутренний край.
             let border = window.element_border();
             let inside = bounds.extend(border.map(|width| -*width));
-            let rem_size = window.rem_size();
-            let correction = |overlap: Pixels, border: Pixels, padding| {
-                let negative_padding = match padding {
-                    DefiniteLength::Absolute(length) => length.to_pixels(rem_size) < Pixels::ZERO,
-                    DefiniteLength::Fraction(fraction) => fraction < 0.,
-                };
+            let correction = |overlap: Pixels, border: Pixels, negative_padding: bool| {
                 if border > Pixels::ZERO && !negative_padding {
                     -overlap.max(Pixels::ZERO)
                 } else {
@@ -117,22 +112,22 @@ impl Element for ContainerQuery {
                 top: correction(
                     inside.top() - content_bounds.top(),
                     border.top,
-                    style.padding.top,
+                    negative_padding.top,
                 ),
                 right: correction(
                     content_bounds.right() - inside.right(),
                     border.right,
-                    style.padding.right,
+                    negative_padding.right,
                 ),
                 bottom: correction(
                     content_bounds.bottom() - inside.bottom(),
                     border.bottom,
-                    style.padding.bottom,
+                    negative_padding.bottom,
                 ),
                 left: correction(
                     inside.left() - content_bounds.left(),
                     border.left,
-                    style.padding.left,
+                    negative_padding.left,
                 ),
             };
             if corrections.any(|correction| *correction < Pixels::ZERO) {
@@ -347,50 +342,61 @@ mod tests {
     #[gpui::test]
     fn query_contents_stay_inside_the_painted_border(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
-        cx.update(|window, _| window.set_scale_factor(1.));
-        for clip_contents in [false, true] {
-            let queried_size = Rc::new(Cell::new(None));
-            cx.draw(point(px(10.), px(0.)), size(px(128.), px(128.)), |_, _| {
-                let queried_size = queried_size.clone();
-                div().flex().size_full().child(
-                    container_query(move |size, _, _| {
-                        queried_size.set(Some(size));
-                        div().w(px(1.)).h_full().bg(black())
-                    })
-                    .size(px(50.))
-                    .relative()
-                    .left(relative(-3. / 256.))
-                    .border_2()
-                    .border_color(red())
-                    .when(clip_contents, Styled::overflow_hidden),
-                )
-            });
+        cx.update(|window, _| {
+            window.set_rem_size(px(16.));
+            window.set_scale_factor(1.);
+        });
+        for (padding, expected_x, expected_width) in [
+            (px(0.).into(), 11., 45.),
+            (px(-0.25).into(), 11., 45.),
+            (rems(-1. / 64.).into(), 11., 45.),
+            (relative(-1. / 512.), 10., 46.),
+        ] {
+            for clip_contents in [false, true] {
+                let queried_size = Rc::new(Cell::new(None));
+                cx.draw(point(px(10.), px(0.)), size(px(128.), px(128.)), |_, _| {
+                    let queried_size = queried_size.clone();
+                    div().flex().size_full().child(
+                        container_query(move |size, _, _| {
+                            queried_size.set(Some(size));
+                            div().w(px(1.)).h_full().bg(black())
+                        })
+                        .size(px(50.))
+                        .relative()
+                        .left(relative(-3. / 256.))
+                        .border_2()
+                        .pl(padding)
+                        .border_color(red())
+                        .when(clip_contents, Styled::overflow_hidden),
+                    )
+                });
 
-            cx.update(|window, _| {
-                let quads = &window.rendered_frame.scene.quads;
-                let marker = quads
-                    .iter()
-                    .find(|quad| quad.background == black().into())
-                    .expect("expected the content marker");
-                let left_border = quads
-                    .iter()
-                    .find(|quad| {
-                        let strip = quad.content_mask.bounds;
-                        quad.background == red().into()
-                            && strip.origin.x == ScaledPixels(9.)
-                            && strip.size.width == ScaledPixels(2.)
-                    })
-                    .expect("expected the left border");
-                assert_eq!(
-                    marker.bounds.origin.x,
-                    left_border.content_mask.bounds.right(),
-                    "overflow hidden: {clip_contents}",
-                );
-                if clip_contents {
-                    assert!(marker.content_mask.bounds.contains(&marker.bounds.origin));
-                }
-            });
-            assert_eq!(queried_size.get(), Some(size(px(45.), px(46.))));
+                cx.update(|window, _| {
+                    let quads = &window.rendered_frame.scene.quads;
+                    let marker = quads.iter().find(|quad| quad.background == black().into());
+                    let left_border = quads
+                        .iter()
+                        .find(|quad| {
+                            let strip = quad.content_mask.bounds;
+                            quad.background == red().into()
+                                && strip.origin.x == ScaledPixels(9.)
+                                && strip.size.width == ScaledPixels(2.)
+                        })
+                        .expect("expected the left border");
+                    let expected_x = ScaledPixels(expected_x);
+                    let visible =
+                        !clip_contents || expected_x >= left_border.content_mask.bounds.right();
+                    assert_eq!(
+                        marker.map(|quad| quad.bounds.origin.x),
+                        visible.then_some(expected_x),
+                        "padding {padding:?}, overflow hidden: {clip_contents}",
+                    );
+                    if let Some(marker) = marker.filter(|_| clip_contents) {
+                        assert!(marker.content_mask.bounds.contains(&marker.bounds.origin));
+                    }
+                });
+                assert_eq!(queried_size.get(), Some(size(px(expected_width), px(46.))));
+            }
         }
     }
 

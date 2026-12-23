@@ -874,11 +874,11 @@ impl TaffyLayoutEngine {
         self.absolute_layout(id, scale_factor).bounds
     }
 
-    pub(crate) fn snapped_content_bounds(
+    pub(crate) fn content_layout(
         &mut self,
         id: LayoutId,
         scale_factor: f32,
-    ) -> Bounds<Pixels> {
+    ) -> (Bounds<Pixels>, Edges<bool>) {
         let outer_origin = self.absolute_layout(id, scale_factor).outer_origin;
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
         // Округляем края после применения обоих отступов, как для обычного дочернего элемента.
@@ -889,7 +889,17 @@ impl TaffyLayoutEngine {
                 y: insets.top,
             };
         let size = Size::<f32>::from(layout.size - insets.sum_axes()).map(|length| length.max(0.));
-        Self::snap_absolute_bounds(origin, size, scale_factor)
+        let padding = layout.padding;
+        let negative_padding = Edges {
+            top: padding.top < 0.,
+            right: padding.right < 0.,
+            bottom: padding.bottom < 0.,
+            left: padding.left < 0.,
+        };
+        (
+            Self::snap_absolute_bounds(origin, size, scale_factor),
+            negative_padding,
+        )
     }
 
     pub(crate) fn layout_is_hidden(&self, id: LayoutId) -> bool {
