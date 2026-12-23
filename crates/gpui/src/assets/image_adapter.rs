@@ -239,6 +239,30 @@ fn decode_static_image(
         let frame = rotated_rgb_frame(rgb, orientation)?;
         return Ok(RenderImage::from_frames([frame]));
     }
+    if matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    ) {
+        let frame = match &image {
+            DynamicImage::ImageRgb16(rgb) => Some(rotated_wide_frame(
+                rgb.dimensions(),
+                rgb.as_chunks::<3>().0,
+                orientation,
+            )?),
+            DynamicImage::ImageRgba16(rgba) => Some(rotated_wide_frame(
+                rgba.dimensions(),
+                rgba.as_chunks::<4>().0,
+                orientation,
+            )?),
+            _ => None,
+        };
+        if let Some(frame) = frame {
+            return Ok(RenderImage::from_frames([frame]));
+        }
+    }
     image.apply_orientation(orientation);
 
     let frame = match image {
@@ -335,8 +359,12 @@ fn in_place_decode_plan(
 }
 
 fn sample_u8(bytes: [u8; 2]) -> u8 {
-    // ImageDecoder returns native-endian samples. Match image's rounded 16-to-8 conversion.
-    ((u32::from(u16::from_ne_bytes(bytes)) + 128) / 257) as u8
+    sample_u16_to_u8(u16::from_ne_bytes(bytes))
+}
+
+fn sample_u16_to_u8(sample: u16) -> u8 {
+    // Округление совпадает с преобразованием каналов в image.
+    ((u32::from(sample) + 128) / 257) as u8
 }
 
 fn expand_and_orient_in_place(pixels: &mut [[u8; 4]], plan: InPlaceDecodePlan) {
@@ -432,6 +460,62 @@ fn rotated_rgb_frame(rgb: &image::RgbImage, orientation: Orientation) -> Result<
     ImageFrame::from_bgra(
         rgb.height(),
         rgb.width(),
+        pixels.into_flattened(),
+        Duration::ZERO,
+    )
+}
+
+fn rotated_wide_frame<const CHANNELS: usize>(
+    dimensions: (u32, u32),
+    source: &[[u16; CHANNELS]],
+    orientation: Orientation,
+) -> Result<ImageFrame> {
+    let reverse_x = matches!(
+        orientation,
+        Orientation::Rotate270 | Orientation::Rotate270FlipH
+    );
+    let reverse_y = matches!(
+        orientation,
+        Orientation::Rotate90 | Orientation::Rotate270FlipH
+    );
+    let (width, height) = (dimensions.0 as usize, dimensions.1 as usize);
+    let mut pixels = vec![[0; 4]; width * height];
+    // В каждом блоке записываем непрерывный отрезок строки BGRA.
+    const BLOCK: usize = 32;
+    for x_start in (0..width).step_by(BLOCK) {
+        let x_end = (x_start + BLOCK).min(width);
+        for y_start in (0..height).step_by(BLOCK) {
+            let y_end = (y_start + BLOCK).min(height);
+            let column = if reverse_y { height - y_end } else { y_start };
+            for x in x_start..x_end {
+                let row = if reverse_x { width - 1 - x } else { x };
+                let start = row * height + column;
+                let output = &mut pixels[start..start + (y_end - y_start)];
+                for (offset, out) in output.iter_mut().enumerate() {
+                    let y = if reverse_y {
+                        y_end - 1 - offset
+                    } else {
+                        y_start + offset
+                    };
+                    let pixel = source[y * width + x];
+                    let alpha = if CHANNELS == 4 {
+                        sample_u16_to_u8(pixel[3])
+                    } else {
+                        255
+                    };
+                    *out = [
+                        sample_u16_to_u8(pixel[2]),
+                        sample_u16_to_u8(pixel[1]),
+                        sample_u16_to_u8(pixel[0]),
+                        alpha,
+                    ];
+                }
+            }
+        }
+    }
+    ImageFrame::from_bgra(
+        dimensions.1,
+        dimensions.0,
         pixels.into_flattened(),
         Duration::ZERO,
     )
@@ -573,6 +657,72 @@ mod tests {
             assert_eq!(frame.size(), expected.size());
             assert_eq!(frame.as_bytes(), expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn rotated_rgb16_and_rgba16_png_match_image_orientation() -> Result<()> {
+        use image::{ImageEncoder as _, codecs::png::PngEncoder};
+
+        let samples = [0, 128, 129, 256, 32_767, 32_768, 65_406, 65_407, u16::MAX];
+        for (width, height) in [(1, 1), (3, 33), (31, 7), (32, 5), (33, 3), (33, 35)] {
+            let pixel = |x, y| {
+                let index = (x + y * width) as usize;
+                [
+                    (x * 1_777 + y * 997) as u16,
+                    samples[index % samples.len()],
+                    samples[(index + 2) % samples.len()],
+                    samples[(index + 5) % samples.len()],
+                ]
+            };
+            let rgb =
+                DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(width, height, |x, y| {
+                    let [r, g, b, _] = pixel(x, y);
+                    image::Rgb([r, g, b])
+                }));
+            let rgba =
+                DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(width, height, |x, y| {
+                    Rgba(pixel(x, y))
+                }));
+
+            for source in [rgb, rgba] {
+                let required_bytes = u64::from(width)
+                    * u64::from(height)
+                    * u64::from(source.color().bytes_per_pixel());
+                for orientation in [
+                    Orientation::Rotate90,
+                    Orientation::Rotate270,
+                    Orientation::Rotate90FlipH,
+                    Orientation::Rotate270FlipH,
+                ] {
+                    let mut encoded = Vec::new();
+                    let mut encoder = PngEncoder::new(&mut encoded);
+                    // Заголовок TIFF и один тег ориентации EXIF (0x0112, SHORT).
+                    let mut exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+                    exif.extend([orientation.to_exif(), 0, 0, 0, 0, 0, 0, 0]);
+                    encoder.set_exif_metadata(exif)?;
+                    encoder.write_image(source.as_bytes(), width, height, source.color().into())?;
+
+                    let mut reference = source.clone();
+                    reference.apply_orientation(orientation);
+                    let expected = ImageFrame::from_rgba(reference.into_rgba8(), Duration::ZERO)?;
+                    let mut limits = ImageDecodeLimits {
+                        max_image_bytes: required_bytes,
+                        ..ImageDecodeLimits::default()
+                    };
+                    let decoded = DefaultImageDecoder
+                        .decode(&encoded, None, limits)?
+                        .context("PNG не распознан")?;
+                    assert_eq!(decoded.size(0), expected.size());
+                    assert_eq!(decoded.as_bytes(0), Some(expected.as_bytes()));
+                    assert_eq!(decoded.frame_duration(0), Duration::ZERO);
+                    assert!(!decoded.is_premultiplied(0));
+
+                    limits.max_image_bytes -= 1;
+                    assert!(DefaultImageDecoder.decode(&encoded, None, limits).is_err());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
