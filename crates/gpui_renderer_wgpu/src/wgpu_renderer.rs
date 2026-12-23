@@ -296,10 +296,16 @@ impl InstanceBindings {
     }
 }
 
+#[derive(Clone, Copy)]
+struct InstanceBlock {
+    // Число записанных элементов до этого блока из 64 исходных позиций.
+    before: usize,
+    mask: u64,
+}
+
 struct CompactedInstances<T> {
     items: Vec<T>,
-    /// Prefix lengths for the source array when any items are kept.
-    offsets: Vec<usize>,
+    blocks: Vec<InstanceBlock>,
     compacted: bool,
 }
 
@@ -307,13 +313,15 @@ impl<T> Default for CompactedInstances<T> {
     fn default() -> Self {
         Self {
             items: Vec::new(),
-            offsets: Vec::new(),
+            blocks: Vec::new(),
             compacted: false,
         }
     }
 }
 
 impl<T: Copy> CompactedInstances<T> {
+    const BLOCK_SIZE: usize = u64::BITS as usize;
+
     fn prepare(
         &mut self,
         source: &[T],
@@ -321,38 +329,31 @@ impl<T: Copy> CompactedInstances<T> {
         mut visible: impl FnMut(&T, DamageRect) -> bool,
     ) {
         self.items.clear();
-        self.offsets.clear();
+        self.blocks.clear();
         self.compacted = true;
-        if source.is_empty() || regions.is_empty() {
-            return;
+        match regions {
+            [] => {}
+            &[region] => self.collect_visible(source, |item| visible(item, region)),
+            _ => self.collect_visible(source, |item| {
+                regions.iter().any(|&region| visible(item, region))
+            }),
         }
-        let source_len = source.len();
-        if let [region] = regions {
-            let region = *region;
-            for (index, item) in source.iter().enumerate() {
-                if visible(item, region) {
-                    if self.items.is_empty() {
-                        self.offsets.reserve(source_len + 1);
-                        self.offsets.resize(index + 1, 0);
-                    }
+    }
+
+    fn collect_visible(&mut self, source: &[T], mut visible: impl FnMut(&T) -> bool) {
+        for (index, group) in source.chunks(Self::BLOCK_SIZE).enumerate() {
+            let before = self.items.len();
+            let mut mask = 0;
+            for (bit, item) in group.iter().enumerate() {
+                if visible(item) {
+                    mask |= 1_u64 << bit;
                     self.items.push(*item);
-                    self.offsets.push(self.items.len());
-                } else if !self.items.is_empty() {
-                    self.offsets.push(self.items.len());
                 }
             }
-        } else {
-            for (index, item) in source.iter().enumerate() {
-                if regions.iter().any(|&region| visible(item, region)) {
-                    if self.items.is_empty() {
-                        self.offsets.reserve(source_len + 1);
-                        self.offsets.resize(index + 1, 0);
-                    }
-                    self.items.push(*item);
-                    self.offsets.push(self.items.len());
-                } else if !self.items.is_empty() {
-                    self.offsets.push(self.items.len());
-                }
+            if mask != 0 {
+                // Пустой хвост не хранится. Промежутки внутри массива имеют общий счётчик.
+                self.blocks.resize(index, InstanceBlock { before, mask: 0 });
+                self.blocks.push(InstanceBlock { before, mask });
             }
         }
     }
@@ -363,12 +364,16 @@ impl<T: Copy> CompactedInstances<T> {
 
     fn compact_range(&self, range: Range<usize>) -> Range<usize> {
         if !self.compacted {
-            range
-        } else if self.items.is_empty() {
-            0..0
-        } else {
-            self.offsets[range.start]..self.offsets[range.end]
+            return range;
         }
+        let offset = |index: usize| {
+            let Some(block) = self.blocks.get(index / Self::BLOCK_SIZE) else {
+                return self.items.len();
+            };
+            let earlier = (1_u64 << (index % Self::BLOCK_SIZE)) - 1;
+            block.before + (block.mask & earlier).count_ones() as usize
+        };
+        offset(range.start)..offset(range.end)
     }
 }
 
@@ -4587,6 +4592,43 @@ mod tests {
     };
     #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn compacted_batches_preserve_order_across_visibility_blocks() {
+        let source: Vec<_> = (0..259).collect();
+        let left = DamageRect::from_scissor((0, 0, 8, 8));
+        let right = DamageRect::from_scissor((20, 0, 8, 8));
+        let mut compacted = CompactedInstances::default();
+        for regions in [&[left, right][..], &[right], &[left], &[], &[left, right]] {
+            let visible = |index: &usize, region: DamageRect| {
+                if region.left < 0. {
+                    matches!(*index, 0 | 63 | 64 | 65 | 255)
+                } else {
+                    matches!(*index, 64 | 254 | 255 | 256 | 258)
+                }
+            };
+            compacted.prepare(&source, regions, visible);
+            let expected: Vec<_> = source
+                .iter()
+                .copied()
+                .filter(|item| regions.iter().any(|region| visible(item, *region)))
+                .collect();
+            assert_eq!(compacted.items_or(&source), expected);
+            for end in 0..=source.len() {
+                let start = end.saturating_sub(65);
+                let before = |bound| expected.partition_point(|index| *index < bound);
+                assert_eq!(
+                    compacted.compact_range(start..end),
+                    before(start)..before(end)
+                );
+            }
+        }
+        compacted.prepare(&source, &[left], |_, _| true);
+        assert_eq!(compacted.compact_range(0..256), 0..256);
+        assert_eq!(compacted.compact_range(63..259), 63..259);
+        compacted.prepare(&source, &[left], |_, _| false);
+        assert_eq!(compacted.compact_range(63..259), 0..0);
+    }
 
     #[test]
     fn stage_only_multi_array_writes_that_fit_in_the_current_buffer() {
