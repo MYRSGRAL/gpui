@@ -1040,6 +1040,7 @@ impl LineWrapper {
 
     /// Replace the hidden suffix at a hard break with an affix. Only the last
     /// visible row may need to be shortened to make room for the affix.
+    /// Ширина передаётся, если шейпинг показал, что целая строка не помещается.
     pub(crate) fn truncate_at_hard_break(
         &mut self,
         text: &str,
@@ -1053,9 +1054,16 @@ impl LineWrapper {
         let mut cut = visible.len();
         if let Some(width) = width {
             let row_start = visible.rfind('\n').map_or(0, |ix| ix + 1);
+            let row = row_start..visible.len();
             let mut fonts = self.run_fonts(runs);
-            let mut row_width = self.affix_width(affix, &mut fonts, visible.len());
-            for (ix, grapheme) in visible[row_start..].grapheme_indices(true) {
+            let mut row_width = self.line_affix_width(affix, &mut fonts, row.clone());
+            let mut graphemes = visible[row].grapheme_indices(true);
+            // В конце полной строки суффикс может унаследовать шрифт перевода строки.
+            // При более раннем срезе суффикс наследует шрифт видимой строки.
+            if let Some((last_ix, _)) = graphemes.next_back() {
+                cut = row_start + last_ix;
+            }
+            for (ix, grapheme) in graphemes {
                 row_width +=
                     self.added_width(text, 0, row_start + ix, grapheme, Kept::Before, &mut fonts);
                 if row_width > width {

@@ -2642,6 +2642,40 @@ mod tests {
     }
 
     #[crate::test]
+    fn clamped_hard_lines_size_the_ellipsis_in_their_own_fonts(cx: &mut TestAppContext) {
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(TestTextSystem::default()),
+        );
+        let window = cx.add_empty_window();
+        for (source, wide, rows, width, expected) in [
+            ("ab\nX", 0..0, 1, 25., "a…"),
+            ("ab\nX", 1..2, 1, 36., "a…"),
+            ("ab\nX", 1..2, 1, 35., "…"),
+            ("ab\nX", 3..4, 1, 25., "a…"),
+            ("X\nab\nY", 0..1, 2, 25., "X\na…"),
+            ("ab\nX", 2..3, 1, 36., "a…"),
+            ("éb\r\nX", 3..5, 1, 36., "é…"),
+        ] {
+            let text = StyledText::new(source)
+                .with_font_family_overrides([(wide.clone(), "Override".into())]);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .whitespace_nowrap()
+                    .line_clamp(rows)
+                    .text_ellipsis()
+                    .child(text)
+            });
+            assert_eq!(layout.text(), expected, "{source:?}, {wide:?} in {width}px");
+        }
+        cx.quit();
+    }
+
+    #[crate::test]
     fn text_layout_maps_byte_offsets_across_hard_lines(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));
