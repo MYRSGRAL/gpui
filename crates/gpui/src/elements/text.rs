@@ -785,7 +785,7 @@ impl TextMeasure {
         }
 
         let mut elisions = SmallVec::new();
-        let (text, runs, cut) = if text_style.line_clamp == Some(0) {
+        let (text, runs, cut_start) = if text_style.line_clamp == Some(0) {
             (SharedString::default(), Cow::Borrowed(&[][..]), None)
         } else if let Some(hard_line_end) = hard_line_end {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
@@ -815,8 +815,8 @@ impl TextMeasure {
                     &truncation_affix,
                     runs,
                 );
-                let cut = text.len() - truncation_affix.len()..source.len();
-                (text, Cow::Owned(runs), Some(cut))
+                let start = text.len() - truncation_affix.len();
+                (text, Cow::Owned(runs), Some(start))
             }
         } else if truncate_width.is_some()
             && let Some(max_lines) = text_style.line_clamp
@@ -848,7 +848,7 @@ impl TextMeasure {
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
-                line_wrapper.truncate_wrapped_line_with_cut(
+                line_wrapper.truncate_wrapped_line_with_cut_start(
                     text.clone(),
                     wrap_width,
                     max_lines,
@@ -904,7 +904,7 @@ impl TextMeasure {
                 // already measured untruncated this frame.
                 (text.clone(), Cow::Borrowed(runs.as_slice()), None)
             } else {
-                line_wrapper.truncate_line_with_cut(
+                line_wrapper.truncate_line_with_cut_start(
                     text.clone(),
                     truncate_width,
                     &truncation_affix,
@@ -915,10 +915,11 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()), None)
         };
-        if let Some(removed) = cut
+        if let Some(shown_start) = cut_start
             && (truncate_from != TruncateFrom::End || !truncation_affix.is_empty())
         {
-            let shown_start = removed.start;
+            let suffix_len = text.len() - shown_start - truncation_affix.len();
+            let removed = shown_start..source.len() - suffix_len;
             elisions.extend(TextElision::from_cut(
                 source,
                 removed,
