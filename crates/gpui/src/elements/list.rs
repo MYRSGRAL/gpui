@@ -1497,6 +1497,7 @@ impl StateInner {
         );
 
         let mut cursor = self.items.cursor::<Count>(());
+        let mut measured_anchor_item = None;
 
         // Scrolling up can pass items that have yet to be measured, so measure them to find
         // the one that the distance leads to.
@@ -1508,14 +1509,14 @@ impl StateInner {
             while scroll_top.item_ix > 0
                 && let Some(item) = cursor.item()
             {
+                let mut element = None;
                 let size = item.size().unwrap_or_else(|| {
-                    render_item(scroll_top.item_ix, window, cx).layout_as_root(
-                        available_item_space,
-                        window,
-                        cx,
-                    )
+                    element
+                        .insert(render_item(scroll_top.item_ix, window, cx))
+                        .layout_as_root(available_item_space, window, cx)
                 });
                 if distance <= size.height || !self.is_item_ready(scroll_top.item_ix, cx) {
+                    measured_anchor_item = element.map(|element| (element, size));
                     break;
                 }
                 distance -= size.height;
@@ -1540,14 +1541,21 @@ impl StateInner {
             {
                 (size, self.is_item_ready(item_index, cx))
             } else {
-                let text_start = (visible_height >= available_height)
-                    .then(|| window.text_system().layout_index());
-                let mut element = render_item(item_index, window, cx);
-                let element_size = element.layout_as_root(available_item_space, window, cx);
-                if let Some(text_start) = text_start {
-                    let text = window.text_system().hold_layouts(text_start);
-                    self.overdraw_text.borrow_mut().insert(item_index, text);
-                }
+                let (element, element_size) = measured_anchor_item
+                    .take()
+                    // Для строк в overdraw нужен диапазон текстовых раскладок из этого прохода.
+                    .filter(|_| ix == 0 && visible_height < available_height)
+                    .unwrap_or_else(|| {
+                        let text_start = (visible_height >= available_height)
+                            .then(|| window.text_system().layout_index());
+                        let mut element = render_item(item_index, window, cx);
+                        let size = element.layout_as_root(available_item_space, window, cx);
+                        if let Some(text_start) = text_start {
+                            let text = window.text_system().hold_layouts(text_start);
+                            self.overdraw_text.borrow_mut().insert(item_index, text);
+                        }
+                        (element, size)
+                    });
                 let ready = self.is_item_ready(item_index, cx);
                 if ix == 0
                     && ready
@@ -7370,6 +7378,41 @@ mod test {
                 list_offset(0, 0.),
                 "{alignment:?}"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn test_wheel_scroll_up_renders_new_anchor_once(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            let state = ListState::new(200, alignment, px(0.));
+            let renders = Rc::new(RefCell::new([0; 200]));
+            let painted = Rc::new(RefCell::new(Vec::new()));
+            let draw = |cx: &mut VisualTestContext| {
+                let renders = renders.clone();
+                let painted = painted.clone();
+                draw_list(
+                    &state,
+                    200.,
+                    move |ix| {
+                        renders.borrow_mut()[ix] += 1;
+                        painted_item(ix, 20., &painted)
+                    },
+                    cx,
+                );
+            };
+            state.scroll_to(list_offset(100, 0.));
+            draw(cx);
+            assert_eq!(renders.borrow()[99], 0);
+            painted.borrow_mut().clear();
+
+            simulate_wheel(10., cx);
+            draw(cx);
+
+            assert_eq!(state.logical_scroll_top(), list_offset(99, 10.));
+            assert_eq!(painted.borrow().first(), Some(&(99, px(-10.), px(10.))));
+            assert_eq!(renders.borrow()[99], 1, "{alignment:?}");
         }
     }
 
