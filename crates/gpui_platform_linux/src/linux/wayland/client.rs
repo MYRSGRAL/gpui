@@ -539,8 +539,11 @@ impl WaylandClientState {
 
     /// What the held key `keycode` types when it repeats.
     fn repeated_keystroke(&self, keycode: Keycode) -> Option<Keystroke> {
+        // Сочетания клавиш берутся из текущей раскладки. Составной символ
+        // остаётся в кеше для текстового повтора после отпускания модификатора.
         if let Some((composed, keystroke)) = &self.repeat.composed
             && *composed == keycode
+            && self.modifiers.is_subset_of(&Modifiers::shift())
         {
             return Some(keystroke.clone());
         }
@@ -3830,6 +3833,9 @@ pub(super) mod test_client;
 
 #[cfg(test)]
 mod tests {
+    use gpui::{
+        App, Empty, InputHandler, PlatformInputHandler, TestAppContext, UTF16Selection, Window,
+    };
     use std::{
         cell::Cell,
         fs::OpenOptions,
@@ -4704,34 +4710,119 @@ mod tests {
         );
     }
 
-    #[test]
-    fn composed_keys_the_compositor_repeats_keep_their_text() {
-        const APOSTROPHE: u32 = 48;
-        const E: u32 = 26;
-        const KEYMAP: &str = r#"xkb_keymap {
-            xkb_keycodes "gpui" { <AD03> = 26; <AC11> = 48; <COMP> = 135; };
-            xkb_types "gpui" { type "ONE_LEVEL" { modifiers = None; }; };
-            xkb_compat "gpui" { };
-            xkb_symbols "gpui" {
-                key <AD03> { [ e ] };
-                key <AC11> { [ apostrophe ] };
-                key <COMP> { [ Multi_key ] };
-            };
-        };"#;
-        const COMPOSE_KEY: u32 = 135;
+    struct InsertedText(Rc<RefCell<String>>);
+
+    impl InputHandler for InsertedText {
+        fn selected_text_range(
+            &mut self,
+            _: bool,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<UTF16Selection> {
+            None
+        }
+
+        fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+            None
+        }
+
+        fn text_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<String> {
+            None
+        }
+
+        fn replace_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            text: &str,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+            self.0.borrow_mut().push_str(text);
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _: Option<Range<usize>>,
+            _: &str,
+            _: Option<Range<usize>>,
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+        fn bounds_for_range(
+            &mut self,
+            _: Range<usize>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<Bounds<Pixels>> {
+            None
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _: Point<Pixels>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Option<usize> {
+            None
+        }
+    }
+
+    #[gpui::test]
+    fn composed_keys_the_compositor_repeats_keep_their_text(cx: &mut TestAppContext) {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "evdev",
+            "pc105",
+            "us",
+            "altgr-intl",
+            Some("compose:menu".to_owned()),
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("карта клавиатуры");
+        let keycode = |name| keymap.key_by_name(name).expect("код клавиши");
+        let compose = keycode("MENU");
+        let apostrophe = keycode("AC11");
+        let e = keycode("AD03");
+        let control = keycode("LCTL");
+        let shift = keycode("LFSH");
+        let altgr = keycode("RALT");
+        let keymap_text = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
 
         let client = TestClient::connect();
-        let window = client.open_window();
-        let texts = Rc::new(RefCell::new(Vec::new()));
+        let mut window = client.open_window();
+        let inserted = Rc::new(RefCell::new(String::new()));
+        let handler = cx
+            .add_window(|_, _| Empty)
+            .update(cx, |_, window, cx| {
+                PlatformInputHandler::new(
+                    window.to_async(cx),
+                    Box::new(InsertedText(inserted.clone())),
+                )
+            })
+            .expect("обработчик текстового ввода");
+        window.set_input_handler(handler);
+        let keys = Rc::new(RefCell::new(Vec::new()));
         window.on_input(Box::new({
-            let texts = texts.clone();
+            let keys = keys.clone();
             move |input| {
                 if let PlatformInput::KeyDown(event) = input {
-                    texts
-                        .borrow_mut()
-                        .push((event.keystroke.key_char, event.is_held));
+                    keys.borrow_mut().push((event.keystroke, event.is_held));
                 }
-                gpui::DispatchEventResult::default()
+                gpui::DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                }
             }
         }));
 
@@ -4740,8 +4831,8 @@ mod tests {
             &keyboard,
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
-                fd: keymap_file(KEYMAP.as_bytes()),
-                size: KEYMAP.len() as u32,
+                fd: keymap_file(keymap_text.as_bytes()),
+                size: keymap_text.len() as u32,
             },
         );
         client.send(
@@ -4759,10 +4850,9 @@ mod tests {
             )
         };
         enter();
-        let context = new_xkb_context().expect("xkb context");
         let table = xkb::compose::Table::new_from_buffer(
             &context,
-            "<Multi_key> <apostrophe> <e> : \"é\" eacute\n",
+            "<Multi_key> <apostrophe> <e> : \"é\" eacute\n<dead_acute> <e> : \"é\" eacute\n",
             "C",
             xkb::compose::FORMAT_TEXT_V1,
             xkb::compose::COMPILE_NO_FLAGS,
@@ -4772,33 +4862,80 @@ mod tests {
             &table,
             xkb::compose::STATE_NO_FLAGS,
         ));
-        let send_key = |keycode: u32, state| {
+        let send_key = |keycode: Keycode, state| {
             client.send(
                 &keyboard,
                 wl_keyboard::Event::Key {
                     serial: 2,
                     time: 0,
-                    key: keycode - MIN_KEYCODE,
+                    key: keycode.raw() - MIN_KEYCODE,
                     state: WEnum::Value(state),
                 },
             );
-            texts.take()
+            (keys.take(), inserted.take())
         };
-        let text = |text: &str, is_held| [(Some(text.to_owned()), is_held)];
+        let mut compositor_state = xkb::State::new(&keymap);
+        let mut update_modifier = |keycode, key_state, direction| {
+            assert_eq!(send_key(keycode, key_state), (Vec::new(), String::new()));
+            compositor_state.update_key(keycode, direction);
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Modifiers {
+                    serial: 2,
+                    mods_depressed: compositor_state.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+                    mods_latched: 0,
+                    mods_locked: 0,
+                    group: 0,
+                },
+            );
+        };
+        let stroke = |key: &str, text: Option<&str>, modifiers, is_held| {
+            (
+                vec![(
+                    Keystroke {
+                        key: key.to_owned(),
+                        key_char: text.map(str::to_owned),
+                        modifiers,
+                    },
+                    is_held,
+                )],
+                text.unwrap_or_default().to_owned(),
+            )
+        };
 
         use wl_keyboard::KeyState::{Pressed, Released, Repeated};
+        use xkb::KeyDirection::{Down, Up};
+        let unmodified = Modifiers::default();
+        let unfinished_repeat = stroke("'", None, unmodified, true);
+        let composed_press = stroke("é", Some("é"), unmodified, false);
+        let composed_repeat = stroke("é", Some("é"), unmodified, true);
         for release in [true, false] {
-            send_key(COMPOSE_KEY, Pressed);
-            send_key(COMPOSE_KEY, Released);
-            // The sequence isn't finished, so holding its second key types nothing either.
-            assert_eq!(send_key(APOSTROPHE, Pressed), [(None, false)]);
-            assert_eq!(send_key(APOSTROPHE, Repeated), [(None, true)]);
-            send_key(APOSTROPHE, Released);
-            assert_eq!(send_key(E, Pressed), text("é", false));
-            assert_eq!(send_key(E, Repeated), text("é", true));
-            assert_eq!(send_key(E, Repeated), text("é", true));
+            send_key(compose, Pressed);
+            send_key(compose, Released);
+            // Смена модификаторов не вставляет текст из незавершённой последовательности.
+            assert_eq!(
+                send_key(apostrophe, Pressed),
+                stroke("'", None, unmodified, false)
+            );
+            assert_eq!(send_key(apostrophe, Repeated), unfinished_repeat);
+            update_modifier(shift, Pressed, Down);
+            assert_eq!(send_key(apostrophe, Repeated), unfinished_repeat);
+            update_modifier(shift, Released, Up);
+            update_modifier(control, Pressed, Down);
+            assert!(send_key(apostrophe, Repeated).1.is_empty());
+            update_modifier(control, Released, Up);
+            send_key(apostrophe, Released);
+            assert_eq!(send_key(e, Pressed), composed_press);
+            assert_eq!(send_key(e, Repeated), composed_repeat);
+            update_modifier(control, Pressed, Down);
+            assert_eq!(
+                send_key(e, Repeated),
+                stroke("e", None, Modifiers::control(), true)
+            );
+            update_modifier(control, Released, Up);
+            assert_eq!(send_key(e, Repeated), composed_repeat);
             if release {
-                send_key(E, Released);
+                send_key(e, Released);
             } else {
                 client.send(
                     &keyboard,
@@ -4810,8 +4947,20 @@ mod tests {
                 enter();
             }
             // The next press went to an input method, which passes on only the repeats.
-            assert_eq!(send_key(E, Repeated), text("e", true));
+            assert_eq!(
+                send_key(e, Repeated),
+                stroke("e", Some("e"), unmodified, true)
+            );
         }
+
+        update_modifier(altgr, Pressed, Down);
+        assert!(send_key(apostrophe, Pressed).1.is_empty());
+        update_modifier(altgr, Released, Up);
+        assert!(send_key(apostrophe, Repeated).1.is_empty());
+        send_key(apostrophe, Released);
+        assert_eq!(send_key(e, Pressed), composed_press);
+        assert_eq!(send_key(e, Repeated), composed_repeat);
+        send_key(e, Released);
     }
 
     #[test]
