@@ -539,6 +539,57 @@ mod tests {
     };
 
     #[test]
+    fn tile_filter_matches_individual_queries() {
+        use crate::{AtlasTextureId, AtlasTextureKind, TileId, size};
+
+        let texture = AtlasTextureId {
+            kind: AtlasTextureKind::Monochrome,
+            index: 0,
+        };
+        let other = AtlasTextureId {
+            kind: AtlasTextureKind::Subpixel,
+            index: 0,
+        };
+        let bounds = |x, y, width| {
+            Bounds::new(
+                point(DevicePixels(x), DevicePixels(y)),
+                size(DevicePixels(width), DevicePixels(8)),
+            )
+        };
+        let mut changes = AtlasChanges::default();
+        // Фрагменты внутри широкой записи не должны скрыть её правый край.
+        changes.add(texture, bounds(10, 0, 80));
+        for x in (1..=15).rev() {
+            changes.add(other, bounds(4 * x, 12, 3));
+        }
+        let check = |changes: &AtlasChanges| {
+            let touches = changes.tile_filter(512).expect("индекс записей атласа");
+            for texture_id in [texture, other] {
+                for x in 0..=96 {
+                    for y in [0, 8, 12, 20, 32, 63, 64, 72] {
+                        let tile = AtlasTile {
+                            texture_id,
+                            tile_id: TileId(0),
+                            padding: 0,
+                            bounds: bounds(x, y, 2),
+                        };
+                        assert_eq!(touches(&tile), changes.touches(&tile), "{tile:?}");
+                    }
+                }
+            }
+        };
+        check(&changes);
+        let mut column = AtlasChanges::default();
+        for y in (1..=8).rev() {
+            column.add(texture, bounds(12, y * 8, 4));
+        }
+        check(&column);
+        assert!(changes.tile_filter(1).is_none());
+        changes.add_texture(other);
+        assert!(changes.tile_filter(512).is_none());
+    }
+
+    #[test]
     fn path_damage_tracks_paint_and_geometry_with_equal_bounds() {
         use crate::{PaintedPath, PathBuilder, black, px, size, white};
 
