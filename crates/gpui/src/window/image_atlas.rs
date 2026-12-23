@@ -246,11 +246,23 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
+        let probe_untracked_frames = data.svg.is_none()
+            && (!rendered_painted.is_empty() || records.painted_image_keys().next().is_some())
+            && !self.owners.indices.contains_key(&data.id);
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
                 frame_index,
             };
+            // Платформенный атлас может содержать плитку без записи о рисовании.
+            if probe_untracked_frames
+                && matches!(
+                    sprite_atlas.get_or_insert_with(params.into(), &mut || Ok(None)),
+                    Ok(None)
+                )
+            {
+                continue;
+            }
             let key = ImageTileKey::Frame(params);
             if rendered_painted.contains(&key) || records.contains_painted_image(key) {
                 if let Some(tile) = self.resident_tiles.get_mut(&key) {
@@ -2019,6 +2031,54 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_absent_image_skips_platform_removal() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let visible = make_test_render_image(1, 8, 8);
+        let visible_key = atlas.record(&mut cache, &visible, 0);
+        let mut records = super::FrameRecords::default();
+        records.push_painted_image(visible_key);
+
+        let elsewhere = make_test_render_image(1, 8, 8);
+        cache.request_drop(&elsewhere, &atlas, &[visible_key], &records);
+        cache.request_drop(&elsewhere, &atlas, &[], &records);
+
+        assert_eq!(atlas.removals.get(), 0);
+    }
+
+    #[test]
+    fn dropping_a_platform_only_image_respects_paints() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let visible = make_test_render_image(1, 8, 8);
+        let visible_key = atlas.record(&mut cache, &visible, 0);
+        let image = make_test_render_image(1, 8, 8);
+        let params = crate::RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        let key = super::ImageTileKey::Frame(params);
+        let mut records = super::FrameRecords::default();
+        records.push_painted_image(visible_key);
+        let mut pinned_records = super::FrameRecords::default();
+        pinned_records.push_painted_image(key);
+
+        for lookup_fails in [false, true] {
+            atlas.insert_image_on_texture(params, 1).unwrap();
+            atlas.lookup_fails.set(lookup_fails);
+
+            cache.request_drop(&image, &atlas, &[key], &records);
+            assert!(atlas.contains(&params.into()));
+            cache.request_drop(&image, &atlas, &[visible_key], &pinned_records);
+            assert!(atlas.contains(&params.into()));
+
+            cache.request_drop(&image, &atlas, &[visible_key], &records);
+            assert!(!atlas.contains(&params.into()));
+        }
+        assert_eq!(atlas.removals.get(), 2);
+    }
+
+    #[test]
     fn a_drop_reaches_each_atlas_and_waits_for_the_last_paint() {
         let image = make_test_render_image(1, 8, 8);
         let params = crate::RenderImageParams {
@@ -2279,6 +2339,8 @@ mod tests {
     struct FixedTextureBytesAtlas {
         texture_bytes: usize,
         keys: RefCell<super::FxHashMap<AtlasKey, crate::AtlasTile>>,
+        removals: Cell<usize>,
+        lookup_fails: Cell<bool>,
     }
 
     impl FixedTextureBytesAtlas {
@@ -2302,6 +2364,8 @@ mod tests {
             Self {
                 texture_bytes,
                 keys: RefCell::default(),
+                removals: Cell::default(),
+                lookup_fails: Cell::default(),
             }
         }
 
@@ -2335,10 +2399,12 @@ mod tests {
                 Option<(crate::Size<DevicePixels>, Cow<'a, [u8]>)>,
             >,
         ) -> anyhow::Result<Option<crate::AtlasTile>> {
+            anyhow::ensure!(!self.lookup_fails.get(), "Атлас недоступен для поиска");
             Ok(self.keys.borrow().get(&key).copied())
         }
 
         fn remove(&self, key: &AtlasKey) {
+            self.removals.set(self.removals.get() + 1);
             self.keys.borrow_mut().remove(key);
         }
 
