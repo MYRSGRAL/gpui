@@ -902,26 +902,10 @@ impl Scene {
         }
     }
 
-    /// Removes primitives strictly behind and completely contained within a later
-    /// opaque, unrounded, borderless solid quad (inset by 1 px for edge safety).
-    fn cull_occluded(&mut self) {
-        const MAX_OCCLUDERS: usize = 8;
-        // На малых сетках линейный обход дешевле. В крупных сценах считаем
-        // фактические сравнения, чтобы не строить дерево при ранних совпадениях.
-        const MIN_INDEXED_PASSES: usize = 256;
-        const FULL_SCANS_BEFORE_INDEX: usize = 16;
-        if !self.native_views.is_empty() || self.quads.is_empty() {
-            return;
-        }
-        // Custom passes are sorted by draw order. A pass that runs after a
-        // cover sees the cover itself, so only earlier reads can block culling.
-        let readers = self
-            .customs
-            .iter()
-            .position(|custom| custom.reads_target)
-            .map_or(&[][..], |first| &self.customs[first..]);
-        let mut read_index = TargetReadIndex::default();
-        let mut scan_budget = readers.len().saturating_mul(FULL_SCANS_BEFORE_INDEX);
+    fn collect_occluders(
+        &self,
+        mut blocks_read: impl FnMut(&Quad) -> bool,
+    ) -> SmallVec<[Occluder; MAX_OCCLUDERS]> {
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
         let mut smallest_index = 0usize;
         let mut smallest_area = f32::INFINITY;
@@ -930,25 +914,7 @@ impl Scene {
                 if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
                     continue;
                 }
-                let blocked = if readers.len() >= MIN_INDEXED_PASSES && scan_budget == 0 {
-                    read_index.overlaps_before(readers, quad)
-                } else {
-                    let mut iter = readers.iter();
-                    let hit = iter
-                        .by_ref()
-                        .take_while(|custom| custom.order < quad.order)
-                        .any(|custom| {
-                            custom.reads_target
-                                && custom.bounds.intersects(&quad.bounds)
-                                && custom
-                                    .bounds
-                                    .intersect(&custom.content_mask.bounds)
-                                    .intersects(&quad.bounds)
-                        });
-                    scan_budget = scan_budget.saturating_sub(readers.len() - iter.len());
-                    hit
-                };
-                if blocked {
+                if blocks_read(quad) {
                     continue;
                 }
                 if occluders
@@ -977,6 +943,52 @@ impl Scene {
                 }
             }
         }
+        occluders
+    }
+
+    /// Removes primitives strictly behind and completely contained within a later
+    /// opaque, unrounded, borderless solid quad (inset by 1 px for edge safety).
+    fn cull_occluded(&mut self) {
+        const MIN_INDEXED_PASSES: usize = 256;
+        const FULL_SCANS_BEFORE_INDEX: usize = 16;
+        if !self.native_views.is_empty() || self.quads.is_empty() {
+            return;
+        }
+        // Custom passes are sorted by draw order. A pass that runs after a
+        // cover sees the cover itself, so only earlier reads can block culling.
+        let readers = self
+            .customs
+            .iter()
+            .position(|custom| custom.reads_target)
+            .map_or(&[][..], |first| &self.customs[first..]);
+        let scan = |quad: &Quad, iter: &mut std::slice::Iter<'_, PaintCustom>| {
+            iter.take_while(|custom| custom.order < quad.order)
+                .any(|custom| {
+                    custom.reads_target
+                        && custom.bounds.intersects(&quad.bounds)
+                        && custom
+                            .bounds
+                            .intersect(&custom.content_mask.bounds)
+                            .intersects(&quad.bounds)
+                })
+        };
+        // На малых сетках линейный обход дешевле. В крупных сценах считаем
+        // фактические сравнения, чтобы не строить дерево при ранних совпадениях.
+        let occluders = if readers.len() < MIN_INDEXED_PASSES {
+            self.collect_occluders(|quad| scan(quad, &mut readers.iter()))
+        } else {
+            let mut index = TargetReadIndex::default();
+            let mut scan_budget = readers.len().saturating_mul(FULL_SCANS_BEFORE_INDEX);
+            self.collect_occluders(|quad| {
+                if scan_budget == 0 {
+                    return index.overlaps_before(readers, quad);
+                }
+                let mut iter = readers.iter();
+                let hit = scan(quad, &mut iter);
+                scan_budget = scan_budget.saturating_sub(readers.len() - iter.len());
+                hit
+            })
+        };
         if occluders.is_empty() {
             return;
         }
@@ -2392,6 +2404,8 @@ impl From<PaintedPath> for Primitive {
         Primitive::Path(path)
     }
 }
+
+const MAX_OCCLUDERS: usize = 8;
 
 #[derive(Copy, Clone, Debug)]
 struct Occluder {

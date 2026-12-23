@@ -642,6 +642,7 @@ impl PageTree {
             + self.internal_pages.capacity() * size_of::<InternalPage>()
     }
 
+    #[inline(always)]
     fn search(
         &self,
         tier: usize,
@@ -699,6 +700,7 @@ impl PageTree {
         }
     }
 
+    #[inline(always)]
     fn insert(&mut self, bounds: NodeBounds, key: Key, insert_path: &mut Vec<PathStep>) {
         let Some(root) = self.root else {
             let mut page = LeafPage::new();
