@@ -16,7 +16,8 @@ use super::{
     tab_stop::{TabStopMap, TabStopOperation},
 };
 use crate::{
-    AtlasTextureId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId, WindowControlArea,
+    AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId,
+    WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperations, Primitive, SpriteAnimation},
@@ -30,11 +31,25 @@ use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
 type SparseMap<V> = SparseSecondaryMap<FrameRecordId, V, FxBuildHasher>;
 use smallvec::SmallVec;
 use std::{
+    any::TypeId,
     cell::Cell,
     mem,
     ops::{ControlFlow, Range},
     rc::Rc,
 };
+
+pub(super) struct DragOverHoverBinding {
+    pub(super) owner: EntityId,
+    pub(super) hitbox_id: HitboxId,
+    pub(super) dragged_type: TypeId,
+    pub(super) was_hovered: bool,
+}
+
+#[derive(Default)]
+struct DragOverHoverBindings {
+    paint_generation: u64,
+    hitboxes: SmallVec<[DragOverHoverBinding; 1]>,
+}
 
 new_key_type! {
     /// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
@@ -168,6 +183,7 @@ struct SparseMapRetention {
     window_control_hitboxes: BufferRetention,
     native_view_hitboxes: BufferRetention,
     outer_groups: BufferRetention,
+    drag_over_hover: BufferRetention,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: BufferRetention,
 }
@@ -591,6 +607,7 @@ pub(crate) struct FrameRecords {
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
+    drag_over_hover: SparseMap<DragOverHoverBindings>,
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
     sparse_retention: SparseMapRetention,
@@ -633,6 +650,7 @@ impl Default for FrameRecords {
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
+            drag_over_hover: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
             sparse_retention: SparseMapRetention::default(),
@@ -723,6 +741,21 @@ impl FrameRecords {
 
     pub(crate) fn is_reusable(&self, id: FrameRecordId) -> bool {
         self.records.get(id).is_some_and(|record| record.painted)
+    }
+
+    pub(super) fn record_drag_over_hover(&mut self, hitbox: DragOverHoverBinding) {
+        let bindings = Self::sparse_entry(&mut self.drag_over_hover, self.current);
+        bindings.paint_generation = self.frame_generation;
+        bindings.hitboxes.push(hitbox);
+    }
+
+    pub(super) fn reused_drag_over_hover_bindings(
+        &self,
+    ) -> impl Iterator<Item = &DragOverHoverBinding> {
+        self.drag_over_hover
+            .values()
+            .filter(|bindings| bindings.paint_generation != self.frame_generation)
+            .flat_map(|bindings| &bindings.hitboxes)
     }
 
     pub(crate) fn bind_outer_group(
@@ -1037,6 +1070,10 @@ impl FrameRecords {
             &mut self.outer_groups,
             &mut self.sparse_retention.outer_groups,
         );
+        shrink_sparse_map(
+            &mut self.drag_over_hover,
+            &mut self.sparse_retention.drag_over_hover,
+        );
         #[cfg(any(test, feature = "test-support"))]
         shrink_sparse_map(
             &mut self.debug_bounds,
@@ -1062,6 +1099,9 @@ impl FrameRecords {
         }
         if !self.outer_groups.is_empty() {
             self.outer_groups.remove(id);
+        }
+        if !self.drag_over_hover.is_empty() {
+            self.drag_over_hover.remove(id);
         }
         #[cfg(any(test, feature = "test-support"))]
         if !self.debug_bounds.is_empty() {
@@ -2587,6 +2627,9 @@ mod tests {
             records.end_record();
             records.begin_paint(child);
             records.push_window_control_hitbox(WindowControlArea::Drag, HitboxId::placeholder());
+            records
+                .drag_over_hover
+                .insert(child, DragOverHoverBindings::default());
             if index > 0 {
                 records.push_debug_bounds(format!("node-{index}"), Bounds::default());
             }
@@ -2599,8 +2642,10 @@ mod tests {
 
         let kept = kept.expect("kept child");
         let peak_wc_cap = records.window_control_hitboxes.capacity();
+        let peak_drag_cap = records.drag_over_hover.capacity();
         let peak_dbg_cap = records.debug_bounds.capacity();
         assert!(peak_wc_cap >= count);
+        assert!(peak_drag_cap >= count);
         assert!(peak_dbg_cap >= count - 1);
 
         // Drop every sparse child except `kept` (leaving `debug_bounds` empty and
@@ -2616,12 +2661,16 @@ mod tests {
             step_kept(&mut records, &mut freed);
         }
         assert_eq!(records.window_control_hitboxes.capacity(), peak_wc_cap);
+        assert_eq!(records.drag_over_hover.capacity(), peak_drag_cap);
         assert_eq!(records.debug_bounds.capacity(), peak_dbg_cap);
         assert!(records.window_control_hitboxes.contains_key(kept));
         assert!(records.debug_bounds.is_empty());
 
         // Frame 64 crosses the hysteresis window and rebuilds both sparse maps smaller.
         step_kept(&mut records, &mut freed);
+        assert!(records.drag_over_hover.capacity() < peak_drag_cap / 4);
+        assert_eq!(records.drag_over_hover.len(), 1);
+        assert!(records.drag_over_hover.contains_key(kept));
         assert!(
             records.window_control_hitboxes.capacity() < peak_wc_cap / 4,
             "expected window_control_hitboxes capacity < {}, got {}",

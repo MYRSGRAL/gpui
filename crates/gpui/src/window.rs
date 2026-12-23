@@ -95,8 +95,8 @@ use focus::AnyWindowFocusListener;
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
-    CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
-    FrameRecordsCheckpoint, FreedRecords,
+    CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
+    FrameRecords, FrameRecordsCheckpoint, FreedRecords,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
@@ -204,6 +204,21 @@ impl WindowInvalidator {
     }
 
     pub(crate) fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
+        self.invalidate_view_with(entity, cx, |cx| {
+            cx.push_effect(Effect::Notify { emitter: entity });
+        })
+    }
+
+    fn invalidate_view_locally(&self, entity: EntityId, cx: &mut App) {
+        self.invalidate_view_with(entity, cx, |_| {});
+    }
+
+    fn invalidate_view_with(
+        &self,
+        entity: EntityId,
+        cx: &mut App,
+        on_frame_required: impl FnOnce(&mut App),
+    ) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         if inner.notified_view_ids.insert(entity) {
@@ -227,7 +242,7 @@ impl WindowInvalidator {
             if became_dirty {
                 profiler::journal::record_frame_pending(window_id, dirty_at);
             }
-            cx.push_effect(Effect::Notify { emitter: entity });
+            on_frame_required(cx);
             if let Some(waker) = waker {
                 waker();
             }
@@ -1430,8 +1445,9 @@ pub struct Window {
     text_style_stack: Vec<TextStyleRefinement>,
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
-    element_opacity: f32,
     deferred_drag_opacity: Option<DeferredOpacity>,
+    pending_drag_over_updates: FxHashSet<EntityId>,
+    element_opacity: f32,
     pub(crate) prepaint_group_hover: SmallVec<[EnclosingGroup; 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2650,8 +2666,9 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
-            element_opacity: 1.0,
             deferred_drag_opacity: None,
+            pending_drag_over_updates: FxHashSet::default(),
+            element_opacity: 1.0,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4209,6 +4226,9 @@ impl Window {
         }
 
         self.sweep_freed_records(prev_root);
+        if !full_refresh && let Some(dragged) = cx.active_drag_value() {
+            self.schedule_drag_over_updates(dragged.as_ref().type_id());
+        }
 
         self.dirty_views.clear();
         self.rendered_frame.window_active = self.active.get();
@@ -5056,6 +5076,51 @@ impl Window {
                 &previous,
                 &(start..self.text_system.layout_index()),
             );
+        }
+    }
+
+    pub(crate) fn record_drag_over_hover(&mut self, hitbox_id: HitboxId, dragged_type: TypeId) {
+        if self.invalidator.is_paint()
+            && !self.rendered_frame.records.is_at_root()
+            && let Some(owner) = self.rendered_entity_stack.last().copied()
+        {
+            let was_hovered = hitbox_id.is_hovered(self);
+            self.rendered_frame
+                .records
+                .record_drag_over_hover(DragOverHoverBinding {
+                    owner,
+                    hitbox_id,
+                    dragged_type,
+                    was_hovered,
+                });
+        }
+    }
+
+    fn schedule_drag_over_updates(&mut self, dragged_type: TypeId) {
+        // После очистки старых записей здесь остаются только hitbox текущей сцены.
+        let mut pending = mem::take(&mut self.pending_drag_over_updates);
+        let needs_callback = pending.is_empty();
+        for binding in self
+            .rendered_frame
+            .records
+            .reused_drag_over_hover_bindings()
+        {
+            if binding.dragged_type == dragged_type
+                && binding.hitbox_id.is_hovered(self) != binding.was_hovered
+            {
+                pending.insert(binding.owner);
+            }
+        }
+        self.pending_drag_over_updates = pending;
+        if needs_callback && !self.pending_drag_over_updates.is_empty() {
+            self.on_next_frame(|window, cx| {
+                let pending = mem::take(&mut window.pending_drag_over_updates);
+                if cx.has_active_drag() {
+                    for owner in pending {
+                        window.invalidator.invalidate_view_locally(owner, cx);
+                    }
+                }
+            });
         }
     }
 

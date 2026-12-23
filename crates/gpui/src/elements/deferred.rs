@@ -543,21 +543,41 @@ mod tests {
 
         assert_eq!(drag_frames, [colors_with_drag; 3]);
 
-        root.update(cx, |root, cx| {
-            root.occludes = true;
-            cx.notify();
+        let panel_notifications = Rc::new(Cell::new(0));
+        let _observation = root.update(cx, |root, cx| {
+            let panel_notifications = panel_notifications.clone();
+            cx.observe(&root.panel, move |_, _, _| {
+                panel_notifications.set(panel_notifications.get() + 1);
+            })
         });
-        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
-        assert_eq!(colors(cx), colors_without_drag);
+        for (occludes, expected) in [(true, colors_without_drag), (false, colors_with_drag)] {
+            let before = renders.get();
+            root.update(cx, |root, cx| {
+                root.occludes = occludes;
+                cx.notify();
+            });
+            colors(cx);
+            assert_eq!(renders.get(), before);
+
+            let callbacks = cx.update(|window, cx| window.simulate_next_frame(cx));
+            assert_eq!(colors(cx), expected);
+            assert_eq!(callbacks, 1);
+            assert_eq!(renders.get(), before + 1);
+
+            root.update(cx, |_, cx| cx.notify());
+            assert_eq!(colors(cx), expected);
+            assert_eq!(renders.get(), before + 1);
+            assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        }
+        assert_eq!(panel_notifications.get(), 0);
 
         root.update(cx, |root, cx| {
-            root.occludes = false;
             root.panel.update(cx, |panel, cx| {
                 panel.opacity = 0.0;
                 cx.notify();
             });
-            cx.notify();
         });
+        assert_eq!(panel_notifications.get(), 1);
         cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
         assert_eq!(colors(cx), colors_with_drag);
 

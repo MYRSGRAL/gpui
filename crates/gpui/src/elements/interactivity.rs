@@ -3610,6 +3610,14 @@ impl Interactivity {
                 let Some(drag) = &self.drag_drop else {
                     return;
                 };
+                let dragged_type = value.type_id();
+                if drag
+                    .drag_over_styles
+                    .iter()
+                    .any(|(state_type, _)| *state_type == dragged_type)
+                {
+                    window.record_drag_over_hover(hitbox.id, dragged_type);
+                }
                 if let Some(predicate) = &drag.can_drop_predicate
                     && !predicate(value, window, cx)
                 {
@@ -3618,14 +3626,14 @@ impl Interactivity {
                 for (state_type, group_drag_style) in &drag.group_drag_over_styles {
                     if let Some(group_hitbox_id) =
                         GroupHitboxes::get(&group_drag_style.group, window, cx)
-                        && *state_type == value.type_id()
+                        && *state_type == dragged_type
                         && group_hitbox_id.is_hovered(window)
                     {
                         style.refine(&group_drag_style.style);
                     }
                 }
                 for (state_type, build_drag_over_style) in &drag.drag_over_styles {
-                    if *state_type == value.type_id() && hitbox.is_hovered(window) {
+                    if *state_type == dragged_type && hitbox.is_hovered(window) {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
                 }
