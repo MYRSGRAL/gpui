@@ -931,6 +931,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn image_keeps_intrinsic_size_when_percentages_cannot_resolve(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        for element in [
+            img(image.clone()).w(relative(0.5)),
+            img(image.clone()).h(relative(0.5)),
+            img(image).w(relative(0.5)).border(px(0.4)).p(px(0.4)),
+        ] {
+            window.draw(
+                point(px(0.), px(0.)),
+                crate::AvailableSpace::min_size(),
+                |_, _| {
+                    div()
+                        .child(element.object_fit(ObjectFit::Fill))
+                        .into_any_element()
+                },
+            );
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .unwrap();
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(px(40.), px(30.)).scale(window.scale_factor())
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let image = test_image_with_size(40, 80);
@@ -962,39 +995,6 @@ mod tests {
                 assert_eq!(
                     sprite.bounds.size,
                     size(px(120.), px(90.)).scale(window.scale_factor())
-                );
-            });
-        }
-    }
-
-    #[gpui::test]
-    fn image_keeps_intrinsic_size_when_percentages_cannot_resolve(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
-        let image = test_image_with_size(40, 30);
-        for element in [
-            img(image.clone()).w(relative(0.5)),
-            img(image.clone()).h(relative(0.5)),
-            img(image).w(relative(0.5)).border(px(0.4)).p(px(0.4)),
-        ] {
-            window.draw(
-                point(px(0.), px(0.)),
-                crate::AvailableSpace::min_size(),
-                |_, _| {
-                    div()
-                        .child(element.object_fit(ObjectFit::Fill))
-                        .into_any_element()
-                },
-            );
-            window.update(|window, _| {
-                let sprite = window
-                    .rendered_frame
-                    .scene
-                    .polychrome_sprites
-                    .last()
-                    .unwrap();
-                assert_eq!(
-                    sprite.bounds.size,
-                    size(px(40.), px(30.)).scale(window.scale_factor())
                 );
             });
         }
