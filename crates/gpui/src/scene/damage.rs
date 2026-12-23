@@ -482,32 +482,47 @@ fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
 }
 
 /// Covers the sprites whose pixels in the atlas were replaced since the last frame.
-fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, mut damage: impl FnMut(DamageRegion)) {
-    let mut add = |tile: &AtlasTile, painted: DamageRegion| {
-        if atlas.touches(tile) {
-            damage(painted);
-        }
-    };
+fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, damage: impl FnMut(DamageRegion)) {
     if atlas.is_empty() {
         return;
     }
+    let count = scene.monochrome_sprites.len()
+        + scene.subpixel_sprites.len()
+        + scene.polychrome_sprites.len();
+    if let Some(touches) = atlas.tile_filter(count) {
+        visit_repainted_tiles(scene, touches, damage);
+    } else {
+        visit_repainted_tiles(scene, |tile| atlas.touches(tile), damage);
+    }
+}
+
+fn visit_repainted_tiles(
+    scene: &Scene,
+    touches: impl Fn(&AtlasTile) -> bool,
+    mut damage: impl FnMut(DamageRegion),
+) {
     for sprite in &scene.monochrome_sprites {
-        add(
-            &sprite.tile,
-            sprite_region(&sprite.bounds, &sprite.content_mask, &sprite.transformation),
-        );
+        if touches(&sprite.tile) {
+            damage(sprite_region(
+                &sprite.bounds,
+                &sprite.content_mask,
+                &sprite.transformation,
+            ));
+        }
     }
     for sprite in &scene.subpixel_sprites {
-        add(
-            &sprite.tile,
-            sprite_region(&sprite.bounds, &sprite.content_mask, &sprite.transformation),
-        );
+        if touches(&sprite.tile) {
+            damage(sprite_region(
+                &sprite.bounds,
+                &sprite.content_mask,
+                &sprite.transformation,
+            ));
+        }
     }
     for sprite in &scene.polychrome_sprites {
-        add(
-            &sprite.tile,
-            DamageRegion::painted(&sprite.bounds, &sprite.content_mask),
-        );
+        if touches(&sprite.tile) {
+            damage(DamageRegion::painted(&sprite.bounds, &sprite.content_mask));
+        }
     }
 }
 
