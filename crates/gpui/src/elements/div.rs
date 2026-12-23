@@ -240,11 +240,12 @@ impl Element for Div {
             (child_max - content_start).into()
         };
         if let Some(handle) = scroll_handle {
-            if self.prepaint_listener.is_some() {
-                handle.set_children(children_bounds.clone());
+            let scroll_bounds = if self.prepaint_listener.is_some() {
+                children_bounds.clone()
             } else {
-                handle.set_children(std::mem::take(&mut children_bounds));
-            }
+                std::mem::take(&mut children_bounds)
+            };
+            handle.set_children(scroll_bounds, &request_layout.child_layout_ids, window);
         }
 
         self.interactivity.prepaint(

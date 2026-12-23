@@ -6537,6 +6537,14 @@ impl Window {
             .scrollbar_gutter(layout_id, self.scale_factor())
     }
 
+    pub(crate) fn layout_is_hidden(&self, layout_id: LayoutId) -> bool {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine
+            .as_ref()
+            .expect("движок раскладки доступен во время prepaint")
+            .layout_is_hidden(layout_id)
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///

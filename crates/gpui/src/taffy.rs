@@ -884,6 +884,10 @@ impl TaffyLayoutEngine {
         self.absolute_layout(id, scale_factor).bounds
     }
 
+    pub(crate) fn layout_is_hidden(&self, id: LayoutId) -> bool {
+        self.cache.nodes[node_key(id.into())].style.display == crate::Display::None
+    }
+
     pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
         let origin = self.absolute_layout(id, scale_factor).outer_origin;
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);

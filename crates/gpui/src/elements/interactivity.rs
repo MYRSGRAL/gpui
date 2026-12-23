@@ -2475,6 +2475,13 @@ impl Interactivity {
             }
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
+                // Запоминаем позицию после ограничения по размеру содержимого.
+                // Само ограничение не должно отменять отложенную прокрутку.
+                if scroll_handle_state.active_item_hidden
+                    && let Some(item) = scroll_handle_state.active_item.as_mut()
+                {
+                    item.hidden_at = Some(*scroll_offset);
+                }
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
             }
@@ -4052,6 +4059,7 @@ struct ScrollHandleState {
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
+    active_item_hidden: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
 }
@@ -4210,6 +4218,7 @@ impl ScrollHandleState {
 struct ScrollActiveItem {
     index: usize,
     strategy: ScrollStrategy,
+    hidden_at: Option<Point<PrecisePixels>>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -4232,12 +4241,25 @@ impl Default for ScrollHandle {
 }
 
 impl ScrollHandle {
-    pub(super) fn set_children(&self, children: Vec<Bounds<Pixels>>) {
-        self.0.borrow_mut().child_bounds = ChildBounds::Explicit(children);
+    pub(super) fn set_children(
+        &self,
+        children: Vec<Bounds<Pixels>>,
+        layouts: &[LayoutId],
+        window: &Window,
+    ) {
+        let mut state = self.0.borrow_mut();
+        // Скрытый элемент и видимый якорь 0×0 могут иметь одинаковые границы.
+        state.active_item_hidden = state
+            .active_item
+            .and_then(|item| layouts.get(item.index))
+            .is_some_and(|id| window.layout_is_hidden(*id));
+        state.child_bounds = ChildBounds::Explicit(children);
     }
 
     pub(super) fn set_uniform_children(&self, children: UniformChildBounds) {
-        self.0.borrow_mut().child_bounds = ChildBounds::Uniform(children);
+        let mut state = self.0.borrow_mut();
+        state.active_item_hidden = false;
+        state.child_bounds = ChildBounds::Uniform(children);
     }
 
     /// Construct a new scroll handle.
@@ -4298,6 +4320,7 @@ impl ScrollHandle {
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::default(),
+            hidden_at: None,
         });
     }
 
@@ -4309,6 +4332,7 @@ impl ScrollHandle {
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
+            hidden_at: None,
         });
     }
 
@@ -4321,6 +4345,17 @@ impl ScrollHandle {
         let Some(active_item) = state.active_item else {
             return;
         };
+        // Пока цель была скрыта, пользователь или приложение могли прокрутить список.
+        if active_item
+            .hidden_at
+            .is_some_and(|offset| offset != *state.offset.borrow())
+        {
+            state.active_item = None;
+            return;
+        }
+        if state.active_item_hidden {
+            return;
+        }
 
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
@@ -4375,7 +4410,13 @@ impl ScrollHandle {
     /// parent container to the top left of the first child.
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
-        let state = self.0.borrow();
+        let mut state = self.0.borrow_mut();
+        if state
+            .active_item
+            .is_some_and(|item| item.hidden_at.is_some())
+        {
+            state.active_item = None;
+        }
         *state.offset.borrow_mut() = position.map(PrecisePixels::from);
     }
 
@@ -8416,6 +8457,71 @@ mod tests {
         });
         assert_eq!(state.max_offset_for_scrollbar().y, px(40.));
         assert_eq!(handle.0.borrow().base_handle.max_offset().y, px(40.));
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_waits_for_a_hidden_row(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let mut draw = |hidden| {
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let rows = div()
+                    .id("rows")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(div().size(px(0.)))
+                    .children((0..10).map(|row| {
+                        let item = div().h(px(50.));
+                        if hidden && row == 6 {
+                            item.hidden()
+                        } else {
+                            item
+                        }
+                    }));
+                ScrollView::wrap(rows, cx)
+            });
+        };
+
+        draw(false);
+        for (strategy, expected) in [
+            (ScrollStrategy::FirstVisible, -250.),
+            (ScrollStrategy::Top, -300.),
+        ] {
+            handle.set_offset(point(px(0.), px(-100.)));
+            // Учитываем нулевой якорь перед первой строкой.
+            match strategy {
+                ScrollStrategy::FirstVisible => handle.scroll_to_item(7),
+                ScrollStrategy::Top => handle.scroll_to_top_of_item(7),
+            }
+            draw(true);
+            assert_eq!(handle.offset().y, px(-100.));
+            draw(false);
+            assert_eq!(handle.offset().y, px(expected));
+        }
+
+        // Явная позиция важнее отложенного запроса даже при возврате к исходной.
+        for expected in [-150., -100.] {
+            handle.set_offset(point(px(0.), px(-100.)));
+            handle.scroll_to_top_of_item(7);
+            draw(true);
+            handle.set_offset(point(px(0.), px(-150.)));
+            handle.set_offset(point(px(0.), px(expected)));
+            draw(false);
+            assert_eq!(handle.offset().y, px(expected));
+        }
+
+        handle.set_offset(point(px(0.), px(-400.)));
+        handle.scroll_to_top_of_item(7);
+        draw(true);
+        assert_eq!(handle.offset().y, px(-350.));
+        draw(false);
+        assert_eq!(handle.offset().y, px(-300.));
+
+        // Видимый якорь 0×0 по-прежнему должен прокручивать к началу.
+        handle.scroll_to_top_of_item(0);
+        draw(false);
+        assert_eq!(handle.offset().y, px(0.));
     }
 
     #[gpui::test]
