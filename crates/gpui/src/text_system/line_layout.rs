@@ -1422,23 +1422,40 @@ impl LineLayout {
     }
 
     fn indexed_wrap_plan(&self, text: &str) -> WrapPlan {
-        let mut cluster_starts = SmallVec::<[usize; 128]>::from_elem(text.len(), text.len());
+        const FAR: u8 = u8::MAX;
+        const BLOCK_BYTES: usize = FAR as usize + 1;
+
+        let mut distances = SmallVec::<[u8; BLOCK_BYTES]>::from_elem(FAR, text.len());
         for glyph in self.runs.iter().flat_map(|run| &run.glyphs) {
-            cluster_starts[glyph.index] = glyph.index;
+            distances[glyph.index] = 0;
         }
+        let mut far_starts = Vec::new();
         if !text.is_ascii() {
             let mut start = 0;
             for (index, grapheme) in text.grapheme_indices(true) {
-                if cluster_starts[index] == index {
+                if distances[index] == 0 {
                     start = index;
                 }
                 for (offset, _) in grapheme.char_indices().skip(1) {
-                    cluster_starts[index + offset] = start;
+                    let index = index + offset;
+                    let distance = index - start;
+                    if distance < FAR as usize {
+                        distances[index] = distance as u8;
+                    } else {
+                        // Два разных начала не могут дать дальние продолжения в одном блоке.
+                        // Новое начало идёт после предыдущего продолжения и добавляет ещё 255 байт.
+                        let block = index / BLOCK_BYTES;
+                        if far_starts.len() <= block {
+                            far_starts.resize(block + 1, 0);
+                        }
+                        far_starts[block] = start;
+                        distances[index] = FAR;
+                    }
                 }
             }
         }
         let mut break_indices: SmallVec<[usize; 32]> = LineWrapper::break_indices(text)
-            .filter(|&i| cluster_starts.get(i) == Some(&i))
+            .filter(|&index| distances.get(index) == Some(&0))
             .collect();
         let mut current_segment: Option<Range<usize>> = None;
         let rtl = self.is_rtl();
@@ -1447,7 +1464,15 @@ impl LineLayout {
             self.runs
                 .iter()
                 .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
-            |index| cluster_starts[index],
+            |index| {
+                let distance = distances[index];
+                // Здесь индекс всегда принадлежит глифу, поэтому FAR означает дальнее продолжение.
+                if distance == FAR {
+                    far_starts[index / BLOCK_BYTES]
+                } else {
+                    index - distance as usize
+                }
+            },
             |index| {
                 if rtl {
                     while break_indices.last().is_some_and(|&offset| offset > index) {
@@ -9144,10 +9169,22 @@ mod tests {
         let mut current_segment: Option<Range<usize>> = None;
         let mut previous = None;
         let mut plan = Vec::new();
+        let rtl = layout.is_rtl();
         for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
             let index = cluster_starts[glyph.index];
             if previous.replace(index) == Some(index) {
                 plan.push(ReferenceBreak::Continuation);
+                continue;
+            }
+            if rtl {
+                while break_indices.last().is_some_and(|&offset| offset > index) {
+                    break_indices.pop();
+                }
+                plan.push(if break_indices.last() == Some(&index) {
+                    ReferenceBreak::Preferred
+                } else {
+                    ReferenceBreak::Emergency
+                });
                 continue;
             }
             let byte = text.as_bytes()[index];
@@ -9219,13 +9256,7 @@ mod tests {
         boundaries
     }
 
-    fn assert_wrap_parity(
-        layout: &LineLayout,
-        text: &str,
-        wrap_width: Pixels,
-        max_lines: Option<usize>,
-    ) {
-        let plan = layout.wrap_plan(text);
+    fn assert_wrap_plan_parity(layout: &LineLayout, text: &str, plan: &WrapPlan) {
         let ref_plan = reference_wrap_plan(layout, text);
         let bitsets = plan.bitsets();
         let (preferred, continuation) = bitsets.slices();
@@ -9243,6 +9274,97 @@ mod tests {
             };
             assert_eq!(actual, expected, "plan mismatch at glyph {ix}");
         }
+    }
+
+    #[test]
+    fn indexed_wrap_plans_match_reference_across_byte_blocks() {
+        let check = |text: &str, offsets: &mut [usize]| {
+            for rtl in [true, false] {
+                offsets.reverse();
+                if !rtl {
+                    offsets.swap(0, 1);
+                }
+                let glyphs = offsets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &offset)| glyph_at(i as f32 * 8., offset))
+                    .collect();
+                let layout = LineLayout {
+                    len: text.len(),
+                    ..make_layout(glyphs)
+                };
+                assert!(!layout.is_byte_ordered());
+                assert_eq!(layout.is_rtl(), rtl);
+                assert_wrap_plan_parity(&layout, text, &layout.wrap_plan(text));
+            }
+        };
+
+        for mark_count in [96, 256] {
+            let marks = "\u{301}".repeat(mark_count);
+            let cluster_end = 64 + marks.len();
+            let sparse = format!("{}b{marks} c\u{301} 日 月 e\u{301} f", "a".repeat(63));
+            let aligned = format!("{sparse}{}", "f".repeat(64 - sparse.len() % 64));
+            for text in [&sparse, &aligned] {
+                // Начало на байте 63, первый акцент на 64. У «c» есть глиф акцента,
+                // но нет базового глифа. У «日» есть смещение внутри кодовой точки.
+                check(
+                    text,
+                    &mut [
+                        0,
+                        62,
+                        63,
+                        64,
+                        126,
+                        128,
+                        192,
+                        cluster_end - 2,
+                        cluster_end + 2,
+                        cluster_end + 5,
+                        cluster_end + 6,
+                        cluster_end + 9,
+                        cluster_end + 13,
+                        cluster_end + 14,
+                        text.len() - 1,
+                    ],
+                );
+            }
+        }
+
+        let marks = "\u{301}".repeat(128);
+        for prefix in ["", "x"] {
+            for base in ['b', 'é'] {
+                let text = format!("{prefix}a{marks}{base}{marks}z");
+                let second_start = prefix.len() + 1 + marks.len();
+                // Первый кластер пересекает границу блоков, второй проверяет новое начало
+                // и расстояния до него 254, 255 и 256 байт.
+                check(
+                    &text,
+                    &mut [
+                        prefix.len(),
+                        second_start - 4,
+                        second_start - 2,
+                        second_start,
+                        text.len() - 5,
+                        text.len() - 3,
+                        text.len() - 1,
+                    ],
+                );
+            }
+        }
+
+        check("ب\u{64e}\u{651} X", &mut [2, 4, 7]);
+        check(&format!("{}\r\n b", "a".repeat(63)), &mut [0, 63, 64, 66]);
+        check(&format!("{}\r\n б", "a".repeat(63)), &mut [0, 63, 64, 66]);
+    }
+
+    fn assert_wrap_parity(
+        layout: &LineLayout,
+        text: &str,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+    ) {
+        let plan = layout.wrap_plan(text);
+        assert_wrap_plan_parity(layout, text, &plan);
 
         let fast = layout.wrap(&plan, wrap_width, max_lines);
         let linear = layout.wrap_linear(&plan, wrap_width, max_lines);
@@ -9820,41 +9942,7 @@ mod tests {
             wrap_width: Pixels,
             max_lines: Option<usize>,
         ) -> SmallVec<[WrapBoundary; 1]> {
-            let mut cluster_starts = vec![text.len(); text.len()];
-            for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
-                cluster_starts[glyph.index] = glyph.index;
-            }
-            if !text.is_ascii() {
-                let mut start = 0;
-                for (index, grapheme) in text.grapheme_indices(true) {
-                    if cluster_starts[index] == index {
-                        start = index;
-                    }
-                    for (offset, _) in grapheme.char_indices().skip(1) {
-                        cluster_starts[index + offset] = start;
-                    }
-                }
-            }
-            let mut break_indices: Vec<usize> = LineWrapper::break_indices(text)
-                .filter(|&i| cluster_starts.get(i) == Some(&i))
-                .collect();
-            let mut previous = None;
-            let mut plan = Vec::new();
-            for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
-                let index = cluster_starts[glyph.index];
-                if previous.replace(index) == Some(index) {
-                    plan.push(ReferenceBreak::Continuation);
-                    continue;
-                }
-                while break_indices.last().is_some_and(|&offset| offset > index) {
-                    break_indices.pop();
-                }
-                plan.push(if break_indices.last() == Some(&index) {
-                    ReferenceBreak::Preferred
-                } else {
-                    ReferenceBreak::Emergency
-                });
-            }
+            let plan = reference_wrap_plan(layout, text);
             let glyphs = layout.runs.iter().enumerate().flat_map(|(run_ix, run)| {
                 run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
                     (WrapBoundary { run_ix, glyph_ix }, glyph.position.x)
