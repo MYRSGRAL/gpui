@@ -7639,7 +7639,13 @@ impl Window {
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
-        if mem::take(&mut self.pointer_left) {
+        // Завершение переноса не означает, что указатель вернулся в окно.
+        // Для Exited обработчикам ещё нужна последняя позиция над элементом.
+        let drag_ended = matches!(
+            event.downcast_ref::<FileDropEvent>(),
+            Some(FileDropEvent::Ended)
+        );
+        if !drag_ended && mem::take(&mut self.pointer_left) {
             self.refresh();
         }
 
@@ -7652,7 +7658,7 @@ impl Window {
         }
 
         // An exit says the pointer is no longer here, so it can't claim the drag preview.
-        if !event.is::<crate::MouseExitEvent>() {
+        if !drag_ended && !event.is::<crate::MouseExitEvent>() {
             cx.move_drag_pointer(self.handle.window_id());
         }
 
@@ -12740,6 +12746,15 @@ mod tests {
             assert!(
                 cx.active_drag_value()
                     .is_some_and(|value| value.is::<ExternalPaths>())
+            );
+            // Выход мыши может прийти раньше уведомления о выходе файла.
+            window.dispatch_event(
+                crate::MouseExitEvent {
+                    position: reentry_position,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
             );
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
             assert!(!cx.has_active_drag());

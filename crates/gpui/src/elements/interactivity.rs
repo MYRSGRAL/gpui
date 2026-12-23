@@ -6313,10 +6313,16 @@ mod tests {
         assert!(!painted_red.get());
         assert!(hover_transitions.borrow().is_empty());
 
+        // Исходное окно получает завершение переноса и за своими пределами.
+        cx.simulate_event(FileDropEvent::Ended);
+        assert!(!painted_red.get());
+        assert!(hover_transitions.borrow().is_empty());
+
         // macOS also reports an exit after a drop, which leaves the pointer in the window.
         cx.simulate_event(entered());
         cx.simulate_event(FileDropEvent::Submit { position });
         cx.simulate_event(FileDropEvent::Exited);
+        cx.simulate_event(FileDropEvent::Ended);
         assert!(painted_red.get());
         assert_eq!(*hover_transitions.borrow(), [true]);
     }
