@@ -766,6 +766,23 @@ fn repaint_paths(case: &Repaint, cx: &mut BenchAppContext) {
         }
         assert!(paints.iter().all(|paint| paint.color == color));
     });
+    if let Repaint::Reclip = case {
+        for (alternate, width) in [(true, 990.), (false, 1_000.)] {
+            root.update(cx, |view, cx| {
+                view.alternate = alternate;
+                cx.notify();
+            });
+            cx.run_until_idle();
+            window.update(|window, _| {
+                let expected = px(width).scale(window.scale_factor()).ceil();
+                let paths = &window.rendered_scene().paths;
+                assert_eq!(paths.len(), case.count());
+                for path in paths {
+                    assert_eq!(path.content_mask().bounds.size.width, expected);
+                }
+            });
+        }
+    }
     window.update(|window, _| window.remove_window());
     cx.run_until_idle();
 }

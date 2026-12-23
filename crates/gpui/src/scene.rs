@@ -4035,4 +4035,59 @@ mod tests {
             expected
         );
     }
+
+    #[gpui::test]
+    fn uncached_root_reuses_path_tiles_across_frames(cx: &mut crate::TestAppContext) {
+        use crate::{AppContext as _, IntoElement, PathBuilder, Styled as _, black, px, white};
+        use std::sync::Weak;
+
+        struct Root {
+            path: Path,
+            color: Hsla,
+        }
+
+        impl crate::Render for Root {
+            fn render(
+                &mut self,
+                _: &mut crate::Window,
+                _: &mut crate::Context<Self>,
+            ) -> impl IntoElement {
+                let path = self.path.clone();
+                let color = self.color;
+                crate::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| window.paint_path(path, color),
+                )
+                .size_full()
+            }
+        }
+
+        let mut builder = PathBuilder::fill();
+        builder.move_to(point(px(4.), px(4.)));
+        builder.line_to(point(px(64.), px(4.)));
+        builder.line_to(point(px(4.), px(64.)));
+        builder.close();
+        let path = builder.build().expect("треугольный контур");
+        let window = cx.add_window(|_, _| Root {
+            path,
+            color: black(),
+        });
+        cx.update_window(window.into(), |root, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let first = &window.rendered_frame.scene.paths[0];
+            assert_eq!(first.paint.color, Background::from(black()));
+            let tiles = Arc::downgrade(&first.tiles);
+
+            root.downcast::<Root>()
+                .unwrap()
+                .update(cx, |root, _| root.color = white());
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let second = &window.rendered_frame.scene.paths[0];
+            assert_eq!(second.paint.color, Background::from(white()));
+            assert!(Weak::ptr_eq(&tiles, &Arc::downgrade(&second.tiles)));
+        })
+        .unwrap();
+    }
 }
