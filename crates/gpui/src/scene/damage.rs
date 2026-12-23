@@ -262,7 +262,6 @@ impl FrameDamage {
 
 fn painted_in_order(scene: &Scene) -> Vec<Painted> {
     let mut painted = Vec::with_capacity(scene.len());
-    let (mut paints, mut curves, mut tiles) = (Vec::new(), Vec::new(), Vec::new());
     for batch in scene.batches() {
         match batch {
             PrimitiveBatch::Shadows(range) => {
@@ -283,16 +282,13 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                     region: DamageRegion::painted(&quad.bounds, &quad.content_mask),
                 }))
             }
-            PrimitiveBatch::Paths(range) => painted.extend(scene.paths[range].iter().map(|path| {
-                paints.clear();
-                curves.clear();
-                tiles.clear();
-                path.append_to(&mut paints, &mut curves, &mut tiles);
-                Painted {
-                    key: key(key(key(2, &paints), &curves), &tiles),
+            PrimitiveBatch::Paths(range) => {
+                painted.extend(scene.paths[range].iter().map(|path| Painted {
+                    // При общей геометрии у каждой отрисовки свои цвет, маска и правило заливки.
+                    key: key(2, &(&path.paint, path.tiles.geometry_key())),
                     region: DamageRegion::painted(&path.bounds(), path.content_mask()),
-                }
-            })),
+                }))
+            }
             PrimitiveBatch::Underlines(range) => {
                 painted.extend(scene.underlines[range].iter().map(|underline| Painted {
                     key: key(
@@ -526,6 +522,52 @@ mod tests {
         height: 100,
         clear_color: [0.0; 4],
     };
+
+    #[test]
+    fn path_damage_tracks_paint_and_geometry_with_equal_bounds() {
+        use crate::{PaintedPath, PathBuilder, black, px, size, white};
+
+        let triangle = |tip| {
+            let mut builder = PathBuilder::fill();
+            builder.move_to(point(px(10.), px(10.)));
+            builder.line_to(point(px(70.), px(10.)));
+            builder.line_to(point(px(tip), px(70.)));
+            builder.close();
+            builder.build().expect("замкнутый треугольник")
+        };
+        let mask = |width| ContentMask {
+            bounds: Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(width), px(100.)),
+            },
+        };
+        let path = triangle(20.);
+        let first = PaintedPath::new(path.clone(), 1., mask(100.), black().into());
+        let equal = PaintedPath::new(triangle(20.), 1., mask(100.), black().into());
+        let recolored = PaintedPath::new(path.clone(), 1., mask(100.), white().into());
+        let resized = PaintedPath::new(path, 1., mask(90.), white().into());
+        let reshaped = PaintedPath::new(triangle(60.), 1., mask(90.), white().into());
+        assert!(std::sync::Arc::ptr_eq(&first.tiles, &resized.tiles));
+        assert_eq!(resized.bounds(), reshaped.bounds());
+
+        let mut history = FrameDamage::default();
+        let mut changed = |path| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(path);
+            scene.finish();
+            !history
+                .advance(&scene, &AtlasChanges::default(), TARGET, 1)
+                .separate_regions()
+                .is_empty()
+        };
+        assert!(changed(first.clone()));
+        assert_eq!(first, equal);
+        assert!(!changed(equal));
+        assert!(changed(recolored));
+        assert!(changed(resized));
+        assert!(changed(reshaped.clone()));
+        assert!(!changed(reshaped));
+    }
 
     fn quad(x: f32, y: f32) -> Quad {
         let bounds = Bounds {

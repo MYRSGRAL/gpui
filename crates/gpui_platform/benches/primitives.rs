@@ -634,6 +634,112 @@ fn frame_damage_advance(criterion: &mut criterion::Criterion<gpui::BenchMeasurem
     group.finish();
 }
 
+fn damage_path(index: usize, contours_side: usize) -> Path {
+    let origin = point(px((index % 32 * 32) as f32), px((index / 32 * 32) as f32));
+    let mut path = PathBuilder::fill();
+    for row in 0..contours_side {
+        for column in 0..contours_side {
+            let contour = origin + point(px((column * 8 + 4) as f32), px((row * 8 + 4) as f32));
+            let at = |x, y| contour + point(px(x), px(y));
+            path.move_to(at(0., -2.));
+            path.curve_to(at(2., 0.), at(2., -2.));
+            path.curve_to(at(0., 2.), at(2., 2.));
+            path.curve_to(at(-2., 0.), at(-2., 2.));
+            path.curve_to(at(0., -2.), at(-2., -2.));
+            path.close();
+        }
+    }
+    path.build().expect("замкнутые контуры пути")
+}
+
+fn frame_damage_paths(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("FrameDamage/paths");
+    let mask = scene_content_mask();
+    let target = FrameTarget {
+        width: mask.bounds.size.width.as_f32() as u32,
+        height: mask.bounds.size.height.as_f32() as u32,
+        clear_color: [0., 0., 0., 1.],
+    };
+    for (name, count, contours_side, reuse) in [
+        ("warm-icons", 1, 3, true),
+        ("warm-icons", 128, 3, true),
+        ("warm-icons", 1_024, 3, true),
+        ("warm-complex", 1, 16, true),
+        ("fresh-complex-with-scene-build", 1, 16, false),
+    ] {
+        let report = gpui::MetricReport::new();
+        let mut fixture = None;
+        group.bench_function(criterion::BenchmarkId::new(name, count), |bencher| {
+            let advance = fixture.get_or_insert_with(|| {
+                let paths: Vec<_> = (0..count)
+                    .map(|index| damage_path(index, contours_side))
+                    .collect();
+                let build_scene = move |variant| {
+                    let mut scene = Scene::default();
+                    for (index, path) in paths.iter().enumerate() {
+                        let hue = if index == 0 && variant == 1 { 0.6 } else { 0.1 };
+                        let color = hsla(hue, 0.8, 0.5, 1.);
+                        scene.insert_primitive(PaintedPath::new(
+                            path.clone(),
+                            1.,
+                            mask,
+                            color.into(),
+                        ));
+                    }
+                    scene.finish();
+                    scene
+                };
+                let atlas = AtlasChanges::default();
+                let mut frame_damage = FrameDamage::default();
+                let first = build_scene(0);
+                assert_eq!(first.paths.len(), count);
+                assert!(first.paths.iter().all(|path| path.tile_count() > 0));
+                let bounds = first.paths[0].bounds();
+                let expected = DamageRegion {
+                    left: bounds.left().as_f32().floor() as i32 - 1,
+                    top: bounds.top().as_f32().floor() as i32 - 1,
+                    right: bounds.right().as_f32().ceil() as i32 + 1,
+                    bottom: bounds.bottom().as_f32().ceil() as i32 + 1,
+                };
+                frame_damage.advance(&first, &atlas, target, 1);
+                let scenes = if reuse {
+                    // При одинаковой маске обе сцены держат одни и те же тайлы.
+                    Some([first, build_scene(1)])
+                } else {
+                    drop(first);
+                    None
+                };
+                let mut advance = move |variant: usize| {
+                    let fresh;
+                    let scene = match &scenes {
+                        Some(scenes) => &scenes[variant],
+                        None => {
+                            // Замер включает построение PaintedPath и Scene и освобождение
+                            // сцены: к следующему кадру у Path остаётся лишь слабая ссылка на тайлы.
+                            fresh = build_scene(variant);
+                            &fresh
+                        }
+                    };
+                    frame_damage.advance(scene, &atlas, target, 1)
+                };
+                assert!(advance(0).separate_regions().is_empty());
+                for variant in [1, 0] {
+                    assert_eq!(advance(variant).separate_regions().as_slice(), &[expected]);
+                }
+                let mut next = 1;
+                move || {
+                    let damage = advance(next);
+                    next ^= 1;
+                    black_box(damage)
+                }
+            });
+            report.iter(bencher, advance);
+        });
+        report.print("  ");
+    }
+    group.finish();
+}
+
 fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
     let mut group = criterion.benchmark_group("Primitives/scene");
     for case in cases() {
@@ -657,6 +763,7 @@ fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) 
     group.finish();
     scene_backdrop(criterion);
     frame_damage_advance(criterion);
+    frame_damage_paths(criterion);
 }
 
 struct BackdropCard {

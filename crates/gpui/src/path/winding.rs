@@ -29,7 +29,8 @@ use crate::{
     Bounds, PathCurve, PathTile, Point, ScaledPixels, point,
     scene::{BufferRetention, shrink_vec},
 };
-use std::cell::RefCell;
+use gpui_util::collections::FxBuildHasher;
+use std::{cell::RefCell, hash::BuildHasher, sync::OnceLock};
 
 /// A tile lists every curve within this distance of its bounds. Any other curve
 /// is more than half a pixel away from the tile, so it cannot contribute partial winding.
@@ -62,12 +63,20 @@ impl FastFloat for f32 {
 }
 
 /// A path's curves binned into tiles for one display scale.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub(crate) struct PathTiles {
     bounds: Bounds<ScaledPixels>,
     tiles: Vec<PathTile>,
     /// Every tile's curve list, concatenated.
     curves: Vec<PathCurve>,
+    geometry_key: OnceLock<u64>,
+}
+
+impl PartialEq for PathTiles {
+    fn eq(&self, other: &Self) -> bool {
+        // Сравнение кадров может уже вычислить ключ только у одного из двух контуров.
+        self.bounds == other.bounds && self.tiles == other.tiles && self.curves == other.curves
+    }
 }
 
 impl PathTiles {
@@ -90,12 +99,19 @@ impl PathTiles {
         &self.curves
     }
 
+    pub(crate) fn geometry_key(&self) -> u64 {
+        *self
+            .geometry_key
+            .get_or_init(|| FxBuildHasher.hash_one((&self.curves, &self.tiles)))
+    }
+
     pub(super) fn all_visible(&self, mask: Bounds<ScaledPixels>) -> bool {
         self.tiles.iter().all(|tile| visible(tile, mask))
     }
 
     /// Drops the tiles that lie entirely outside `mask`, along with their curves.
     pub(crate) fn retain_visible(&mut self, mask: Bounds<ScaledPixels>) {
+        self.geometry_key.take();
         let curves = &mut self.curves;
         let mut kept = 0;
         // Tiles are in the order of their curve lists, so the lists only move down.
@@ -163,6 +179,7 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
             bounds: Bounds::from_corners(device(min), device(max)),
             tiles,
             curves,
+            geometry_key: OnceLock::new(),
         }
     })
 }
@@ -948,10 +965,13 @@ mod tests {
 
         let all = path.bin(1.);
         let mut visible = path.bin(1.);
+        let full_key = visible.geometry_key();
+        assert_eq!(visible, all);
         visible.retain_visible(Bounds {
             origin: point(ScaledPixels(1000.), ScaledPixels(0.)),
             size: size(ScaledPixels(400.), ScaledPixels(100.)),
         });
+        assert_ne!(visible.geometry_key(), full_key);
         assert!(!visible.tiles().is_empty());
         for tile in visible.tiles() {
             let original = all
