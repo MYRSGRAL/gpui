@@ -787,12 +787,72 @@ fn repaint_paths(case: &Repaint, cx: &mut BenchAppContext) {
     cx.run_until_idle();
 }
 
+fn bin_winding_paths(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let diagonals: fn(usize) -> [(f32, f32); 4] = |index| {
+        // Перемежаем удалённые X даже в коротком префиксе полос.
+        let shift = (index as u32).reverse_bits() >> 22;
+        let x = -40. + shift as f32 / 32.;
+        let end_x = x + 120. + ((index * 7) % 17) as f32 * 0.5;
+        [(x, -6.), (end_x, 108.), (end_x + 2., 108.), (x + 2., -6.)]
+    };
+    const ISLANDS: usize = 256;
+    let sparse: fn(usize) -> [(f32, f32); 4] = |index| {
+        let slot = (197 * index) % ISLANDS;
+        let x = (slot % 32) as f32 * 52.;
+        let y = (slot / 32) as f32 * 56. + (slot % 9) as f32 * 1.25;
+        [(x, y), (x + 5., y + 1.), (x + 4., y + 5.), (x - 1., y + 4.)]
+    };
+    let mask = ContentMask {
+        bounds: Bounds::new(point(px(-64.), px(-16.)), size(px(1_792.), px(512.))),
+    };
+    let mut group = criterion.benchmark_group("PathBinning/winding");
+    for (name, count, contour) in [
+        ("diagonals", 64, diagonals),
+        ("diagonals", 256, diagonals),
+        ("diagonals", 768, diagonals),
+        ("sparse", ISLANDS, sparse),
+    ] {
+        let id = criterion::BenchmarkId::new(name, count);
+        let report = bench_metrics::MetricReport::new();
+        let mut fixture = None;
+        group.bench_function(id, |bencher| {
+            let path = fixture.get_or_insert_with(|| {
+                let mut builder = PathBuilder::fill();
+                for index in 0..count {
+                    let [(x, y), rest @ ..] = contour(index);
+                    builder.move_to(point(px(x), px(y)));
+                    for (x, y) in rest {
+                        builder.line_to(point(px(x), px(y)));
+                    }
+                    builder.close();
+                }
+                let path = builder.build().expect("замкнутые контуры");
+                assert!(
+                    PaintedPath::new(path.clone(), 1., mask, gpui::black().into()).tile_count() > 0
+                );
+                path
+            });
+            report.iter(bencher, || {
+                // Слабый кэш живёт только пока кто-то держит тайлы.
+                drop(std::hint::black_box(PaintedPath::new(
+                    path.clone(),
+                    1.,
+                    mask,
+                    gpui::black().into(),
+                )));
+            });
+        });
+        report.print("  ");
+    }
+    group.finish();
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths
+    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths
 );
 gpui::bench_main!(benches);

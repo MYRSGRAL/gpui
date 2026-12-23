@@ -136,11 +136,20 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
             binner.shrink_buffers(input_used, 0, 0, 0, 0, 0);
             return PathTiles::default();
         };
-        let spans_used = binner.list_curves(&grid);
+        let presort = grid.should_presort(curves.len(), length);
+        let spans_used = if presort {
+            binner.list_curves::<true>(&grid)
+        } else {
+            binner.list_curves::<false>(&grid)
+        };
         let cell_ends_used = binner.cell_ends.len();
         let steps_used = binner.steps.len();
         let keys_used = binner.keys.len();
-        let (tiles, curves, row_runs_used) = binner.merge_cells(&grid, even_odd);
+        let (tiles, curves, row_runs_used) = if presort {
+            binner.merge_cells::<true>(&grid, even_odd)
+        } else {
+            binner.merge_cells::<false>(&grid, even_odd)
+        };
         binner.shrink_buffers(
             input_used,
             spans_used,
@@ -285,14 +294,12 @@ impl Binner {
         (min, max, length)
     }
 
-    fn list_curves(&mut self, grid: &Grid) -> usize {
+    fn list_curves<const PRESORT: bool>(&mut self, grid: &Grid) -> usize {
         let cells = grid.rows * grid.columns;
         self.cell_ends.clear();
         self.steps.clear();
         self.steps.resize(cells, 0);
-        if cells == 1 {
-            // A single cell lists every curve and has no backdrop steps.
-            self.cell_ends.push(self.input.len());
+        if cells == 1 || PRESORT {
             self.keys.clear();
             self.keys.extend(
                 self.input
@@ -300,19 +307,32 @@ impl Binner {
                     .enumerate()
                     .map(|(index, curve)| curve.key(index)),
             );
+        }
+        if cells == 1 {
+            // A single cell lists every curve and has no backdrop steps.
+            self.cell_ends.push(self.input.len());
             0
         } else {
             self.cell_ends.resize(cells, 0);
-            self.find_spans(grid);
+            if PRESORT {
+                // fill_cells сохранит порядок обхода кривых в каждой ячейке.
+                self.keys.sort_unstable();
+            }
+            self.find_spans::<PRESORT>(grid);
             self.fill_cells();
             self.spans.len()
         }
     }
 
-    fn find_spans(&mut self, grid: &Grid) {
+    fn find_spans<const PRESORT: bool>(&mut self, grid: &Grid) {
         self.spans.clear();
         for (index, curve) in self.input.iter().enumerate() {
-            let key = curve.key(index);
+            let (curve, key) = if PRESORT {
+                let key = self.keys[index];
+                (&self.input[key as u32 as usize], key)
+            } else {
+                (curve, curve.key(index))
+            };
             for row in grid.row_of(curve.p0.y - MARGIN)..=grid.row_of(curve.p1.y + MARGIN) {
                 let row_top = grid.y(row);
                 let (low, high) = curve.x_range(row_top - MARGIN, grid.y(row + 1) + MARGIN);
@@ -363,7 +383,7 @@ impl Binner {
         }
     }
 
-    fn merge_cells(
+    fn merge_cells<const PRESORT: bool>(
         &mut self,
         grid: &Grid,
         even_odd: bool,
@@ -399,9 +419,11 @@ impl Binner {
                 let quad = if list.0 == list.1 {
                     fills(backdrop, even_odd).then(|| (cell.top_left(), cell.bottom_right()))
                 } else {
-                    keys.get_mut(list.0..list.1)
-                        .unwrap_or_default()
-                        .sort_unstable();
+                    if !PRESORT {
+                        keys.get_mut(list.0..list.1)
+                            .unwrap_or_default()
+                            .sort_unstable();
+                    }
                     let mut measure = Measure::new(cell, backdrop);
                     for curve in listed(keys, input, list) {
                         measure.add(curve);
@@ -583,6 +605,16 @@ struct Grid {
 }
 
 impl Grid {
+    fn should_presort(&self, curves: usize, length: f32) -> bool {
+        const MIN_AVERAGE_CELLS: usize = 4;
+        // Первая ячейка учитывается без пересечения границы. Остальные
+        // оцениваем по средней длине монотонной кривой в координатах сетки.
+        self.rows * self.columns >= MIN_AVERAGE_CELLS
+            // Сумма шагов в любой перестановке должна помещаться в i32.
+            && i32::try_from(curves).is_ok()
+            && length >= (MIN_AVERAGE_CELLS - 1) as f32 * self.cell_size * curves as f32
+    }
+
     fn covering(min: Point<f32>, max: Point<f32>, curves: usize, length: f32) -> Option<Self> {
         let left = (min.x - MARGIN).floor();
         let top = (min.y - MARGIN).floor();
@@ -814,6 +846,50 @@ mod tests {
         ContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black, path::Outline, px, size,
     };
     use gpui_util::collections::FxHashMap;
+
+    #[test]
+    fn presorted_spans_match_locally_sorted_cells() {
+        let mut outline = Outline::default();
+        // Повторяющиеся X принадлежат кривым с разным наклоном, поэтому
+        // перестановка кривых с равными X заметна в выходных списках.
+        for (index, x) in [8.0, -6.0, 8.0, 2.0, -6.0, 5.0, -2.0, 2.0]
+            .into_iter()
+            .enumerate()
+        {
+            let end = x + 112.0 + index as f32;
+            outline.move_to(point(x, -10.0));
+            outline.curve_to(point(end, 102.0), point(x + 36.0, 54.0));
+            outline.line_to(point(end + 3.0, 102.0));
+            outline.curve_to(point(x + 3.0, -10.0), point(x + 39.0, 54.0));
+            outline.close();
+        }
+        let curves = outline.into_curves().expect("допустимые кривые");
+        let mut local = Binner::default();
+        let (min, max, length) = local.scale(&curves, 1.0);
+        let grid = Grid::covering(min, max, curves.len(), length).expect("сетка для контура");
+        assert!(grid.rows > 1 && grid.columns > 1);
+        assert!(grid.should_presort(curves.len(), length));
+
+        // bin очищает рабочие буферы. Проверяем порядок до их очистки.
+        let span_count = local.list_curves::<true>(&grid);
+        assert!(span_count > 1);
+        assert!(
+            local
+                .spans
+                .windows(2)
+                .all(|pair| pair[0].key <= pair[1].key)
+        );
+        assert_eq!(local.list_curves::<false>(&grid), span_count);
+        assert!(local.spans.windows(2).any(|pair| pair[0].key > pair[1].key));
+
+        for even_odd in [false, true] {
+            let actual = bin(&curves, even_odd, 1.0);
+            let (tiles, curves, _) = local.merge_cells::<false>(&grid, even_odd);
+            assert!(!tiles.is_empty() && !curves.is_empty());
+            assert_eq!(actual.tiles(), tiles.as_slice());
+            assert_eq!(actual.curves(), curves.as_slice());
+        }
+    }
 
     #[test]
     fn single_cell_lists_all_curves_in_shader_order() {
