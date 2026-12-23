@@ -772,23 +772,27 @@ impl LineWrapper {
         let affix_width = self.affix_width(truncation_affix, &mut fonts);
         let mut width = Pixels::ZERO;
         let mut min_cut = text.len();
+        let mut can_keep_all = hard_cut == 0;
         for (ix, grapheme) in text[hard_cut..].grapheme_indices(true).rev() {
             if !matches!(grapheme, "\n" | "\r\n") {
-                width += self.grapheme_width_at(hard_cut + ix, grapheme, &mut fonts);
+                let grapheme_width = self.grapheme_width_at(hard_cut + ix, grapheme, &mut fonts);
+                if grapheme_width > wrap_width {
+                    can_keep_all = false;
+                    break;
+                }
+                width += grapheme_width;
             }
             // Summing fractional advances across rows can overshoot by a
             // fraction of a pixel. Only the final wrap decides exact fits.
             if width.floor() > budget {
+                can_keep_all = false;
                 break;
             }
             if (width + affix_width).floor() <= budget {
                 min_cut = hard_cut + ix;
             }
         }
-        if hard_cut == 0
-            && width.floor() <= budget
-            && self.wraps_within(&text, 0, "", wrap_width, max_lines, &mut fonts)
-        {
+        if can_keep_all && self.wraps_within(&text, 0, "", wrap_width, max_lines, &mut fonts) {
             return (text, Cow::Borrowed(runs), SmallVec::new());
         }
 
@@ -1352,6 +1356,47 @@ mod tests {
                 actual.len()
             );
         }
+    }
+
+    #[test]
+    fn wide_grapheme_in_clamped_start_ellipsis() {
+        let (mut wrapper, _) = fixed_width_system();
+        let grapheme = "🦀";
+        let affix = "…";
+        assert_eq!(wrapper.width_for_grapheme(grapheme), px(12.));
+        assert_eq!(wrapper.width_for_grapheme(affix), px(6.));
+        let runs = generate_test_runs(&[grapheme.len()]);
+        for (width, expected) in [(12., grapheme), (11.9, affix), (9., affix), (6., affix)] {
+            let (actual, styles) = wrapper.truncate_wrapped_line(
+                grapheme.into(),
+                px(width),
+                2,
+                affix,
+                &runs,
+                TruncateFrom::Start,
+            );
+            assert_eq!(actual, expected, "{width}px");
+            assert_eq!(styles[0].len, expected.len());
+        }
+
+        let mut runs = generate_test_runs(&[2, grapheme.len(), 1]);
+        runs[1].color = crate::rgb(0xff0000).into();
+        runs[2].color = crate::rgb(0x0000ff).into();
+        let (actual, styles, cuts) = wrapper.truncate_wrapped_line_with_cuts(
+            "aa🦀b".into(),
+            px(9.),
+            3,
+            affix,
+            &runs,
+            TruncateFrom::Start,
+        );
+        assert_eq!(actual, "…b");
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(cuts[0], 0.."aa🦀".len());
+        assert_eq!(
+            styles.iter().map(|run| (run.len, run.color)).collect_vec(),
+            [(affix.len(), runs[1].color), ("b".len(), runs[2].color)]
+        );
     }
 
     #[test]
