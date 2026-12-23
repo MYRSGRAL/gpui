@@ -1981,7 +1981,7 @@ struct ClickState {
     double_click_spatial_tolerance_width: Cell<i32>,
     double_click_spatial_tolerance_height: Cell<i32>,
     double_click_interval: Cell<Duration>,
-    current_count: Cell<usize>,
+    counts: [Cell<usize>; 5],
 }
 
 impl ClickState {
@@ -1997,22 +1997,33 @@ impl ClickState {
             double_click_spatial_tolerance_width: Cell::new(double_click_spatial_tolerance_width),
             double_click_spatial_tolerance_height: Cell::new(double_click_spatial_tolerance_height),
             double_click_interval: Cell::new(double_click_interval),
-            current_count: Cell::new(0),
+            counts: Default::default(),
         }
     }
 
-    /// update self and return the needed click count
+    // Another button can start a new click sequence before this one is released.
+    fn count(&self, button: MouseButton) -> &Cell<usize> {
+        &self.counts[match button {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Navigate(NavigationDirection::Back) => 3,
+            MouseButton::Navigate(NavigationDirection::Forward) => 4,
+        }]
+    }
+
     fn update(&self, button: MouseButton, new_position: Point<DevicePixels>) -> usize {
+        let count = self.count(button);
         if self.button.get() == button && self.is_double_click(new_position) {
-            self.current_count.update(|it| it + 1);
+            count.update(|it| it + 1);
         } else {
-            self.current_count.set(1);
+            count.set(1);
         }
         self.last_click.set(Instant::now());
         self.last_position.set(new_position);
         self.button.set(button);
 
-        self.current_count.get()
+        count.get()
     }
 
     fn system_update(&self, wparam: usize) {
@@ -2384,12 +2395,9 @@ fn restore_bounds(
     {
         return (display, requested.to_device_pixels(display.scale_factor()));
     }
-    (
-        target,
-        target
-            .default_bounds()
-            .to_device_pixels(target.scale_factor()),
-    )
+    let work = target.visible_bounds();
+    let fallback = Bounds::centered_at(work.center(), DEFAULT_WINDOW_SIZE.min(&work.size));
+    (target, fallback.to_device_pixels(target.scale_factor()))
 }
 
 fn system_backdrop(
@@ -2808,6 +2816,65 @@ pub(crate) mod tests {
                     second_scan == 0,
                     "a coalesced request invalidated a window again"
                 );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn vsync_rechecks_the_fastest_display_when_presentable_windows_change() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_first, slow, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(slow).unwrap();
+                let registry = &window.resources.registry;
+                let slow_interval = Some(Duration::from_nanos(16_666_667));
+                let fast_interval = Some(Duration::from_nanos(8_333_333));
+                registry.set_refresh_interval(slow, slow_interval);
+
+                platform.clear_vsync_refresh_dirty();
+                let (second, fast, _) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                anyhow::ensure!(platform.vsync_refresh_is_dirty(), "opening a window");
+                registry.set_refresh_interval(fast, fast_interval);
+                anyhow::ensure!(vsync.fastest_presentable_refresh_interval() == fast_interval);
+
+                for (command, expected) in [
+                    (SW_SHOWMINNOACTIVE, slow_interval),
+                    (SW_SHOWNOACTIVATE, fast_interval),
+                ] {
+                    platform.clear_vsync_refresh_dirty();
+                    // SAFETY: The test owns this live HWND on the calling thread.
+                    unsafe {
+                        let _ = ShowWindow(fast, command);
+                    }
+                    request_frames(&vsync, &worker);
+                    anyhow::ensure!(
+                        platform.vsync_refresh_is_dirty(),
+                        "show command {command:?}"
+                    );
+                    anyhow::ensure!(vsync.fastest_presentable_refresh_interval() == expected);
+                    platform.clear_vsync_refresh_dirty();
+                    request_frames(&vsync, &worker);
+                    anyhow::ensure!(!platform.vsync_refresh_is_dirty(), "unchanged windows");
+                }
+
+                second.update(cx, |_, window, _| window.remove_window())?;
+                anyhow::ensure!(
+                    platform.vsync_refresh_is_dirty(),
+                    "closing a visible window"
+                );
+                anyhow::ensure!(vsync.fastest_presentable_refresh_interval() == slow_interval);
                 Ok(())
             },
         )?
@@ -4002,20 +4069,19 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn title_bar_releases_keep_the_click_count() -> anyhow::Result<()> {
+    fn mouse_release_counts(
+        send: impl FnOnce(super::HWND) + 'static,
+    ) -> anyhow::Result<Vec<(MouseButton, usize)>> {
         use gpui::{DispatchEventResult, PlatformInput};
         use std::{cell::RefCell, rc::Rc};
-        use windows::Win32::{
-            Foundation::WPARAM,
-            UI::WindowsAndMessaging::{
-                HTCAPTION, SendMessageW, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-                WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
-            },
-        };
 
-        let counts = with_custom_title_bar(|_, hwnd, _, platform| {
+        with_custom_title_bar(move |_, hwnd, _, platform| {
             let inner = platform.window_for_test(hwnd).unwrap();
+            inner
+                .state
+                .click_state
+                .double_click_interval
+                .set(Duration::MAX);
             let counts = Rc::new(RefCell::new(Vec::new()));
             inner.state.callbacks.input.set(Some(Box::new({
                 let counts = counts.clone();
@@ -4030,6 +4096,59 @@ pub(crate) mod tests {
                     }
                 }
             })));
+            send(hwnd);
+            counts.take()
+        })
+    }
+
+    #[test]
+    fn overlapping_mouse_buttons_keep_their_own_click_counts() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::WPARAM,
+            System::SystemServices::{MK_LBUTTON, MK_RBUTTON},
+            UI::WindowsAndMessaging::{
+                SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+            },
+        };
+
+        let counts = mouse_release_counts(|hwnd| {
+            for (message, held) in [
+                (WM_LBUTTONDOWN, MK_LBUTTON.0),
+                (WM_LBUTTONUP, 0),
+                (WM_LBUTTONDOWN, MK_LBUTTON.0),
+                (WM_RBUTTONDOWN, MK_LBUTTON.0 | MK_RBUTTON.0),
+                (WM_LBUTTONUP, MK_RBUTTON.0),
+                (WM_RBUTTONUP, 0),
+                (WM_LBUTTONDOWN, MK_LBUTTON.0),
+                (WM_LBUTTONUP, 0),
+            ] {
+                // SAFETY: The test owns this window and the messages carry only button flags and coordinates.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(held as usize)), None) };
+            }
+        })?;
+        assert_eq!(
+            counts,
+            [
+                (MouseButton::Left, 1),
+                (MouseButton::Left, 2),
+                (MouseButton::Right, 1),
+                (MouseButton::Left, 1),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn title_bar_releases_keep_the_click_count() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{
+                HTCAPTION, SendMessageW, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+                WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
+            },
+        };
+
+        let counts = mouse_release_counts(|hwnd| {
             for message in [
                 WM_NCLBUTTONDOWN,
                 WM_NCLBUTTONUP,
@@ -4043,7 +4162,6 @@ pub(crate) mod tests {
                 // SAFETY: These mouse messages carry coordinates, not pointers.
                 unsafe { SendMessageW(hwnd, message, Some(WPARAM(HTCAPTION as usize)), None) };
             }
-            counts.take()
         })?;
         assert_eq!(
             counts,
@@ -4784,6 +4902,55 @@ pub(crate) mod tests {
         )?;
         assert_eq!(open, monitor, "while the window is open");
         assert_eq!(restored, monitor, "after restoring from minimized");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_frame_fits_between_the_taskbar_and_the_display_edge() {
+        use gpui::WindowBounds;
+
+        let display = super::WindowsDisplay::primary_monitor().unwrap();
+        let missing = Bounds::new(
+            point(px(-100_000.), px(-100_000.)),
+            size(px(400.), px(300.)),
+        );
+        for top in [0., 48.] {
+            let work = Bounds::new(point(px(-1920.), px(top)), size(px(1920.), px(1032.)));
+            let target = display.with_visible_bounds(work);
+            let expected = Bounds::new(point(px(-1728.), px(top)), size(px(1536.), px(1032.)));
+            for saved in [
+                WindowBounds::Windowed(missing),
+                WindowBounds::Maximized(missing),
+                WindowBounds::Fullscreen(missing),
+            ] {
+                let (_, frame) = super::restore_bounds(target, saved);
+                assert_eq!(frame, expected.to_device_pixels(target.scale_factor()));
+            }
+        }
+    }
+
+    #[test]
+    fn disconnected_display_falls_back_to_the_work_area() -> anyhow::Result<()> {
+        let (actual, expected) = inspect_window(
+            |mut frame| {
+                frame.origin = point(px(-100_000.), px(-100_000.));
+                gpui::WindowBounds::Windowed(frame)
+            },
+            None,
+            async move |cx, _, _| {
+                cx.update(|window, cx| {
+                    let work = cx.primary_display().unwrap().visible_bounds();
+                    let size = gpui::DEFAULT_WINDOW_SIZE.min(&work.size);
+                    let scale = window.scale_factor();
+                    (
+                        window.bounds().to_device_pixels(scale),
+                        Bounds::centered_at(work.center(), size).to_device_pixels(scale),
+                    )
+                })
+                .unwrap()
+            },
+        )?;
+        assert_eq!(actual, expected);
         Ok(())
     }
 

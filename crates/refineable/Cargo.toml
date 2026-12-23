@@ -21,3 +21,7 @@ test = false
 
 [dependencies]
 derive_refineable.workspace = true
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

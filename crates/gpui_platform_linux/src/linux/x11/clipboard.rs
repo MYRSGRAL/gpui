@@ -48,13 +48,11 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::linux::platform::clipboard_image;
+use crate::linux::platform::{clipboard_image, is_utf8_plain_text};
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
-
-static CLIPBOARD: Mutex<Option<GlobalClipboard>> = Mutex::new(None);
 
 x11rb::atom_manager! {
     pub Atoms: AtomCookies {
@@ -103,13 +101,6 @@ enum ManagerHandoverState {
     Idle,
     InProgress,
     Finished,
-}
-
-struct GlobalClipboard {
-    inner: Arc<Inner>,
-
-    /// Join handle to the thread which serves selection requests.
-    server_handle: JoinHandle<()>,
 }
 
 struct XContext {
@@ -197,6 +188,20 @@ struct ClipboardData {
     format: Atom,
 }
 
+impl ClipboardData {
+    /// Decodes the text and turns its Windows line endings into Unix ones, as other backends do.
+    fn into_text(self, latin1: Atom) -> Result<String> {
+        let text: String = if self.format == latin1 {
+            // ISO Latin-1
+            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
+            self.bytes.into_iter().map(|c| c as char).collect()
+        } else {
+            String::from_utf8(self.bytes).map_err(|_| Error::ConversionFailure)?
+        };
+        Ok(text.replace("\r\n", "\n"))
+    }
+}
+
 enum ReadData {
     Image(Image),
     Text(ClipboardData),
@@ -271,7 +276,7 @@ impl Inner {
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        if self.serve_stopped.load(Ordering::Relaxed) {
+        if self.serve_stopped.load(Ordering::Acquire) {
             return Err(Error::unknown(
                 "The clipboard handler thread seems to have stopped. Logging messages may reveal the cause. (See the `log` crate.)",
             ));
@@ -321,7 +326,7 @@ impl Inner {
         &self,
         selection: ClipboardKind,
         preferences: &ClipboardImagePreferences,
-        text_formats: &[Atom],
+        text_formats: &TextFormats<'_>,
     ) -> Result<ReadData> {
         if self.is_owner(selection)? {
             let data = self.selection_of(selection).data.read();
@@ -382,8 +387,8 @@ impl Inner {
                 (atom != NONE).then_some((atom, format))
             })
             .collect::<Vec<_>>();
-        let images = match &targets {
-            Some(targets) => advertised_images(
+        let (images, utf8_aliases) = match &targets {
+            Some(targets) => advertised_formats(
                 targets,
                 images.into_iter().collect(),
                 text_formats,
@@ -408,13 +413,14 @@ impl Inner {
             ),
             None => {
                 log::trace!("Falling back on attempting to convert clipboard to each format.");
-                images
+                (images, Vec::new())
             }
         };
 
         read_representations(
             &images,
             text_formats,
+            &utf8_aliases,
             targets.as_deref(),
             Instant::now() + LONG_TIMEOUT_DUR,
             |atom, deadline| self.read_single(&reader, selection, atom, deadline),
@@ -950,14 +956,26 @@ impl Inner {
     }
 }
 
-fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
+struct TextFormats<'a> {
+    utf8: &'a [Atom],
+    fallback: &'a [Atom],
+}
+
+impl TextFormats<'_> {
+    fn contains(&self, atom: &Atom) -> bool {
+        self.utf8.contains(atom) || self.fallback.contains(atom)
+    }
+}
+
+fn advertised_formats<F: FnOnce() -> Option<Vec<u8>>>(
     targets: &[Atom],
     mut images: FxHashMap<Atom, ImageFormat>,
-    text_formats: &[Atom],
+    text_formats: &TextFormats<'_>,
     control_targets: &[Atom],
     preferences: &ClipboardImagePreferences,
     mut request_name: impl FnMut(Atom) -> Option<F>,
-) -> Vec<(Atom, ImageFormat)> {
+) -> (Vec<(Atom, ImageFormat)>, Vec<Atom>) {
+    let mut utf8_aliases = Vec::new();
     let mut seen = FxHashSet::default();
     let names = targets
         .iter()
@@ -976,10 +994,11 @@ fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
         let Ok(name) = std::str::from_utf8(&name) else {
             continue;
         };
-        let Some(format) = ImageFormat::from_mime_type(name) else {
-            continue;
-        };
-        images.insert(atom, format);
+        if is_utf8_plain_text(name) {
+            utf8_aliases.push(atom);
+        } else if let Some(format) = ImageFormat::from_mime_type(name) {
+            images.insert(atom, format);
+        }
     }
 
     let mut candidates = targets
@@ -987,19 +1006,24 @@ fn advertised_images<F: FnOnce() -> Option<Vec<u8>>>(
         .filter_map(|atom| Some((*atom, images.remove(atom)?)))
         .collect::<Vec<_>>();
     candidates.sort_by_key(|(_, format)| preferences.rank(format));
-    candidates
+    (candidates, utf8_aliases)
 }
 
 fn read_representations(
     images: &[(Atom, ImageFormat)],
-    text_formats: &[Atom],
+    text_formats: &TextFormats<'_>,
+    utf8_aliases: &[Atom],
     advertised: Option<&[Atom]>,
     deadline: Instant,
     mut convert: impl FnMut(Atom, Instant) -> Result<ClipboardData>,
 ) -> Result<ReadData> {
+    let offered = |atom: &&Atom| advertised.is_none_or(|targets| targets.contains(atom));
     let text = text_formats
+        .utf8
         .iter()
-        .filter(|atom| advertised.is_none_or(|targets| targets.contains(atom)));
+        .filter(offered)
+        .chain(utf8_aliases)
+        .chain(text_formats.fallback.iter().filter(offered));
     let candidates = images
         .iter()
         .map(|(atom, format)| (*atom, Some(format)))
@@ -1023,7 +1047,15 @@ fn read_representations(
         if bytes.is_empty() && (image.is_some() || format == NONE) {
             continue;
         }
-        if text_formats.contains(&format) {
+        // Непригодный ответ на новый вариант MIME не должен мешать вставке через STRING.
+        let requested_alias = image.is_none() && !text_formats.contains(&target);
+        if requested_alias
+            && format != Atom::from(AtomEnum::STRING)
+            && std::str::from_utf8(&bytes).is_err()
+        {
+            continue;
+        }
+        if text_formats.contains(&format) || utf8_aliases.contains(&format) {
             let data = ClipboardData { bytes, format };
             if image.is_none() {
                 return Ok(ReadData::Text(data));
@@ -1046,7 +1078,7 @@ fn read_representations(
                 return Ok(ReadData::Image(Image::from_bytes(image.clone(), bytes)));
             }
             Some(_) => continue,
-            None if advertised.is_none() => {
+            None if advertised.is_none() || requested_alias => {
                 log::trace!("Conversion to atom {target} responded with unsupported atom {format}");
             }
             None => return Err(Error::ConversionFailure),
@@ -1071,7 +1103,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
     log::trace!("Started serve requests thread.");
 
     let _guard = gpui_util::defer(|| {
-        context.serve_stopped.store(true, Ordering::Relaxed);
+        context.serve_stopped.store(true, Ordering::Release);
     });
 
     let mut written = false;
@@ -1173,18 +1205,13 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 
 pub(crate) struct Clipboard {
     inner: Arc<Inner>,
+    server_handle: Option<JoinHandle<()>>,
 }
 
 impl Clipboard {
-    /// Returns the process's clipboard, connecting it to `display` if it doesn't exist yet.
+    /// Connects a new clipboard to the given X display.
     pub(crate) fn new(display: &str) -> Result<Self> {
-        let mut global_cb = CLIPBOARD.lock();
-        if let Some(global_cb) = &*global_cb {
-            return Ok(Self {
-                inner: Arc::clone(&global_cb.inner),
-            });
-        }
-        // At this point we know that the clipboard does not exist.
+        reap_finished_handovers();
         let ctx = Arc::new(Inner::new(display)?);
         let join_handle = std::thread::Builder::new()
             .name("Clipboard".to_owned())
@@ -1197,11 +1224,10 @@ impl Clipboard {
                 }
             })
             .unwrap();
-        *global_cb = Some(GlobalClipboard {
-            inner: Arc::clone(&ctx),
-            server_handle: join_handle,
-        });
-        Ok(Self { inner: ctx })
+        Ok(Self {
+            inner: ctx,
+            server_handle: Some(join_handle),
+        })
     }
 
     pub(crate) fn set(
@@ -1243,27 +1269,18 @@ impl Clipboard {
         selection: ClipboardKind,
         preferences: &ClipboardImagePreferences,
     ) -> Result<ClipboardItem> {
-        let text_format_atoms: &[Atom] = &[
-            self.inner.atoms.UTF8_STRING,
-            self.inner.atoms.UTF8_MIME_0,
-            self.inner.atoms.UTF8_MIME_1,
-            self.inner.atoms.STRING,
-            self.inner.atoms.TEXT,
-            self.inner.atoms.TEXT_MIME_UNKNOWN,
-        ];
+        let atoms = &self.inner.atoms;
+        let text_formats = TextFormats {
+            utf8: &[atoms.UTF8_STRING, atoms.UTF8_MIME_0, atoms.UTF8_MIME_1],
+            fallback: &[atoms.STRING, atoms.TEXT, atoms.TEXT_MIME_UNKNOWN],
+        };
 
-        let result = match self.inner.read(selection, preferences, text_format_atoms)? {
+        let result = match self.inner.read(selection, preferences, &text_formats)? {
             ReadData::Image(image) => return Ok(image.into()),
             ReadData::Text(data) => data,
         };
 
-        let text = if result.format == self.inner.atoms.STRING {
-            // ISO Latin-1
-            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
-            result.bytes.into_iter().map(|c| c as char).collect()
-        } else {
-            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
-        };
+        let text = result.into_text(self.inner.atoms.STRING)?;
         Ok(ClipboardItem::new_string(text))
     }
 
@@ -1274,36 +1291,19 @@ impl Clipboard {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
-        // There are always at least 3 owners:
-        // the global, the server thread, and one `Clipboard::inner`
-        const MIN_OWNERS: usize = 3;
-
-        // We start with locking the global guard to prevent race
-        // conditions below.
-        let mut global_cb = CLIPBOARD.lock();
-        if Arc::strong_count(&self.inner) == MIN_OWNERS {
-            // If the are the only owners of the clipboard are ourselves and
-            // the global object, then we should destroy the global object,
-            // and send the data to the clipboard manager.
-            //
-            // The handover waits for the clipboard manager, so it runs on its own thread rather
-            // than blocking this one, which can be the UI thread switching display modes. A
-            // clipboard created meanwhile is independent of this one.
-            let Some(global_cb) = global_cb.take() else {
-                return;
-            };
-            let inner = Arc::clone(&self.inner);
-            match std::thread::Builder::new()
-                .name("Clipboard handover".to_owned())
-                .spawn(move || shut_down(inner, global_cb))
-            {
-                Ok(handover) => HANDOVERS.lock().push(handover),
-                Err(error) => {
-                    log::error!(
-                        "Failed to hand the clipboard over to the clipboard manager: {error}"
-                    )
-                }
-            }
+        reap_finished_handovers();
+        let server_handle = self.server_handle.take().unwrap();
+        if server_handle.is_finished() {
+            return join_server_thread(server_handle);
+        }
+        // Waiting for the clipboard manager must not block the UI during a display switch.
+        let inner = Arc::clone(&self.inner);
+        match std::thread::Builder::new()
+            .name("Clipboard handover".to_owned())
+            .spawn(move || shut_down(inner, server_handle))
+        {
+            Ok(handover) => HANDOVERS.lock().push(handover),
+            Err(error) => log::error!("Failed to start clipboard handover: {error}"),
         }
     }
 }
@@ -1315,7 +1315,22 @@ static HANDOVERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 ///
 /// Called before the process exits, which would otherwise lose data still being handed over.
 pub(crate) fn wait_for_clipboard_handovers() {
+    // Headless platform tests also drain this list on exit.
+    #[cfg(test)]
+    let _guard = tests::CLIPBOARD_TEST.lock();
     let handovers = std::mem::take(&mut *HANDOVERS.lock());
+    join_handovers(handovers);
+}
+
+fn reap_finished_handovers() {
+    let finished = HANDOVERS
+        .lock()
+        .extract_if(.., |h| h.is_finished())
+        .collect();
+    join_handovers(finished);
+}
+
+fn join_handovers(handovers: Vec<JoinHandle<()>>) {
     for handover in handovers {
         if handover.join().is_err() {
             log::error!("The clipboard handover thread panicked.");
@@ -1324,12 +1339,12 @@ pub(crate) fn wait_for_clipboard_handovers() {
 }
 
 /// Hands the clipboard's data to the clipboard manager, then stops serving it.
-fn shut_down(inner: Arc<Inner>, global_cb: GlobalClipboard) {
+fn shut_down(inner: Arc<Inner>, server_handle: JoinHandle<()>) {
+    if inner.serve_stopped.load(Ordering::Acquire) {
+        return join_server_thread(server_handle);
+    }
     if let Err(e) = inner.ask_clipboard_manager_to_request_our_data() {
-        log::error!(
-            "Could not hand the clipboard data over to the clipboard manager: {}",
-            e
-        );
+        log::error!("Could not hand the clipboard data over to the clipboard manager: {e}");
     }
     if let Err(e) = inner.server.conn.destroy_window(inner.server.win_id) {
         log::error!("Failed to destroy the clipboard window. Error: {}", e);
@@ -1339,21 +1354,14 @@ fn shut_down(inner: Arc<Inner>, global_cb: GlobalClipboard) {
         log::error!("Failed to flush the clipboard window. Error: {}", e);
         return;
     }
-    if let Err(e) = global_cb.server_handle.join() {
-        // Let's try extracting the error message
-        let message;
-        if let Some(msg) = e.downcast_ref::<&'static str>() {
-            message = Some((*msg).to_string());
-        } else if let Some(msg) = e.downcast_ref::<String>() {
-            message = Some(msg.clone());
-        } else {
-            message = None;
-        }
-        if let Some(message) = message {
-            log::error!(
-                "The clipboard server thread panicked. Panic message: '{}'",
-                message,
-            );
+    join_server_thread(server_handle);
+}
+
+fn join_server_thread(server_handle: JoinHandle<()>) {
+    if let Err(e) = server_handle.join() {
+        let message = e.downcast_ref::<&str>().copied();
+        if let Some(message) = message.or_else(|| e.downcast_ref::<String>().map(String::as_str)) {
+            log::error!("The clipboard server thread panicked. Panic message: '{message}'");
         } else {
             log::error!("The clipboard server thread panicked.");
         }
@@ -1484,6 +1492,148 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use x11rb::x11_utils::Serialize;
+
+    pub(super) static CLIPBOARD_TEST: Mutex<()> = Mutex::new(());
+
+    struct MockX11 {
+        display: String,
+        connection: mpsc::Receiver<TcpStream>,
+    }
+
+    impl MockX11 {
+        fn new() -> Self {
+            let listener = (50..=5000)
+                .find_map(|d| TcpListener::bind(("127.0.0.1", 6000 + d)).ok())
+                .unwrap();
+            let display = format!("127.0.0.1:{}", listener.local_addr().unwrap().port() - 6000);
+            let (sender, connection) = mpsc::channel();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+                if wait_for_readable(listener.as_raw_fd(), deadline).unwrap() {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    sender.send(stream.try_clone().unwrap()).unwrap();
+                    Self::serve(&mut stream);
+                }
+            });
+            Self {
+                display,
+                connection,
+            }
+        }
+
+        fn disconnect(self) {
+            let stream = self.connection.recv().unwrap();
+            stream.shutdown(Shutdown::Both).unwrap();
+        }
+
+        fn serve(stream: &mut TcpStream) {
+            use std::io::{Read, Write};
+            use x11rb::protocol::xproto::*;
+
+            let mut setup = [0; 12];
+            stream.read_exact(&mut setup).unwrap();
+            for field in [[setup[6], setup[7]], [setup[8], setup[9]]] {
+                let len = usize::from(u16::from_ne_bytes(field)).next_multiple_of(4);
+                stream.read_exact(&mut vec![0; len]).unwrap();
+            }
+            let setup = Setup {
+                status: 1,
+                protocol_major_version: 11,
+                length: 18,
+                resource_id_base: 0x0020_0000,
+                resource_id_mask: 0x001f_ffff,
+                maximum_request_length: u16::MAX,
+                roots: vec![Screen {
+                    root: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            stream.write_all(&setup.serialize()).unwrap();
+
+            for sequence in 1u16.. {
+                let mut header = [0; 4];
+                if stream.read_exact(&mut header).is_err() {
+                    return;
+                }
+                let [opcode, _, lo, hi] = header;
+                let mut body = vec![0; usize::from(u16::from_ne_bytes([lo, hi])) * 4 - 4];
+                stream.read_exact(&mut body).unwrap();
+                let mut reply = [0; 32];
+                reply[0] = 1;
+                reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
+                match opcode {
+                    QUERY_EXTENSION_REQUEST
+                    | GET_SELECTION_OWNER_REQUEST
+                    | GET_INPUT_FOCUS_REQUEST => {}
+                    INTERN_ATOM_REQUEST => {
+                        reply[8..12].copy_from_slice(&u32::from(sequence).to_ne_bytes())
+                    }
+                    DESTROY_WINDOW_REQUEST => {
+                        reply[0] = DESTROY_NOTIFY_EVENT;
+                        reply[4..8].copy_from_slice(&body);
+                        reply[8..12].copy_from_slice(&body);
+                    }
+                    _ => continue,
+                }
+                stream.write_all(&reply).unwrap();
+            }
+        }
+    }
+
+    fn wait_until(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        while !done() {
+            assert!(Instant::now() < deadline, "clipboard worker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn reconnect_after_server_disconnect_creates_live_clipboard() {
+        let guard = CLIPBOARD_TEST.lock();
+        let server_a = MockX11::new();
+        let cb_a = Clipboard::new(&server_a.display).unwrap();
+        let initial_refs = Arc::strong_count(&cb_a.inner);
+        let server_b = MockX11::new();
+        server_a.disconnect();
+        wait_until(|| {
+            cb_a.inner.serve_stopped.load(Ordering::Acquire)
+                && Arc::strong_count(&cb_a.inner) < initial_refs
+        });
+        drop(cb_a);
+
+        let cb_b = Clipboard::new(&server_b.display).unwrap();
+        assert_eq!(cb_b.inner.display, server_b.display);
+        assert!(!cb_b.inner.serve_stopped.load(Ordering::Acquire));
+        let item = ClipboardItem::new_string("ok".into());
+        cb_b.set(&item, ClipboardKind::Clipboard, WaitConfig::None)
+            .unwrap();
+        drop(cb_b);
+        drop(guard);
+        wait_for_clipboard_handovers();
+    }
+
+    #[test]
+    fn reconnect_reaps_finished_clipboard_handovers() {
+        let guard = CLIPBOARD_TEST.lock();
+        let mut clipboard = Clipboard::new(&MockX11::new().display).unwrap();
+        for _ in 0..2 {
+            drop(clipboard);
+            wait_until(|| {
+                let handovers = HANDOVERS.lock();
+                !handovers.is_empty() && handovers.iter().all(JoinHandle::is_finished)
+            });
+            clipboard = Clipboard::new(&MockX11::new().display).unwrap();
+            assert!(HANDOVERS.lock().is_empty());
+        }
+        drop(clipboard);
+        drop(guard);
+        wait_for_clipboard_handovers();
+    }
 
     #[test]
     fn waiting_for_readable_preserves_the_pending_byte() {
@@ -1545,10 +1695,13 @@ mod tests {
         targets.extend(1001..1000 + MAX_UNKNOWN_TARGET_NAMES as Atom);
         targets.extend([3000, 2, 1, 3, 2]);
         let mut lookups = Vec::new();
-        let candidates = advertised_images(
+        let (candidates, utf8_aliases) = advertised_formats(
             &targets,
             known.into_iter().collect(),
-            &[4],
+            &TextFormats {
+                utf8: &[4],
+                fallback: &[],
+            },
             &[5],
             &preferences,
             |atom| {
@@ -1561,6 +1714,7 @@ mod tests {
                 })
             },
         );
+        assert!(utf8_aliases.is_empty());
         assert_eq!(
             lookups,
             (1000..1000 + MAX_UNKNOWN_TARGET_NAMES as Atom).collect::<Vec<_>>()
@@ -1589,7 +1743,11 @@ mod tests {
         let mut attempts = Vec::new();
         let result = read_representations(
             &images,
-            &[4],
+            &TextFormats {
+                utf8: &[4],
+                fallback: &[],
+            },
+            &[],
             Some(&[4, 3, 2, 1]),
             deadline,
             |target, attempt_deadline| {
@@ -1624,7 +1782,11 @@ mod tests {
             let mut attempts = Vec::new();
             let result = read_representations(
                 &[(1, ImageFormat::PNG)],
-                &[2],
+                &TextFormats {
+                    utf8: &[2],
+                    fallback: &[],
+                },
+                &[],
                 advertised,
                 Instant::now() + LONG_TIMEOUT_DUR,
                 |target, _| {
@@ -1646,10 +1808,116 @@ mod tests {
     }
 
     #[test]
+    fn pasted_utf8_uses_the_advertised_mime_atom() {
+        let latin1 = Atom::from(AtomEnum::STRING);
+        let known_text = TextFormats {
+            utf8: &[1, 2, 3],
+            fallback: &[latin1, 5, 6],
+        };
+        let utf8 = "Привет\r\nмир".as_bytes();
+        for (mime, format, bytes, expected) in [
+            ("text/plain; charset=UTF-8", 9, utf8, "Привет\nмир"),
+            ("Text/Plain; Charset=\"utf-8\"", 9, utf8, "Привет\nмир"),
+            ("text/plain; charset=UTF-8", latin1, &[0xe9], "é"),
+        ] {
+            let targets = [latin1, 7, 8, 9, 9];
+            let (images, utf8_aliases) = advertised_formats(
+                &targets,
+                FxHashMap::default(),
+                &known_text,
+                &[],
+                &ClipboardImagePreferences::new(&[]),
+                |atom| {
+                    Some(move || match atom {
+                        7 => Some(b"text/html; charset=utf-8".to_vec()),
+                        8 => Some(b"text/plain; charset=iso-8859-1".to_vec()),
+                        9 => Some(mime.as_bytes().to_vec()),
+                        _ => None,
+                    })
+                },
+            );
+            assert_eq!(utf8_aliases, [9]);
+            let data = read_representations(
+                &images,
+                &known_text,
+                &utf8_aliases,
+                Some(&targets),
+                Instant::now() + LONG_TIMEOUT_DUR,
+                |target, _| {
+                    assert_eq!(target, 9);
+                    Ok(ClipboardData {
+                        bytes: bytes.to_vec(),
+                        format,
+                    })
+                },
+            )
+            .expect("владелец предлагает текст в UTF-8");
+            let ReadData::Text(data) = data else {
+                panic!("ожидался текст");
+            };
+            assert_eq!(data.into_text(latin1).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn unusable_utf8_targets_fall_back_to_string_in_order() {
+        let mut attempts = Vec::new();
+        let result = read_representations(
+            &[],
+            &TextFormats {
+                utf8: &[1, 2, 3],
+                fallback: &[4, 5, 6],
+            },
+            &[9, 10, 11],
+            Some(&[4, 9, 10, 11, 1]),
+            Instant::now() + LONG_TIMEOUT_DUR,
+            |target, _| {
+                attempts.push(target);
+                let (format, byte) = match target {
+                    1 | 9 => return Err(Error::ContentNotAvailable),
+                    10 => (10, 0xe9), // Невалидный UTF-8.
+                    11 => (12, 42),   // Неизвестный тип ответа.
+                    4 => (4, 0xe9),   // STRING в Latin-1.
+                    _ => panic!("неожиданный формат {target}"),
+                };
+                Ok(ClipboardData {
+                    bytes: vec![byte],
+                    format,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, [1, 9, 10, 11, 4]);
+        let ReadData::Text(data) = result else {
+            panic!("ожидался текст");
+        };
+        assert_eq!(data.into_text(4).unwrap(), "é");
+    }
+
+    #[test]
+    fn pasted_text_has_unix_line_endings() {
+        let (latin1, utf8) = (1, 2);
+        for (format, bytes) in [
+            (utf8, "é\r\nb\n\r\nc\r".as_bytes()),
+            (latin1, b"\xe9\r\nb\n\r\nc\r"),
+        ] {
+            let data = ClipboardData {
+                bytes: bytes.to_vec(),
+                format,
+            };
+            assert_eq!(data.into_text(latin1).unwrap(), "é\nb\n\nc\r");
+        }
+    }
+
+    #[test]
     fn exhausted_conversion_budget_does_not_probe_targets() {
         let result = read_representations(
             &[(1, ImageFormat::PNG)],
-            &[2],
+            &TextFormats {
+                utf8: &[2],
+                fallback: &[],
+            },
+            &[],
             Some(&[1, 2]),
             Instant::now(),
             |target, _| panic!("unexpected conversion to atom {target}"),

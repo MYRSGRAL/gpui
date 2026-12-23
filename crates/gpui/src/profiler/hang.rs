@@ -60,13 +60,10 @@ const PASSIVE_INPUT_KINDS: [&str; 3] = ["mouse_move", "mouse_exited", "mouse_pre
 /// by a system suspend.
 #[derive(Default)]
 struct ActiveUse {
-    /// End times of recent deliberate input, oldest first, for
+    /// Start and end times of recent deliberate input, oldest first, for
     /// [`Self::was_active_during`].
-    recent_inputs: std::collections::VecDeque<Instant>,
+    recent_inputs: std::collections::VecDeque<(Instant, Instant)>,
     accounted_until: Option<Instant>,
-    active_until: Option<Instant>,
-    first_input_since_accounted: Option<Instant>,
-    last_input_since_accounted: Option<Instant>,
     suspended: bool,
 }
 
@@ -76,12 +73,7 @@ impl ActiveUse {
             ForegroundJournalEntry::Event(ForegroundEvent::Input(input))
                 if !PASSIVE_INPUT_KINDS.contains(&input.kind) =>
             {
-                self.recent_inputs.push_back(input.end);
-                self.first_input_since_accounted.get_or_insert(input.start);
-                self.last_input_since_accounted = Some(
-                    self.last_input_since_accounted
-                        .map_or(input.end, |last| last.max(input.end)),
-                );
+                self.recent_inputs.push_back((input.start, input.end));
             }
             ForegroundJournalEntry::Boundary(IntervalBoundary::PowerTransition { .. }) => {
                 self.suspended = true;
@@ -94,38 +86,52 @@ impl ActiveUse {
     /// `start` to `end`: deliberate input during that span or within
     /// [`ACTIVE_USE_WINDOW`] before it.
     fn was_active_during(&self, start: Instant, end: Instant) -> bool {
-        let since = start.checked_sub(ACTIVE_USE_WINDOW).unwrap_or(start);
-        self.recent_inputs
-            .iter()
-            .any(|input| *input >= since && *input <= end)
+        self.recent_inputs.iter().any(|(input_start, input_end)| {
+            *input_end + ACTIVE_USE_WINDOW >= start && *input_start <= end
+        })
     }
 
     fn take(&mut self, now: Instant, max_elapsed: Duration) -> Duration {
         // Incidents are judged soon after they end; inputs older than this
         // can't be within the active window of anything still being sealed.
         let retained_since = now.checked_sub(ACTIVE_USE_WINDOW * 10);
-        while self
-            .recent_inputs
-            .front()
-            .is_some_and(|input| retained_since.is_some_and(|since| *input < since))
-        {
-            self.recent_inputs.pop_front();
-        }
         let since = self.accounted_until.replace(now);
-        let previous_until = self.active_until;
-        let first_input = self.first_input_since_accounted.take();
-        if let Some(last_input) = self.last_input_since_accounted.take() {
-            let until = last_input + ACTIVE_USE_WINDOW;
-            self.active_until = Some(previous_until.map_or(until, |previous| previous.max(until)));
-        }
-        let (Some(since), false) = (since, std::mem::take(&mut self.suspended)) else {
-            return Duration::ZERO;
+        let active = if let (Some(since), false) = (since, std::mem::take(&mut self.suspended)) {
+            let mut windows: Vec<_> = self
+                .recent_inputs
+                .iter()
+                .filter_map(|(input_start, input_end)| {
+                    let start = (*input_start).max(since);
+                    let end = (*input_end + ACTIVE_USE_WINDOW).min(now);
+                    (start < end).then_some((start, end))
+                })
+                .collect();
+            windows.sort_unstable_by_key(|(start, _)| *start);
+            let mut active = Duration::ZERO;
+            let mut merged = None;
+            for (window_start, window_end) in windows {
+                if let Some((merged_start, merged_end)) = merged {
+                    if window_start > merged_end {
+                        active += merged_end.duration_since(merged_start);
+                        merged = Some((window_start, window_end));
+                    } else {
+                        merged = Some((merged_start, merged_end.max(window_end)));
+                    }
+                } else {
+                    merged = Some((window_start, window_end));
+                }
+            }
+            if let Some((start, end)) = merged {
+                active += end.duration_since(start);
+            }
+            active
+        } else {
+            Duration::ZERO
         };
-        let continued_until = previous_until.map_or(since, |until| until.min(now).max(since));
-        let mut active = continued_until.duration_since(since);
-        if let (Some(first_input), Some(active_until)) = (first_input, self.active_until) {
-            let start = first_input.max(continued_until);
-            active += active_until.min(now).saturating_duration_since(start);
+        while self.recent_inputs.front().is_some_and(|(_, end)| {
+            retained_since.is_some_and(|since| *end + ACTIVE_USE_WINDOW < since)
+        }) {
+            self.recent_inputs.pop_front();
         }
         active.min(max_elapsed)
     }
@@ -1320,6 +1326,61 @@ mod tests {
         assert!(activity.was_active_during(at(100), at(101)));
         assert!(!activity.was_active_during(at(141), at(142)));
         assert!(!activity.was_active_during(at(66), at(70)));
+    }
+
+    #[test]
+    fn active_use_merges_input_windows_and_overlaps_incidents() {
+        let start = gpui_scheduler::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let input = |start_seconds: u64, end_seconds: u64| {
+            ForegroundJournalEntry::Event(ForegroundEvent::Input(InputTiming {
+                kind: "key_down",
+                start: at(start_seconds),
+                end: at(end_seconds),
+                caused_invalidation: true,
+            }))
+        };
+        let input_ms = |start_ms: u64, end_ms: u64| {
+            ForegroundJournalEntry::Event(ForegroundEvent::Input(InputTiming {
+                kind: "key_down",
+                start: start + Duration::from_millis(start_ms),
+                end: start + Duration::from_millis(end_ms),
+                caused_invalidation: true,
+            }))
+        };
+
+        let mut activity = super::ActiveUse::default();
+        activity.take(at(0), Duration::from_secs(100));
+        activity.observe(&input(5, 5));
+        activity.observe(&input(125, 125));
+        assert_eq!(
+            activity.take(at(130), Duration::from_secs(100)),
+            Duration::from_secs(65)
+        );
+
+        let mut activity = super::ActiveUse::default();
+        activity.take(at(0), Duration::from_secs(100));
+        activity.observe(&input(15, 20));
+        activity.observe(&input(10, 30));
+        assert_eq!(
+            activity.take(at(40), Duration::from_secs(100)),
+            Duration::from_secs(30)
+        );
+
+        let mut activity = super::ActiveUse::default();
+        activity.observe(&input_ms(10_000, 10_050));
+        assert!(activity.was_active_during(
+            start + Duration::from_millis(10_040),
+            start + Duration::from_millis(10_040),
+        ));
+
+        let mut activity = super::ActiveUse::default();
+        activity.take(at(0), Duration::from_secs(1_000));
+        activity.observe(&input(5, 5));
+        assert_eq!(
+            activity.take(at(700), Duration::from_secs(1_000)),
+            Duration::from_secs(60)
+        );
     }
 
     /// Without a measured frame, only a single event as long as the frame

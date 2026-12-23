@@ -6,7 +6,7 @@ use std::{
     fmt,
     hash::Hash,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -244,7 +244,19 @@ pub struct RenderImage {
     pub(crate) svg: Option<Arc<ParsedSvg>>,
     /// Число возвратов к первому кадру после первого показа. None означает показ без ограничения.
     pub(crate) repeat_count: Option<u32>,
-    data: SmallVec<[ImageFrame; 1]>,
+    data: ImageData,
+}
+
+enum ImageData {
+    Frames(SmallVec<[ImageFrame; 1]>),
+    /// The bitmap of a vector image. Painting rasterizes the document at the painted
+    /// size instead, so most images never need this one.
+    Svg {
+        document: Arc<ParsedSvg>,
+        raster_scale: f32,
+        size: Size<DevicePixels>,
+        frame: OnceLock<ImageFrame>,
+    },
 }
 
 impl PartialEq for RenderImage {
@@ -287,7 +299,28 @@ impl RenderImage {
             layout_size: ImageLayoutSize::RasterScale(1.0),
             svg: None,
             repeat_count,
-            data,
+            data: ImageData::Frames(data),
+        }
+    }
+
+    /// Creates an image whose bitmap of `size` is rasterized when it is first read.
+    pub(crate) fn from_svg(
+        document: Arc<ParsedSvg>,
+        raster_scale: f32,
+        size: Size<DevicePixels>,
+        layout_size: ImageLayoutSize,
+    ) -> Self {
+        Self {
+            id: ImageId::next(),
+            layout_size,
+            svg: Some(document.clone()),
+            repeat_count: None,
+            data: ImageData::Svg {
+                document,
+                raster_scale,
+                size,
+                frame: OnceLock::new(),
+            },
         }
     }
 
@@ -299,26 +332,44 @@ impl RenderImage {
     }
 
     /// Convert this image into a byte slice.
+    ///
+    /// The bitmap of a vector SVG is rasterized by the first call.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data.get(frame_index).map(ImageFrame::as_bytes)
+        match &self.data {
+            ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::as_bytes),
+            ImageData::Svg {
+                document,
+                raster_scale,
+                size: _,
+                frame,
+            } => (frame_index == 0).then(|| {
+                frame
+                    .get_or_init(|| document.rasterize_scaled(*raster_scale))
+                    .as_bytes()
+            }),
+        }
+    }
+
+    fn frame_size(&self, frame_index: usize) -> Option<Size<DevicePixels>> {
+        match &self.data {
+            ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::size),
+            ImageData::Svg { size, .. } => (frame_index == 0).then_some(*size),
+        }
     }
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        self.data
-            .get(frame_index)
-            .map(ImageFrame::size)
-            .unwrap_or_default()
+        self.frame_size(frame_index).unwrap_or_default()
     }
 
     /// Get the logical size of the frame for display.
     pub(crate) fn render_size(&self, frame_index: usize) -> Size<Pixels> {
-        let Some(frame) = self.data.get(frame_index) else {
+        let Some(size) = self.frame_size(frame_index) else {
             return Size::default();
         };
         match self.layout_size {
             ImageLayoutSize::RasterScale(scale_factor) => {
-                frame.size().map(|v| (v.0 as f32 / scale_factor).into())
+                size.map(|v| (v.0 as f32 / scale_factor).into())
             }
             ImageLayoutSize::Logical(size) => size,
         }
@@ -326,15 +377,19 @@ impl RenderImage {
 
     /// Get the delay of this frame from the previous
     pub fn frame_duration(&self, frame_index: usize) -> Duration {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.delay)
-            .unwrap_or(Duration::from_millis(100))
+        let delay = match &self.data {
+            ImageData::Frames(frames) => frames.get(frame_index).map(|frame| frame.delay),
+            ImageData::Svg { .. } => (frame_index == 0).then_some(Duration::ZERO),
+        };
+        delay.unwrap_or(Duration::from_millis(100))
     }
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            ImageData::Frames(frames) => frames.len(),
+            ImageData::Svg { .. } => 1,
+        }
     }
 }
 
@@ -342,7 +397,7 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(ImageFrame::size))
+            .field("size", &self.frame_size(0))
             .finish()
     }
 }
@@ -371,6 +426,12 @@ mod tests {
         assert_eq!(image.pixels(), &[[48, 96, 255, 85], [0; 4], [1, 2, 3, 255]]);
         let pixels = image.into_bytes();
         assert_eq!(pixels.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn unpremultiplying_rounds_to_the_nearest_channel_value() {
+        let image = BgraImage::from_premultiplied_bgra(2, 1, vec![1, 1, 1, 1, 2, 0, 7, 7]).unwrap();
+        assert_eq!(image.pixels(), &[[255, 255, 255, 1], [73, 0, 255, 7]]);
     }
 
     #[test]

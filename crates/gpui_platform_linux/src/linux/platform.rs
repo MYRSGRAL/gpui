@@ -1338,6 +1338,19 @@ fn compose_state_from_env(
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn is_utf8_plain_text(mime_type: &str) -> bool {
+    let Some((media_type, parameter)) = mime_type.split_once(';') else {
+        return false;
+    };
+    let parameter = parameter.trim_matches([' ', '\t']);
+    media_type
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("text/plain")
+        && (parameter.eq_ignore_ascii_case("charset=utf-8")
+            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
 pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
     item.entries().iter().find_map(|entry| match entry {
         gpui::ClipboardEntry::Image(image) => Some(image),
@@ -1524,6 +1537,23 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
     Some(c)
 }
 
+/// Returns the symbol whose control code libxkbcommon reports for Ctrl and a key that has no ASCII
+/// symbol in the active layout. The code alone is ambiguous: `[` and `{` share one.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn ascii_symbol_from_layouts(state: &State, keycode: Keycode) -> Option<char> {
+    let keymap = state.get_keymap();
+    (0..keymap.num_layouts_for_key(keycode))
+        .find_map(|layout| {
+            let level = state.key_get_level(keycode, layout);
+            match keymap.key_get_syms_by_level(keycode, layout, level) {
+                [keysym] => u8::try_from(keysym.raw()).ok().filter(u8::is_ascii),
+                _ => None,
+            }
+        })
+        .filter(u8::is_ascii_graphic)
+        .map(char::from)
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn keystroke_from_xkb(
     state: &State,
@@ -1629,7 +1659,13 @@ pub(super) fn keystroke_from_xkb(
                 } else if key_utf32 <= 0x1f
                     && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
                 {
-                    ((key_utf32 as u8 + 0x40) as char)
+                    let symbol = if key_sym.raw() > 0x7f {
+                        ascii_symbol_from_layouts(state, keycode)
+                    } else {
+                        None
+                    };
+                    symbol
+                        .unwrap_or((key_utf32 as u8 + 0x40) as char)
                         .to_ascii_lowercase()
                         .to_string()
                 } else {
@@ -1647,7 +1683,7 @@ pub(super) fn keystroke_from_xkb(
         // we only include the shift for upper-case letters by convention,
         // so don't include for numbers and symbols, but do include for
         // tab/enter, etc.
-        if key.chars().count() == 1 && key.to_lowercase() == key.to_uppercase() {
+        if crate::linux::shift_is_part_of_key(&key) {
             modifiers.shift = false;
         }
     }
@@ -2137,6 +2173,56 @@ mod tests {
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
+    fn ctrl_shortcuts_with_symbols_match_the_latin_layout() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let shortcuts = |layouts: &str, active| {
+            let keymap = xkb::Keymap::new_from_names(
+                &context,
+                "",
+                "pc105",
+                layouts,
+                "",
+                None,
+                xkb::COMPILE_NO_FLAGS,
+            )
+            .expect("test keymap should compile");
+            let modifier = |name| 1 << keymap.mod_get_index(name);
+            let control = modifier(xkb::MOD_NAME_CTRL);
+            let shift = modifier(xkb::MOD_NAME_SHIFT);
+            let mut state = State::new(&keymap);
+            let mut shortcuts = Vec::new();
+            for held in [control, control | shift] {
+                state.update_mask(held, 0, 0, 0, 0, active);
+                for name in ["TLDE", "AD11", "AD12", "AD01"] {
+                    let keycode = keymap.key_by_name(name).expect("key should exist");
+                    shortcuts.push(
+                        keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode)
+                            .unparse(gpui::OperatingSystem::Linux),
+                    );
+                }
+            }
+            shortcuts
+        };
+
+        let expected = [
+            "ctrl-`",
+            "ctrl-[",
+            "ctrl-]",
+            "ctrl-q",
+            "ctrl-~",
+            "ctrl-{",
+            "ctrl-}",
+            "ctrl-shift-q",
+        ];
+        for (layouts, active) in [("us", 0), ("ru", 0), ("us,ru", 1)] {
+            assert_eq!(shortcuts(layouts, active), expected, "{layouts}");
+        }
+        // The Latin layout decides where the symbols are.
+        assert_eq!(shortcuts("us(dvorak),ru", 1), shortcuts("us(dvorak)", 0));
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
     fn keypad_operator_keys_are_named_after_their_symbol() {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let cases: [(&str, &[(&str, &str)]); 2] = [
@@ -2554,6 +2640,47 @@ mod display_mode_tests {
                     })
                 })
                 .expect("read the headless window");
+            })
+        });
+    }
+
+    #[test]
+    fn fullscreen_headless_window_preserves_bounds_after_open() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        run_app(platform, |cx| {
+            Box::pin(async move {
+                use gpui::{AppContext as _, WindowBounds, WindowOptions};
+
+                let bounds = gpui::Bounds::default();
+                let window = cx
+                    .update(|cx| {
+                        cx.open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                                ..WindowOptions::default()
+                            },
+                            |_, cx| cx.new(|_| gpui::Empty),
+                        )
+                    })
+                    .await
+                    .expect("open a fullscreen headless window");
+
+                cx.update(|cx| {
+                    window.update(cx, |_, window, _| {
+                        assert!(window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+
+                        window.toggle_fullscreen();
+                        assert!(!window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Windowed(bounds));
+
+                        window.toggle_fullscreen();
+                        assert!(window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+                    })
+                })
+                .expect("inspect fullscreen headless window");
             })
         });
     }

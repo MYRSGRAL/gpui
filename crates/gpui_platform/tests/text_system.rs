@@ -707,6 +707,122 @@ fn wrapping_and_truncation_measure_combined_characters_as_shaped() -> Result<()>
     Ok(())
 }
 
+/// Joined letters are much narrower than the same letters alone, so a sum of single letters would
+/// cut Arabic text long before it fills its width.
+#[test]
+fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
+    use gpui::{TruncateFrom, rgb};
+
+    let platform = text_system_with_ibm_plex()?;
+    platform.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let text_system = Arc::new(TextSystem::new(platform));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "السلام عليكم ورحمة الله وبركاته".into();
+    let font = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+        ..font("IBM Plex Sans")
+    };
+    let size = px(16.);
+    let runs = [TextRun {
+        len: text.len(),
+        font: font.clone(),
+        ..Default::default()
+    }];
+    let split_runs: Vec<_> = text
+        .chars()
+        .map(|letter| TextRun {
+            len: letter.len_utf8(),
+            ..runs[0].clone()
+        })
+        .collect();
+    let background_runs: Vec<_> = split_runs
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, run)| TextRun {
+            background_color: Some(if index % 2 == 0 {
+                rgb(0x000000).into()
+            } else {
+                rgb(0xffffff).into()
+            }),
+            ..run
+        })
+        .collect();
+    let empty_runs: Vec<_> = split_runs
+        .iter()
+        .flat_map(|run| {
+            [
+                run.clone(),
+                TextRun {
+                    len: 0,
+                    color: rgb(0xff0000).into(),
+                    ..run.clone()
+                },
+            ]
+        })
+        .collect();
+    let variants = [
+        ("одинаковый стиль", &split_runs),
+        ("разные фоны", &background_runs),
+        ("пустые участки", &empty_runs),
+    ];
+    let mut wrapper = text_system.line_wrapper(font, size);
+    let mut mismatches = Vec::new();
+    for width in [px(100.), px(140.), px(180.)] {
+        for (truncate_from, cuts) in [
+            (TruncateFrom::Start, 1),
+            (TruncateFrom::End, 1),
+            (TruncateFrom::Middle, 2),
+        ] {
+            let (truncated, truncated_runs) =
+                wrapper.truncate_line(text.clone(), width, "…", &runs, truncate_from);
+            for (name, split) in variants {
+                let (actual, _) =
+                    wrapper.truncate_line(text.clone(), width, "…", split, truncate_from);
+                if actual != truncated {
+                    mismatches.push(format!(
+                        "{name}, {truncate_from:?}, {width}: {actual:?} вместо {truncated:?}"
+                    ));
+                }
+            }
+            let shaped = window_text_system.shape_line(truncated, size, &truncated_runs, None);
+            // The widest letter of the text needs about an em, and a cut can leave out a space.
+            assert!(
+                shaped.width() <= width && shaped.width() > width - size * 1.3 * cuts,
+                "{truncate_from:?}: {:?} is {} wide in {width}",
+                shaped.text,
+                shaped.width(),
+            );
+        }
+    }
+
+    let width = px(100.);
+    let (truncated, truncated_runs) =
+        wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", &runs, TruncateFrom::End);
+    for (name, split) in variants {
+        let (actual, _) =
+            wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", split, TruncateFrom::End);
+        if actual != truncated {
+            mismatches.push(format!(
+                "{name}, две строки, {width}: {actual:?} вместо {truncated:?}"
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    let shaped =
+        window_text_system.shape_text(truncated, size, &truncated_runs, Some(width), None)?;
+    let rows = shaped[0].rows().map(|row| row.width()).collect::<Vec<_>>();
+    assert!(
+        rows.len() == 2
+            && rows
+                .iter()
+                .all(|&row| row <= width && row > width - size * 1.5),
+        "{:?} has rows of {rows:?} in {width}",
+        shaped[0].text,
+    );
+    Ok(())
+}
+
 #[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
@@ -995,6 +1111,46 @@ fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
                 assert_ne!(glyph.id, GlyphId(0));
             }
         }
+    }
+    Ok(())
+}
+
+/// A number or a word in the other script must not turn the order of the rows around.
+#[test]
+fn rows_of_a_mixed_paragraph_follow_its_text() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    for text in [
+        "מחיר המוצר הוא 100 שקלים בלבד עד סוף החודש",
+        "שלום עולם זה טקסט ארוך עם מילה English בתוך המשפט",
+        "Hello עולם הגדול והיפה שלנו world",
+    ] {
+        let runs = [TextRun {
+            len: text.len(),
+            font: Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Hebrew".into()])),
+                ..font("IBM Plex Sans")
+            },
+            ..Default::default()
+        }];
+        let width = px(120.);
+        let lines = system.shape_text(text.into(), px(16.), &runs, Some(width), None)?;
+        assert!(lines[0].row_count() > 1);
+        let mut start = 0;
+        for row in lines[0].rows() {
+            assert!(row.width() <= width, "{text:?}");
+            let mut indices = row
+                .runs()
+                .flat_map(|(_, glyphs)| glyphs)
+                .map(|glyph| glyph.index)
+                .collect::<Vec<_>>();
+            indices.sort_unstable();
+            assert_eq!(indices.first(), Some(&start), "{text:?}");
+            let last = indices.last().context("a row without glyphs")?;
+            start = last + text[*last..].chars().next().map_or(0, char::len_utf8);
+        }
+        assert_eq!(start, text.len(), "{text:?}");
     }
     Ok(())
 }

@@ -1207,14 +1207,15 @@ impl WindowsPlatformInner {
     }
 
     fn new(context: &PlatformWindowCreateContext, hwnd: HWND) -> Result<Rc<Self>> {
+        let vsync_refresh_dirty = Arc::new(AtomicBool::new(false));
         Ok(Rc::new(Self {
             state: WindowsPlatformState::new()?,
             clipboard_image_preferences: RefCell::default(),
-            windows: WindowRegistry::new(context.validation_number),
+            windows: WindowRegistry::new(context.validation_number, vsync_refresh_dirty.clone()),
             appearance_override: Cell::new(None),
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
-            vsync_refresh_dirty: Arc::new(AtomicBool::new(false)),
+            vsync_refresh_dirty,
             paint_waiting_since: Cell::new(None),
             moved_since_paint: Cell::new(false),
             foreground: ForegroundQueue::new(hwnd, context.validation_number),
@@ -1296,7 +1297,13 @@ impl WindowsPlatformInner {
                 self.handle_gpui_events(msg, wparam, lparam)
             }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
-            WM_DISPLAYCHANGE => self.handle_display_change(),
+            WM_DISPLAYCHANGE => {
+                self.mark_vsync_refresh();
+                self.handle_display_change()
+            }
+            WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
+                self.handle_display_change()
+            }
             WM_QUERYENDSESSION => Some(1),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
             _ => None,
@@ -1337,7 +1344,6 @@ impl WindowsPlatformInner {
     }
 
     fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
-        self.mark_vsync_refresh();
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so run the callback from a foreground task instead.
         let this = self.clone();
@@ -2381,8 +2387,9 @@ mod tests {
                 System::SystemServices::GUID_POWER_SAVING_STATUS,
                 UI::WindowsAndMessaging::{
                     DispatchMessageW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
-                    PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, SendMessageW,
-                    WM_DISPLAYCHANGE, WM_POWERBROADCAST,
+                    PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, SPI_SETNONCLIENTMETRICS,
+                    SPI_SETWORKAREA, SendMessageW, WM_DISPLAYCHANGE, WM_POWERBROADCAST,
+                    WM_SETTINGCHANGE,
                 },
             },
             core::GUID,
@@ -2486,6 +2493,18 @@ mod tests {
         assert_eq!(platform.power_mode(), PowerMode::LowPower);
         pump();
         assert_eq!(*events.borrow(), ["power mode"]);
+
+        events.borrow_mut().clear();
+        send(WM_SETTINGCHANGE, SPI_SETNONCLIENTMETRICS.0 as usize, 0);
+        pump();
+        assert!(events.borrow().is_empty());
+
+        platform.clear_vsync_refresh_dirty();
+        send(WM_SETTINGCHANGE, SPI_SETWORKAREA.0 as usize, 0);
+        assert!(events.borrow().is_empty());
+        pump();
+        assert_eq!(*events.borrow(), ["displays"]);
+        assert!(!platform.vsync_refresh_is_dirty());
     }
 
     #[test]

@@ -116,7 +116,7 @@ pub(super) struct WaylandWindowState {
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
-    outputs: FxHashMap<ObjectId, Output>,
+    outputs: FxHashMap<ObjectId, Option<Output>>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
@@ -740,15 +740,19 @@ impl WaylandWindowState {
         }
     }
 
-    pub(super) fn primary_output_scale(&mut self) -> i32 {
+    fn primary_output_scale(&mut self) -> Option<i32> {
+        let mut ready = self
+            .outputs
+            .iter()
+            .filter_map(|(id, output)| output.as_ref().map(|output| (id, output)))
+            .peekable();
+        let has_ready_output = ready.peek().is_some();
+        // Пока новых данных нет, окно помнит последний дисплей.
+        let mut current_output = self.display.take().filter(|(id, _)| {
+            !has_ready_output || self.outputs.get(id).is_some_and(Option::is_some)
+        });
         let mut scale = 1;
-        // Keep the display the surface last left only while it is on no
-        // other output.
-        let mut current_output = self
-            .display
-            .take()
-            .filter(|(id, _)| self.outputs.is_empty() || self.outputs.contains_key(id));
-        for (id, output) in self.outputs.iter() {
+        for (id, output) in ready {
             if let Some((_, output_data)) = &current_output {
                 if output.scale > output_data.scale {
                     current_output = Some((id.clone(), output.clone()));
@@ -759,7 +763,29 @@ impl WaylandWindowState {
             scale = scale.max(output.scale);
         }
         self.display = current_output;
-        scale
+        (has_ready_output || self.outputs.is_empty()).then_some(scale)
+    }
+
+    /// Tells the compositor which part of a surface of `size` is the window. The rest is the
+    /// shadow around it.
+    fn set_window_geometry(&self, size: Size<Pixels>) {
+        let window_geometry = inset_by_tiling(
+            Bounds {
+                origin: Point::default(),
+                size,
+            },
+            self.inset(),
+            self.tiling,
+        )
+        .map(|v| f32::from(v) as i32)
+        .map_size(|v| if v <= 0 { 1 } else { v });
+
+        self.surface_state.set_geometry(
+            window_geometry.origin.x,
+            window_geometry.origin.y,
+            window_geometry.size.width,
+            window_geometry.size.height,
+        );
     }
 
     pub(super) fn inset(&self) -> Pixels {
@@ -1043,8 +1069,8 @@ impl WaylandWindowStatePtr {
         let require_presentation = state.presentation.requires_presentation();
         drop(state);
 
-        let mut callbacks = self.callbacks.borrow_mut();
-        let Some(request_frame_callback) = callbacks.request_frame.as_mut() else {
+        let callback = self.callbacks.borrow_mut().request_frame.take();
+        let Some(mut request_frame_callback) = callback else {
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
@@ -1054,8 +1080,11 @@ impl WaylandWindowStatePtr {
             signal_at,
             signal_source,
         });
+        self.callbacks
+            .borrow_mut()
+            .request_frame
+            .get_or_insert(request_frame_callback);
         self.update_ime_enabled();
-        drop(callbacks);
 
         self.complete_frame();
     }
@@ -1208,9 +1237,13 @@ impl WaylandWindowStatePtr {
                     state.window_controls = window_controls;
 
                     drop(state);
-                    let mut callbacks = self.callbacks.borrow_mut();
-                    if let Some(appearance_changed) = callbacks.appearance_changed.as_mut() {
+                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
+                    if let Some(mut appearance_changed) = callback {
                         appearance_changed();
+                        self.callbacks
+                            .borrow_mut()
+                            .appearance_changed
+                            .get_or_insert(appearance_changed);
                     }
                 }
             }
@@ -1280,20 +1313,7 @@ impl WaylandWindowStatePtr {
             let state = self.state.borrow_mut();
             state.surface_state.ack_configure(serial);
 
-            let window_geometry = inset_by_tiling(
-                state.bounds.map_origin(|_| px(0.0)),
-                state.inset(),
-                state.tiling,
-            )
-            .map(|v| f32::from(v) as i32)
-            .map_size(|v| if v <= 0 { 1 } else { v });
-
-            state.surface_state.set_geometry(
-                window_geometry.origin.x,
-                window_geometry.origin.y,
-                window_geometry.size.width,
-                window_geometry.size.height,
-            );
+            state.set_window_geometry(state.bounds.size);
 
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
@@ -1362,12 +1382,14 @@ impl WaylandWindowStatePtr {
                 false
             }
             xdg_toplevel::Event::Close => {
-                let mut cb = self.callbacks.borrow_mut();
-                if let Some(mut should_close) = cb.should_close.take() {
+                let callback = self.callbacks.borrow_mut().should_close.take();
+                if let Some(mut should_close) = callback {
                     let result = (should_close)();
-                    cb.should_close = Some(should_close);
+                    self.callbacks
+                        .borrow_mut()
+                        .should_close
+                        .get_or_insert(should_close);
                     if result {
-                        drop(cb);
                         self.close();
                     }
                     result
@@ -1476,11 +1498,10 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    #[allow(clippy::mutable_key_type)]
     pub(crate) fn handle_surface_event(
         &self,
         event: wl_surface::Event,
-        outputs: FxHashMap<ObjectId, Output>,
+        entered_output: Option<Output>,
     ) {
         let mut state = self.state.borrow_mut();
         let scale_source = SurfaceScaleSource::for_surface(
@@ -1490,13 +1511,7 @@ impl WaylandWindowStatePtr {
 
         match event {
             wl_surface::Event::Enter { output } => {
-                let id = output.id();
-
-                let Some(output) = outputs.get(&id) else {
-                    return;
-                };
-
-                state.outputs.insert(id, output.clone());
+                state.outputs.insert(output.id(), entered_output);
             }
             wl_surface::Event::Leave { output } => {
                 state.outputs.remove(&output.id());
@@ -1514,27 +1529,37 @@ impl WaylandWindowStatePtr {
         }
 
         drop(state);
-        self.outputs_changed();
+        self.outputs_changed(None);
     }
 
     /// Applies the properties of the outputs that the window is on.
-    fn outputs_changed(&self) {
+    pub(super) fn outputs_changed(&self, disconnected: Option<&ObjectId>) {
         let mut state = self.state.borrow_mut();
+        let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
+        if let Some(id) = disconnected {
+            let entered = state.outputs.remove(id);
+            if previous_display.as_ref() == Some(id) {
+                // A surface may have left this output but still remember it as its last display.
+                state.display = None;
+            } else if entered.is_none() {
+                return;
+            }
+        }
         let scale_source = SurfaceScaleSource::for_surface(
             state.surface.version(),
             state.globals.fractional_scale_manager().is_some(),
         );
-        let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
         let scale = state.primary_output_scale();
         let display_changed = state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
         state.update_subpixel_layout();
 
-        if scale_source == SurfaceScaleSource::Output {
+        let new_buffer_scale = scale.filter(|_| scale_source == SurfaceScaleSource::Output);
+        if let Some(scale) = new_buffer_scale {
             state.surface.set_buffer_scale(scale);
-            drop(state);
+        }
+        drop(state);
+        if let Some(scale) = new_buffer_scale {
             self.rescale(scale as f32);
-        } else {
-            drop(state);
         }
         if display_changed {
             self.report_display_changed();
@@ -1664,9 +1689,9 @@ impl WaylandWindowStatePtr {
                 }
             }
         }
-        let mut callbacks = self.callbacks.borrow_mut();
-        if let Some(fun) = callbacks.close.take() {
-            fun()
+        let callback = self.callbacks.borrow_mut().close.take();
+        if let Some(fun) = callback {
+            fun();
         }
     }
 
@@ -1734,14 +1759,14 @@ impl WaylandWindowStatePtr {
         let Some(entered) = state.outputs.get_mut(id) else {
             return;
         };
-        *entered = output.clone();
+        *entered = Some(output.clone());
         if let Some((display_id, display)) = &mut state.display
             && display_id == id
         {
             *display = output.clone();
         }
         drop(state);
-        self.outputs_changed();
+        self.outputs_changed(None);
     }
 
     fn report_visibility(&self, visibility: WindowVisibility) {
@@ -1771,7 +1796,13 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn primary_output_scale(&self) -> i32 {
-        self.state.borrow_mut().primary_output_scale()
+        let mut state = self.state.borrow_mut();
+        state.primary_output_scale().unwrap_or_else(|| {
+            state
+                .display
+                .as_ref()
+                .map_or(1, |(_, output)| output.scale.max(1))
+        })
     }
 }
 
@@ -1885,9 +1916,17 @@ impl PlatformWindow for WaylandWindow {
                     .as_ref()
                     .map(|parent| parent.window_geometry())
                     .unwrap_or_default();
-                state
-                    .surface_state
-                    .reposition_popup(&state.globals, size, parent_geometry);
+                // The compositor places the popup without its shadow.
+                let geometry = inset_by_tiling(
+                    Bounds::new(Point::default(), size),
+                    state.inset(),
+                    state.tiling,
+                );
+                state.surface_state.reposition_popup(
+                    &state.globals,
+                    geometry.size,
+                    parent_geometry,
+                );
             }
             return;
         }
@@ -1898,23 +1937,7 @@ impl PlatformWindow for WaylandWindow {
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
         // surface-local: resizing should not attempt to translate the window; the compositor
         // controls placement. We also account for client-side decoration insets and tiling.
-        let window_geometry = inset_by_tiling(
-            Bounds {
-                origin: Point::default(),
-                size,
-            },
-            state.inset(),
-            state.tiling,
-        )
-        .map(|v| f32::from(v) as i32)
-        .map_size(|v| if v <= 0 { 1 } else { v });
-
-        state.surface_state.set_geometry(
-            window_geometry.origin.x,
-            window_geometry.origin.y,
-            window_geometry.size.width,
-            window_geometry.size.height,
-        );
+        state.set_window_geometry(size);
 
         state
             .globals
@@ -1995,7 +2018,7 @@ impl PlatformWindow for WaylandWindow {
             // token: KWin and Mutter mark the window as demanding attention and end their
             // launch feedback once the token is passed to `activate`.
             if let Some(context) = state.client.activation_context() {
-                token.set_serial(context.serial.as_raw(), &state.globals.seat);
+                token.set_serial(context.serial.as_raw(), &state.client.seat());
                 token.set_surface(&context.requesting_surface);
             } else {
                 token.set_surface(&state.surface);
@@ -2256,7 +2279,7 @@ impl PlatformWindow for WaylandWindow {
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.show_window_menu(
-                &state.globals.seat,
+                &state.client.seat(),
                 serial.as_raw(),
                 f32::from(position.x) as i32,
                 f32::from(position.y) as i32,
@@ -2268,7 +2291,7 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
-            toplevel._move(&state.globals.seat, serial.as_raw());
+            toplevel._move(&state.client.seat(), serial.as_raw());
         }
     }
 
@@ -2285,7 +2308,7 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.resize(
-                &state.globals.seat,
+                &state.client.seat(),
                 state.client.get_serial(SerialKind::MousePress).as_raw(),
                 edge.to_xdg(),
             )
@@ -2384,6 +2407,10 @@ impl PlatformWindow for WaylandWindow {
         let mut state = self.borrow_mut();
         if Some(inset) != state.client_inset {
             state.client_inset = Some(inset);
+            // The first configure sets the geometry of a window that is still opening.
+            if self.0.is_configured() {
+                state.set_window_geometry(state.bounds.size);
+            }
             update_window(state);
             self.0.request_redraw();
         }

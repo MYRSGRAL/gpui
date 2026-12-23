@@ -460,6 +460,9 @@ fn request_layout_view(
                 (layout_id, None)
             }
             _ => {
+                // A hand-written `View` can render without reading its entity, but still has to
+                // redraw when the entity is notified.
+                cx.record_accessed_entity(entity_id);
                 let mut element = render(window, cx);
                 let layout_id = element.request_layout(window, cx);
                 (layout_id, Some(element))

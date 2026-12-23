@@ -181,12 +181,42 @@ struct LayoutScope {
 }
 
 struct CachedNode {
-    /// What the node's Taffy style was converted from, compared before converting again.
-    style: LayoutStyle,
     /// The last frame the node was requested in.
     frame: u64,
-    /// Whether `stretch_auto_size_to_fill` changed the Taffy style since it was converted.
-    stretched: bool,
+    /// Compact per-node flags not represented on `taffy::style::Style`.
+    flags: u8,
+}
+
+impl CachedNode {
+    const IS_REPLACED: u8 = 1 << 0;
+    const FRACTIONAL_X: u8 = 1 << 1;
+    const FRACTIONAL_Y: u8 = 1 << 2;
+
+    fn flags_for(request: LayoutRequest<'_>) -> u8 {
+        let mut flags = 0;
+        if request.is_replaced {
+            flags |= Self::IS_REPLACED;
+        }
+        if is_fractional_along(request.style, Axis::Horizontal) {
+            flags |= Self::FRACTIONAL_X;
+        }
+        if is_fractional_along(request.style, Axis::Vertical) {
+            flags |= Self::FRACTIONAL_Y;
+        }
+        flags
+    }
+
+    fn is_replaced(&self) -> bool {
+        self.flags & Self::IS_REPLACED != 0
+    }
+
+    fn is_fractional_along(&self, axis: Axis) -> bool {
+        let bit = match axis {
+            Axis::Horizontal => Self::FRACTIONAL_X,
+            Axis::Vertical => Self::FRACTIONAL_Y,
+        };
+        self.flags & bit != 0
+    }
 }
 
 struct LayoutCache {
@@ -502,36 +532,35 @@ impl TaffyLayoutEngine {
                 node.frame, frame,
                 "layout node requested twice in one frame"
             );
-            if node.stretched
-                || !node
-                    .style
-                    .matches(style, wraps_fractions, rem_size, scale_factor)
-            {
-                node.style = LayoutStyle::new(style, wraps_fractions, rem_size, scale_factor);
-                node.stretched = false;
-                let taffy_style = node.style.to_taffy();
-                if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
-                    taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
-                }
+            let old_is_replaced = node.is_replaced();
+            node.flags = CachedNode::flags_for(style);
+            if !taffy_style_matches(
+                taffy.style(id).expect(EXPECT_MESSAGE),
+                style,
+                wraps_fractions,
+                rem_size,
+                scale_factor,
+            ) {
+                let taffy_style = to_taffy_style(style, wraps_fractions, rem_size, scale_factor);
+                taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
+            } else if old_is_replaced != style.is_replaced {
+                // `is_replaced` alters how `compute_layout` resolves available space
+                // even when explicit dimensions produce the same Taffy style.
+                taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
             }
             (id, !taffy.child_ids(id).eq(children.iter().copied()))
         } else {
-            let style = LayoutStyle::new(style, wraps_fractions, rem_size, scale_factor);
-            let taffy_style = style.to_taffy();
+            let taffy_style = to_taffy_style(style, wraps_fractions, rem_size, scale_factor);
+            let flags = CachedNode::flags_for(style);
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
-                let node = &mut cache.nodes[node_key(id)];
-                node.style = style;
-                node.stretched = false;
+                cache.nodes[node_key(id)].flags = flags;
                 id
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
-                let node = CachedNode {
-                    style,
-                    frame,
-                    stretched: false,
-                };
-                cache.nodes.insert(node_key(id), node);
+                cache
+                    .nodes
+                    .insert(node_key(id), CachedNode { frame, flags });
                 id
             };
             scope.nodes.push(id);
@@ -575,11 +604,6 @@ impl TaffyLayoutEngine {
         }
         if stretch_width != stretch_height && style.aspect_ratio.is_some() {
             return;
-        }
-        // The next request for this node must restore its style, unless it is stretched
-        // again; it may not be a root by then.
-        if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
-            node.stretched = true;
         }
         let mut style = style.clone();
         let size = size.map(|length| round_to_device_pixel(length.0, scale_factor));
@@ -709,8 +733,7 @@ impl TaffyLayoutEngine {
                             };
 
                             let insets = nodes[node_key(id)]
-                                .style
-                                .is_replaced
+                                .is_replaced()
                                 .then(|| replaced_element_insets(style, input.parent_size.width));
                             let available_space = if let Some(insets) = insets {
                                 replaced_element_space(&input, available_space, insets)
@@ -852,7 +875,7 @@ impl TaffyLayoutEngine {
     }
 
     pub(crate) fn layout_is_hidden(&self, id: LayoutId) -> bool {
-        self.cache.nodes[node_key(id.into())].style.display == crate::Display::None
+        self.taffy.style(id.into()).expect(EXPECT_MESSAGE).display == taffy::Display::None
     }
 
     pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
@@ -957,7 +980,7 @@ impl LayoutCache {
             && children.iter().any(|&child| {
                 self.nodes
                     .get(node_key(child))
-                    .is_some_and(|node| node.style.is_fractional_along(axis))
+                    .is_some_and(|node| node.is_fractional_along(axis))
             })
     }
 
@@ -1195,220 +1218,206 @@ impl<'a> From<&'a Style> for LayoutRequest<'a> {
     }
 }
 
-// Conversion reads the copied fields, not `Style`, so a field can't affect layout
-// without also being compared to decide whether to convert again.
-macro_rules! layout_style {
-    ($($field:ident: $field_type:ty),* $(,)?) => {
-        /// The fields of a [`Style`] that affect layout, and what their lengths are
-        /// resolved against.
-        #[derive(Clone, Debug)]
-        struct LayoutStyle {
-            is_replaced: bool,
-            /// Whether items sized by a fraction of this container wrap onto its lines.
-            wraps_fractions: bool,
-            rem_size: Pixels,
-            scale_factor: f32,
-            $($field: $field_type,)*
+fn to_grid_line(placement: &Range<crate::GridPlacement>) -> taffy::Line<taffy::GridPlacement> {
+    taffy::Line {
+        start: placement.start.into(),
+        end: placement.end.into(),
+    }
+}
+
+fn grid_template_track(min_size: crate::GridTemplateMinSize) -> taffy::TrackSizingFunction {
+    use taffy::style_helpers::{fr, length, minmax};
+
+    match min_size {
+        // grid-template-*: repeat(<number>, minmax(0, 1fr));
+        crate::GridTemplateMinSize::Zero => minmax(length(0.0_f32), fr(1.0_f32)),
+        // grid-template-*: repeat(<number>, minmax(min-content, 1fr));
+        crate::GridTemplateMinSize::MinContent => minmax(min_content(), fr(1.0_f32)),
+        // grid-template-*: repeat(<number>, minmax(0, max-content))
+        crate::GridTemplateMinSize::MaxContent => minmax(length(0.0_f32), max_content()),
+    }
+}
+
+fn to_grid_repeat<T: taffy::style::CheapCloneStr>(
+    unit: &Option<GridTemplate>,
+) -> Vec<taffy::GridTemplateComponent<T>> {
+    unit.map(|template| {
+        vec![taffy::style_helpers::repeat(
+            template.repeat,
+            vec![grid_template_track(template.min_size)],
+        )]
+    })
+    .unwrap_or_default()
+}
+
+fn grid_repeat_matches<T: taffy::style::CheapCloneStr>(
+    existing: &[taffy::GridTemplateComponent<T>],
+    unit: &Option<GridTemplate>,
+) -> bool {
+    match unit {
+        None => existing.is_empty(),
+        Some(template) => matches!(
+            existing,
+            [taffy::GridTemplateComponent::Repeat(rep)]
+                if rep.count == taffy::RepetitionCount::Count(template.repeat)
+                    && rep.tracks.as_slice() == [grid_template_track(template.min_size)]
+                    && rep.line_names.is_empty()
+        ),
+    }
+}
+
+fn resolved_taffy_size(
+    request: LayoutRequest<'_>,
+    rem_size: Pixels,
+    scale_factor: f32,
+) -> TaffySize<taffy::style::Dimension> {
+    let mut size: TaffySize<taffy::style::Dimension> =
+        request.style.size.to_taffy(rem_size, scale_factor);
+    if request.is_replaced {
+        size = size.map(|axis| {
+            if axis.is_auto() {
+                taffy::style::Dimension::max_content()
+            } else {
+                axis
+            }
+        });
+    }
+    size
+}
+
+/// The gap between flex items. Fractional items that exactly fill a line of a wrapping
+/// container, such as three thirds, can add up to slightly more than its size in `f32`,
+/// and Taffy then moves the last one to another line. A slightly narrower gap absorbs that
+/// error until Taffy does: <https://github.com/DioxusLabs/taffy/pull/1319>
+fn gap_to_taffy(
+    style: &Style,
+    wraps_fractions: bool,
+    rem_size: Pixels,
+    scale_factor: f32,
+) -> TaffySize<taffy::style::LengthPercentage> {
+    // In device pixels. Sums of whole pixels and multiples of this power of two stay exact.
+    const LINE_BREAK_TOLERANCE: f32 = 1. / 1024.;
+
+    let mut gap = style.gap.to_taffy(rem_size, scale_factor);
+    if !wraps_fractions {
+        return gap;
+    }
+    let axis = main_axis(style.flex_direction);
+    if let DefiniteLength::Absolute(length) = style.gap.along(axis) {
+        let length: f32 = length.to_taffy(rem_size, scale_factor);
+        let narrower = taffy::style::LengthPercentage::length(length - LINE_BREAK_TOLERANCE);
+        match axis {
+            Axis::Horizontal => gap.width = narrower,
+            Axis::Vertical => gap.height = narrower,
+        }
+    }
+    gap
+}
+
+/// Whether the size along `axis` is a fraction of the container. Absolute lengths and
+/// measured content are whole device pixels, which add up exactly.
+fn is_fractional_along(style: &Style, axis: Axis) -> bool {
+    [
+        style.size.along(axis),
+        style.min_size.along(axis),
+        style.max_size.along(axis),
+        style.flex_basis,
+    ]
+    .into_iter()
+    .any(|length| matches!(length, Length::Definite(DefiniteLength::Fraction(_))))
+}
+
+// Single source of truth for building and comparing `taffy::style::Style` so no
+// field can affect layout without also being compared against the cached Taffy style.
+macro_rules! taffy_style_fields {
+    (
+        ($request:ident, $style:ident, $wraps_fractions:ident, $rem_size:ident, $scale_factor:ident)
+        direct {
+            $($field:ident: $value:expr),* $(,)?
+        }
+        custom {
+            $($cfield:ident: build = $build:expr, matches = $matches:expr),* $(,)?
+        }
+    ) => {
+        fn to_taffy_style(
+            $request: LayoutRequest<'_>,
+            $wraps_fractions: bool,
+            $rem_size: Pixels,
+            $scale_factor: f32,
+        ) -> taffy::style::Style {
+            let $style = $request.style;
+            taffy::style::Style {
+                $($field: $value,)*
+                $($cfield: $build,)*
+                ..Default::default()
+            }
         }
 
-        impl LayoutStyle {
-            fn new(
-                request: LayoutRequest<'_>,
-                wraps_fractions: bool,
-                rem_size: Pixels,
-                scale_factor: f32,
-            ) -> Self {
-                let style = request.style;
-                Self {
-                    is_replaced: request.is_replaced,
-                    wraps_fractions,
-                    rem_size,
-                    scale_factor,
-                    $($field: Clone::clone(&style.$field),)*
-                }
-            }
-
-            fn matches(
-                &self,
-                request: LayoutRequest<'_>,
-                wraps_fractions: bool,
-                rem_size: Pixels,
-                scale_factor: f32,
-            ) -> bool {
-                let style = request.style;
-                self.is_replaced == request.is_replaced
-                    && self.wraps_fractions == wraps_fractions
-                    && self.rem_size == rem_size
-                    && self.scale_factor == scale_factor
-                    $(&& self.$field == style.$field)*
-            }
+        fn taffy_style_matches(
+            existing: &taffy::style::Style,
+            $request: LayoutRequest<'_>,
+            $wraps_fractions: bool,
+            $rem_size: Pixels,
+            $scale_factor: f32,
+        ) -> bool {
+            let $style = $request.style;
+            true
+                $(&& existing.$field == $value)*
+                $(&& ($matches)(&existing.$cfield))*
         }
     };
 }
 
-layout_style! {
-    display: crate::Display,
-    overflow: Point<crate::Overflow>,
-    scrollbar_width: AbsoluteLength,
-    position: crate::Position,
-    inset: Edges<Length>,
-    size: Size<Length>,
-    min_size: Size<Length>,
-    max_size: Size<Length>,
-    aspect_ratio: Option<f32>,
-    margin: Edges<Length>,
-    padding: Edges<DefiniteLength>,
-    border_widths: Edges<AbsoluteLength>,
-    align_items: Option<crate::AlignItems>,
-    align_self: Option<crate::AlignSelf>,
-    align_content: Option<crate::AlignContent>,
-    justify_content: Option<crate::JustifyContent>,
-    gap: Size<DefiniteLength>,
-    flex_direction: crate::FlexDirection,
-    flex_wrap: crate::FlexWrap,
-    flex_basis: Length,
-    flex_grow: f32,
-    flex_shrink: f32,
-    grid_rows: Option<GridTemplate>,
-    grid_cols: Option<GridTemplate>,
-    grid_location: Option<crate::GridLocation>,
-}
-
-impl LayoutStyle {
-    fn to_taffy(&self) -> taffy::style::Style {
-        use taffy::style_helpers::{fr, length, minmax, repeat};
-
-        let rem_size = self.rem_size;
-        let scale_factor = self.scale_factor;
-
-        fn to_grid_line(
-            placement: &Range<crate::GridPlacement>,
-        ) -> taffy::Line<taffy::GridPlacement> {
-            taffy::Line {
-                start: placement.start.into(),
-                end: placement.end.into(),
-            }
-        }
-
-        fn to_grid_repeat<T: taffy::style::CheapCloneStr>(
-            unit: &Option<GridTemplate>,
-        ) -> Vec<taffy::GridTemplateComponent<T>> {
-            unit.map(|template| {
-                match template.min_size {
-                    // grid-template-*: repeat(<number>, minmax(0, 1fr));
-                    crate::GridTemplateMinSize::Zero => {
-                        vec![repeat(
-                            template.repeat,
-                            vec![minmax(length(0.0_f32), fr(1.0_f32))],
-                        )]
-                    }
-                    // grid-template-*: repeat(<number>, minmax(min-content, 1fr));
-                    crate::GridTemplateMinSize::MinContent => {
-                        vec![repeat(
-                            template.repeat,
-                            vec![minmax(min_content(), fr(1.0_f32))],
-                        )]
-                    }
-                    // grid-template-*: repeat(<number>, minmax(0, max-content))
-                    crate::GridTemplateMinSize::MaxContent => {
-                        vec![repeat(
-                            template.repeat,
-                            vec![minmax(length(0.0_f32), max_content())],
-                        )]
-                    }
-                }
-            })
-            .unwrap_or_default()
-        }
-
-        let mut size: TaffySize<taffy::style::Dimension> =
-            self.size.to_taffy(rem_size, scale_factor);
-        if self.is_replaced {
-            size = size.map(|axis| {
-                if axis.is_auto() {
-                    taffy::style::Dimension::max_content()
-                } else {
-                    axis
-                }
-            });
-        }
-        taffy::style::Style {
-            display: self.display.into(),
-            overflow: self.overflow.into(),
-            scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
-            position: self.position.into(),
-            inset: self.inset.to_taffy(rem_size, scale_factor),
-            size,
-            min_size: self.min_size.to_taffy(rem_size, scale_factor),
-            max_size: self.max_size.to_taffy(rem_size, scale_factor),
-            // As in CSS, a ratio that isn't a positive number behaves as `auto`.
-            aspect_ratio: self
-                .aspect_ratio
-                .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
-            margin: self.margin.to_taffy(rem_size, scale_factor),
-            padding: self.padding.to_taffy(rem_size, scale_factor),
-            border: border_widths_to_taffy(&self.border_widths, rem_size, scale_factor),
-            align_items: self.align_items.map(Into::into).unwrap_or_default(),
-            align_self: self.align_self.map(|x| x.into()),
-            align_content: self.align_content.map(Into::into).unwrap_or_default(),
-            justify_content: self.justify_content.map(Into::into).unwrap_or_default(),
-            gap: self.gap_to_taffy(),
-            flex_direction: self.flex_direction.into(),
-            flex_wrap: self.flex_wrap.into(),
-            flex_basis: self.flex_basis.to_taffy(rem_size, scale_factor),
-            flex_grow: self.flex_grow,
-            flex_shrink: self.flex_shrink,
-            grid_template_rows: to_grid_repeat(&self.grid_rows),
-            grid_template_columns: to_grid_repeat(&self.grid_cols),
-            grid_row: self
-                .grid_location
-                .as_ref()
-                .map(|location| to_grid_line(&location.row))
-                .unwrap_or_default(),
-            grid_column: self
-                .grid_location
-                .as_ref()
-                .map(|location| to_grid_line(&location.column))
-                .unwrap_or_default(),
-            ..Default::default()
-        }
+taffy_style_fields! {
+    (request, style, wraps_fractions, rem_size, scale_factor)
+    direct {
+        display: style.display.into(),
+        overflow: style.overflow.into(),
+        scrollbar_width: <AbsoluteLength as ToTaffy<f32>>::to_taffy(
+            &style.scrollbar_width,
+            rem_size,
+            scale_factor,
+        ),
+        position: style.position.into(),
+        inset: style.inset.to_taffy(rem_size, scale_factor),
+        size: resolved_taffy_size(request, rem_size, scale_factor),
+        min_size: style.min_size.to_taffy(rem_size, scale_factor),
+        max_size: style.max_size.to_taffy(rem_size, scale_factor),
+        // As in CSS, a ratio that isn't a positive number behaves as `auto`.
+        aspect_ratio: style
+            .aspect_ratio
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
+        margin: style.margin.to_taffy(rem_size, scale_factor),
+        padding: style.padding.to_taffy(rem_size, scale_factor),
+        border: border_widths_to_taffy(&style.border_widths, rem_size, scale_factor),
+        align_items: style.align_items.map(Into::into).unwrap_or_default(),
+        align_self: style.align_self.map(|x| x.into()),
+        align_content: style.align_content.map(Into::into).unwrap_or_default(),
+        justify_content: style.justify_content.map(Into::into).unwrap_or_default(),
+        gap: gap_to_taffy(style, wraps_fractions, rem_size, scale_factor),
+        flex_direction: style.flex_direction.into(),
+        flex_wrap: style.flex_wrap.into(),
+        flex_basis: style.flex_basis.to_taffy(rem_size, scale_factor),
+        flex_grow: style.flex_grow,
+        flex_shrink: style.flex_shrink,
+        grid_row: style
+            .grid_location
+            .as_ref()
+            .map(|location| to_grid_line(&location.row))
+            .unwrap_or_default(),
+        grid_column: style
+            .grid_location
+            .as_ref()
+            .map(|location| to_grid_line(&location.column))
+            .unwrap_or_default(),
     }
-
-    /// The gap between flex items. Fractional items that exactly fill a line of a wrapping
-    /// container, such as three thirds, can add up to slightly more than its size in `f32`,
-    /// and Taffy then moves the last one to another line. A slightly narrower gap absorbs that
-    /// error until Taffy does: <https://github.com/DioxusLabs/taffy/pull/1319>
-    fn gap_to_taffy(&self) -> TaffySize<taffy::style::LengthPercentage> {
-        // In device pixels. Sums of whole pixels and multiples of this power of two stay exact.
-        const LINE_BREAK_TOLERANCE: f32 = 1. / 1024.;
-
-        let mut gap = self.gap.to_taffy(self.rem_size, self.scale_factor);
-        if !self.wraps_fractions {
-            return gap;
-        }
-        let axis = main_axis(self.flex_direction);
-        if let DefiniteLength::Absolute(length) = self.gap.along(axis) {
-            let length: f32 = length.to_taffy(self.rem_size, self.scale_factor);
-            let narrower = taffy::style::LengthPercentage::length(length - LINE_BREAK_TOLERANCE);
-            match axis {
-                Axis::Horizontal => gap.width = narrower,
-                Axis::Vertical => gap.height = narrower,
-            }
-        }
-        gap
-    }
-
-    /// Whether the size along `axis` is a fraction of the container. Absolute lengths and
-    /// measured content are whole device pixels, which add up exactly.
-    fn is_fractional_along(&self, axis: Axis) -> bool {
-        [
-            self.size.along(axis),
-            self.min_size.along(axis),
-            self.max_size.along(axis),
-            self.flex_basis,
-        ]
-        .into_iter()
-        .any(|length| matches!(length, Length::Definite(DefiniteLength::Fraction(_))))
+    custom {
+        grid_template_rows:
+            build = to_grid_repeat(&style.grid_rows),
+            matches = |existing| grid_repeat_matches(existing, &style.grid_rows),
+        grid_template_columns:
+            build = to_grid_repeat(&style.grid_cols),
+            matches = |existing| grid_repeat_matches(existing, &style.grid_cols),
     }
 }
 
@@ -1653,7 +1662,10 @@ mod tests {
         relative, rems,
     };
     use proptest::prelude::*;
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     type Frame = Box<dyn Fn(&mut Window) -> AnyElement>;
 
@@ -2912,5 +2924,206 @@ mod tests {
             final_capacity <= MIN_TAFFY_NODE_CAPACITY,
             "expected final capacity <= {MIN_TAFFY_NODE_CAPACITY}, got {final_capacity}"
         );
+    }
+
+    #[crate::test]
+    fn cached_node_size_stays_compact() {
+        assert!(size_of::<CachedNode>() <= 16);
+    }
+
+    #[crate::test]
+    fn reused_node_with_explicit_size_remeasures_when_is_replaced_changes(cx: &mut TestAppContext) {
+        let is_replaced = Rc::new(Cell::new(false));
+        let measures = Rc::new(Cell::new(0usize));
+        let observed_available = Rc::new(RefCell::new(Vec::<Size<AvailableSpace>>::new()));
+
+        struct ReplacedMeasureLeaf {
+            is_replaced: Rc<Cell<bool>>,
+            measures: Rc<Cell<usize>>,
+            observed_available: Rc<RefCell<Vec<Size<AvailableSpace>>>>,
+        }
+
+        impl Element for ReplacedMeasureLeaf {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                _: &mut App,
+            ) -> (LayoutId, ()) {
+                let mut style = Style::default();
+                style.size = size(px(100.).into(), px(50.).into());
+                style.padding = Edges::all(px(10.).into());
+                let measures = self.measures.clone();
+                let observed_available = self.observed_available.clone();
+                let layout_id = window.request_keyed_measure(
+                    LayoutRequest {
+                        style: &style,
+                        is_replaced: self.is_replaced.get(),
+                    },
+                    (),
+                    |_, _| true,
+                    move |_, _, available_space, _, _, _| {
+                        measures.set(measures.get() + 1);
+                        observed_available.borrow_mut().push(available_space);
+                        LeafMeasurement {
+                            size: size(px(10.), px(10.)),
+                            first_baseline: None,
+                        }
+                    },
+                );
+                (layout_id, ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+        }
+
+        let is_replaced_for_view = is_replaced.clone();
+        let measures_for_view = measures.clone();
+        let observed_for_view = observed_available.clone();
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| {
+            struct Host {
+                is_replaced: Rc<Cell<bool>>,
+                measures: Rc<Cell<usize>>,
+                observed_available: Rc<RefCell<Vec<Size<AvailableSpace>>>>,
+            }
+            impl Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(200.))
+                        .h(px(200.))
+                        .child(ReplacedMeasureLeaf {
+                            is_replaced: self.is_replaced.clone(),
+                            measures: self.measures.clone(),
+                            observed_available: self.observed_available.clone(),
+                        })
+                }
+            }
+            Host {
+                is_replaced: is_replaced_for_view,
+                measures: measures_for_view,
+                observed_available: observed_for_view,
+            }
+        });
+
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("window should remain open");
+        };
+
+        draw(cx);
+        let first_measures = measures.get();
+        let first_available = observed_available.borrow().last().copied();
+        assert!(first_measures >= 1);
+
+        is_replaced.set(true);
+        draw(cx);
+        let second_measures = measures.get();
+        let second_available = observed_available.borrow().last().copied();
+        assert!(
+            second_measures > first_measures,
+            "expected remeasure when is_replaced toggled: {first_measures} -> {second_measures}"
+        );
+        assert_ne!(
+            first_available, second_available,
+            "expected replaced_element_space to change available space"
+        );
+
+        draw(cx);
+        assert_eq!(measures.get(), second_measures);
+    }
+
+    #[crate::test]
+    fn grid_template_matches_and_updates_cached_layout(cx: &mut TestAppContext) {
+        let grid_cols = Rc::new(Cell::new(Some(GridTemplate {
+            repeat: 2,
+            min_size: crate::GridTemplateMinSize::Zero,
+        })));
+        let measures = Rc::new(Cell::new(0usize));
+
+        let grid_cols_for_view = grid_cols.clone();
+        let measures_for_view = measures.clone();
+        let window = cx.open_window(size(px(200.), px(100.)), move |_, _| {
+            struct GridHost {
+                grid_cols: Rc<Cell<Option<GridTemplate>>>,
+                measures: Rc<Cell<usize>>,
+            }
+            impl Render for GridHost {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    let mut root = div().w(px(200.)).h(px(100.));
+                    root.style().display = Some(crate::Display::Grid);
+                    root.style().grid_cols = self.grid_cols.get();
+                    root.child(div().debug_selector(|| "cell".into()).child(
+                        MeasuredLeaf::with_counter(size(px(10.), px(10.)), self.measures.clone()),
+                    ))
+                }
+            }
+            GridHost {
+                grid_cols: grid_cols_for_view,
+                measures: measures_for_view,
+            }
+        });
+
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.rendered_frame.debug_bounds["cell"].size.width
+            })
+            .expect("window should remain open")
+        };
+
+        assert_eq!(draw(cx), px(100.));
+        let measures_after_first = measures.get();
+
+        // Steady-state frame with identical grid template should hit Taffy's cache.
+        assert_eq!(draw(cx), px(100.));
+        assert_eq!(measures.get(), measures_after_first);
+
+        grid_cols.set(Some(GridTemplate {
+            repeat: 4,
+            min_size: crate::GridTemplateMinSize::Zero,
+        }));
+        assert_eq!(draw(cx), px(50.));
+
+        grid_cols.set(None);
+        assert_eq!(draw(cx), px(200.));
     }
 }

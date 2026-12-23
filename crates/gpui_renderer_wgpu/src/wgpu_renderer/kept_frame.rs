@@ -392,6 +392,42 @@ mod tests {
     }
 
     #[test]
+    fn updating_a_grid_of_images_keeps_the_rest_of_the_frame() -> Result<()> {
+        let mut renderer = renderer(640, 480)?;
+        let background = quad(bounds(0., 0., 640., 480.), gpui::green());
+        keep_frame(&mut renderer, &scene([background]))?;
+
+        for page in 0..2 {
+            let mut grid = Scene::default();
+            grid.insert_primitive(quad(bounds(0., 0., 640., 480.), gpui::green()));
+            for i in 0..100 {
+                let tile = insert_image(
+                    &renderer,
+                    100 * page + i,
+                    [i as u8, 0, (255 - page * 100) as u8, 255],
+                )?;
+                let bounds = bounds((i % 10 * 16) as f32, (i / 10 * 16) as f32, 16., 16.);
+                grid.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    corner_curve: Default::default(),
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 1.0,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Default::default(),
+                });
+            }
+            grid.finish();
+            let (partial, full) = partial_and_full(&mut renderer, &grid)?;
+            assert!(partial == full);
+            assert!(renderer.core.kept_frame.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn frames_are_kept_while_little_changes() -> Result<()> {
         let mut renderer = renderer(64, 64)?;
         let make_scene = |background, dot| {

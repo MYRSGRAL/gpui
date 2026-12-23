@@ -32,9 +32,9 @@ pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
 pub(crate) fn unpremultiply(color: &mut [u8]) {
     if color[3] > 0 && color[3] < 255 {
         let a = color[3] as f32 / 255.;
-        color[0] = (color[0] as f32 / a) as u8;
-        color[1] = (color[1] as f32 / a) as u8;
-        color[2] = (color[2] as f32 / a) as u8;
+        color[0] = (color[0] as f32 / a).round() as u8;
+        color[1] = (color[1] as f32 / a).round() as u8;
+        color[2] = (color[2] as f32 / a).round() as u8;
     }
 }
 
@@ -791,7 +791,7 @@ impl Display for ColorSpace {
 }
 
 /// A background color, which can be either a solid color or a linear gradient.
-#[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Serialize, JsonSchema)]
 #[repr(C)]
 pub struct Background {
     pub(crate) tag: BackgroundTag,
@@ -801,6 +801,38 @@ pub struct Background {
     pub(crate) colors: [LinearColorStop; 2],
     /// Padding for alignment for repr(C) layout.
     pad: u32,
+}
+
+impl<'de> Deserialize<'de> for Background {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "Background", rename = "Background")]
+        struct StoredBackground {
+            tag: BackgroundTag,
+            color_space: ColorSpace,
+            solid: Hsla,
+            gradient_angle_or_pattern_height: f32,
+            colors: [LinearColorStop; 2],
+            pad: u32,
+        }
+
+        let mut background = StoredBackground::deserialize(deserializer)?;
+        let packed = background.gradient_angle_or_pattern_height;
+        if background.tag == BackgroundTag::PatternSlash && packed > 0. {
+            // Старый формат хранил обе длины в долях 1/255 пикселя в одном f32.
+            let value = f64::from(packed);
+            let nearest = (value / 65535.).round();
+            let (width, interval) = if (nearest * 65535.) as f32 == packed {
+                (nearest, 0.)
+            } else {
+                ((value / 65535.).floor(), value % 65535.)
+            };
+            background.gradient_angle_or_pattern_height = 0.;
+            background.colors[0].percentage = width as f32 / 255.;
+            background.colors[1].percentage = interval as f32 / 255.;
+        }
+        Ok(background)
+    }
 }
 
 impl std::fmt::Debug for Background {
@@ -814,8 +846,8 @@ impl std::fmt::Debug for Background {
             ),
             BackgroundTag::PatternSlash => write!(
                 f,
-                "PatternSlash({:?}, {})",
-                self.solid, self.gradient_angle_or_pattern_height
+                "PatternSlash({:?}, {}, {})",
+                self.solid, self.colors[0].percentage, self.colors[1].percentage
             ),
             BackgroundTag::Checkerboard => write!(
                 f,
@@ -883,16 +915,15 @@ impl Default for Background {
 /// apart, both measured along an edge of the box. The pattern repeats without a seam between
 /// stacked boxes whose height is a multiple of `width + interval`.
 pub fn pattern_slash(color: impl Into<Hsla>, width: f32, interval: f32) -> Background {
-    let width_scaled = (width * 255.0) as u32;
-    let interval_scaled = (interval * 255.0) as u32;
-    let height = ((width_scaled * 0xFFFF) + interval_scaled) as f32;
-
-    Background {
+    let mut background = Background {
         tag: BackgroundTag::PatternSlash,
         solid: color.into(),
-        gradient_angle_or_pattern_height: height,
         ..Default::default()
-    }
+    };
+    // У штриховки нет градиента. Два свободных поля хранят длины без потери точности.
+    background.colors[0].percentage = width.max(0.);
+    background.colors[1].percentage = interval.max(0.);
+    background
 }
 
 /// Creates a checkerboard pattern background with squares of `size` logical pixels.
@@ -1022,12 +1053,8 @@ impl Background {
         match self.tag {
             BackgroundTag::Solid | BackgroundTag::LinearGradient => {}
             BackgroundTag::PatternSlash => {
-                // The width and the interval share a number, as `pattern_slash` encodes them.
-                let encoded = self.gradient_angle_or_pattern_height;
-                let width = (encoded / 65535.).floor();
-                let interval = encoded % 65535.;
-                background.gradient_angle_or_pattern_height =
-                    (width * factor).round() * 65535. + (interval * factor).round();
+                background.colors[0].percentage *= factor;
+                background.colors[1].percentage *= factor;
             }
             BackgroundTag::Checkerboard => {
                 background.gradient_angle_or_pattern_height *= factor;
@@ -1093,6 +1120,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slash_pattern_lengths_scale_independently() {
+        let ink = red();
+        assert_eq!(
+            pattern_slash(ink, 0.5, 200.).scale(2.),
+            pattern_slash(ink, 1., 400.)
+        );
+        assert_eq!(
+            pattern_slash(ink, 4., 0.).scale(1.5),
+            pattern_slash(ink, 6., 0.)
+        );
+    }
+
+    #[test]
+    fn slash_patterns_read_packed_lengths() -> serde_json::Result<()> {
+        let mut packed = serde_json::to_value(pattern_slash(red(), 0., 0.))?;
+        packed["gradient_angle_or_pattern_height"] = json!(255 * 65535 + 200 * 255);
+        let restored = Background::deserialize(&packed)?;
+        assert_eq!(restored, pattern_slash(red(), 1., 200.));
+        let large = restored.scale(2.);
+        let saved = serde_json::to_value(large)?;
+        assert_eq!(serde_json::from_value::<Background>(saved)?, large);
+        packed["gradient_angle_or_pattern_height"] = json!(6_f32 * 255. * 65535.);
+        assert_eq!(
+            serde_json::from_value::<Background>(packed)?,
+            pattern_slash(red(), 6., 0.)
+        );
+        Ok(())
     }
 
     #[test]

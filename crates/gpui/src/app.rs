@@ -140,6 +140,12 @@ impl AppCell {
     #[doc(hidden)]
     #[track_caller]
     pub fn borrow(&self) -> AppRef<'_> {
+        self.try_borrow().unwrap()
+    }
+
+    #[doc(hidden)]
+    #[track_caller]
+    pub(crate) fn try_borrow(&self) -> Result<AppRef<'_>> {
         if option_env!("TRACK_THREAD_BORROWS").is_some() {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
@@ -148,20 +154,22 @@ impl AppCell {
         // origin may remain after release; the next group replaces it.
         let starts_borrow_group = self.app.try_borrow_mut().is_ok();
         let attempted = std::panic::Location::caller();
-        let borrow = self
-            .app
-            .try_borrow()
-            .map_err(|_error| AppBorrowError {
-                attempted,
-                kind: "shared",
-                origin: self.borrow_origin.get(),
-            })
-            .unwrap();
+        let borrow = match self.app.try_borrow() {
+            Ok(borrow) => borrow,
+            Err(_error) => {
+                return Err(AppBorrowError {
+                    attempted,
+                    kind: "shared",
+                    origin: self.borrow_origin.get(),
+                }
+                .into());
+            }
+        };
         if starts_borrow_group {
             self.borrow_origin
                 .set(Some((std::panic::Location::caller(), "shared")));
         }
-        AppRef(borrow)
+        Ok(AppRef(borrow))
     }
 
     #[doc(hidden)]
@@ -440,16 +448,25 @@ type DisplayHandler = Box<dyn FnMut(DisplayEvent, &mut App) -> bool + 'static>;
 #[derive(Clone, Copy, PartialEq)]
 struct DisplayState {
     bounds: Bounds<Pixels>,
+    visible_bounds: Bounds<Pixels>,
     refresh_interval: Option<Duration>,
 }
 
 impl DisplayState {
     fn changes_from(&self, previous: &DisplayState) -> DisplayChanges {
+        let Self {
+            bounds,
+            visible_bounds,
+            refresh_interval,
+        } = *self;
         let mut changes = DisplayChanges::empty();
-        changes.set(DisplayChanges::BOUNDS, self.bounds != previous.bounds);
+        changes.set(
+            DisplayChanges::BOUNDS,
+            bounds != previous.bounds || visible_bounds != previous.visible_bounds,
+        );
         changes.set(
             DisplayChanges::REFRESH_INTERVAL,
-            self.refresh_interval != previous.refresh_interval,
+            refresh_interval != previous.refresh_interval,
         );
         changes
     }
@@ -462,6 +479,7 @@ fn read_displays(platform: &dyn Platform) -> FxHashMap<DisplayId, DisplayState> 
         .map(|display| {
             let state = DisplayState {
                 bounds: display.bounds(),
+                visible_bounds: display.visible_bounds(),
                 refresh_interval: display.refresh_interval(),
             };
             (display.id(), state)
@@ -1482,7 +1500,8 @@ impl App {
         let mut futures: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
 
         for observer in self.quit_observers.remove() {
-            futures.push(observer(self));
+            // An update holds back effects while a handler has a global leased.
+            futures.push(self.update(observer));
         }
 
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1499,7 +1518,8 @@ impl App {
 
         self.windows.clear();
         self.window_handles.clear();
-        self.flush_effects();
+        // Release listeners run during this flush and can update globals and entities.
+        self.update(Self::flush_effects);
         self.quitting = true;
 
         let futures = futures::future::join_all(futures);
@@ -1705,6 +1725,10 @@ impl App {
         self.entities.clear_accessed();
     }
 
+    pub(crate) fn record_accessed_entity(&mut self, entity_id: EntityId) {
+        self.entities.extend_accessed([entity_id]);
+    }
+
     pub(crate) fn replay_accessed_entities(&mut self, entities: &FxHashSet<EntityId>) {
         self.entities.extend_accessed(entities.iter().copied());
     }
@@ -1849,7 +1873,10 @@ impl App {
 
     /// Returns a handle to the window that is currently focused at the platform level, if one exists.
     pub fn active_window(&self) -> Option<AnyWindowHandle> {
-        self.platform.active_window()
+        // Во время on_window_closed платформа ещё может считать закрытое окно активным.
+        self.platform
+            .active_window()
+            .filter(|window| self.windows.contains_key(window.window_id()))
     }
 
     /// Returns the display containing the window that is currently focused at the platform level.
@@ -2606,8 +2633,9 @@ impl App {
                         })
                         .collect::<Vec<_>>()
                     {
+                        // Drawing an earlier window can close this one.
                         self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                            .unwrap();
+                            .ok();
                     }
                 }
 
@@ -4016,9 +4044,9 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, DisplayId, Empty, Entity, EventEmitter, FallbackFontClass,
-        IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse, TestAppContext,
-        Window, WindowOptions,
+        AppContext, BorrowAppContext, Context, DisplayId, Empty, Entity, EventEmitter,
+        FallbackFontClass, IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse,
+        TestAppContext, Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -4378,6 +4406,48 @@ mod test {
     }
 
     #[gpui::test]
+    fn drawing_a_window_can_close_one_that_waits_to_be_drawn(cx: &mut TestAppContext) {
+        struct Owner {
+            popup: Option<crate::AnyWindowHandle>,
+            show_popup: bool,
+        }
+
+        impl Render for Owner {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                if !self.show_popup
+                    && let Some(popup) = self.popup.take()
+                {
+                    popup
+                        .update(cx, |_, window, _| window.remove_window())
+                        .unwrap();
+                }
+                Empty
+            }
+        }
+
+        let owner = cx.add_window(|_, _| Owner {
+            popup: None,
+            show_popup: true,
+        });
+        let popup = cx.add_window(|_, _| Empty);
+        owner
+            .update(cx, |owner, _, _| owner.popup = Some(popup.into()))
+            .unwrap();
+
+        cx.update(|cx| {
+            owner
+                .update(cx, |owner, _, cx| {
+                    owner.show_popup = false;
+                    cx.notify();
+                })
+                .unwrap();
+            popup.update(cx, |_, _, cx| cx.notify()).unwrap();
+        });
+
+        assert_eq!(cx.windows(), [owner.into()]);
+    }
+
+    #[gpui::test]
     fn observers_added_while_a_notification_is_pending_see_later_changes(cx: &mut TestAppContext) {
         struct Counter(usize);
         struct Setting(usize);
@@ -4459,6 +4529,39 @@ mod test {
         });
 
         assert!(released.get());
+    }
+
+    #[gpui::test]
+    fn active_window_excludes_the_window_being_reported_closed(cx: &mut TestAppContext) {
+        let active = cx.add_window(|_, _| Empty);
+        let background = cx.add_window(|_, _| Empty);
+        active
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                assert_eq!(cx.active_window(), Some(active.into()));
+            })
+            .unwrap();
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.on_window_closed(move |cx, id| {
+                observed.borrow_mut().push((id, cx.active_window()));
+            })
+        });
+
+        background
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(
+            observed.take(),
+            [(background.window_id(), Some(active.into()))]
+        );
+
+        active
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(observed.take(), [(active.window_id(), None)]);
     }
 
     #[gpui::test]
@@ -4793,6 +4896,44 @@ mod test {
     }
 
     #[gpui::test]
+    fn quit_callbacks_can_update_entities_inside_a_global_update(cx: &mut TestAppContext) {
+        struct Store(Entity<()>);
+        impl crate::Global for Store {}
+
+        fn notify_stored_entity(cx: &mut crate::App) {
+            cx.update_global(|store: &mut Store, cx| store.0.update(cx, |_, cx| cx.notify()));
+        }
+
+        let window = cx.add_window(|_, _| Empty);
+        let reads = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let entity = cx.new(|_| ());
+            cx.observe(&entity, {
+                let reads = reads.clone();
+                move |_, cx| {
+                    cx.global::<Store>();
+                    reads.set(reads.get() + 1);
+                }
+            })
+            .detach();
+            cx.set_global(Store(entity));
+            let root = window.entity(cx).unwrap();
+            cx.observe_release(&root, |_, cx| notify_stored_entity(cx))
+                .detach();
+            cx.on_app_quit(|cx| {
+                notify_stored_entity(cx);
+                async {}
+            })
+            .detach();
+        });
+
+        cx.quit();
+
+        // Once from the quit handler and once from releasing the root view.
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[gpui::test]
     async fn open_window_rejects_requests_while_quitting(cx: &mut TestAppContext) {
         let async_app = cx.update(|cx| cx.to_async());
         cx.update(|cx| cx.quitting = true);
@@ -4948,6 +5089,43 @@ mod test {
             7
         );
         assert_eq!(notifications.get(), 2);
+    }
+
+    #[gpui::test]
+    fn display_observers_track_work_area_changes(cx: &mut TestAppContext) {
+        use crate::{DisplayChanges, DisplayEvent, px};
+
+        let display = cx.read(|cx| cx.primary_display().unwrap());
+        let id = display.id();
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.observe_displays(move |event, cx| {
+                let current = cx.find_display(id).unwrap();
+                observed
+                    .borrow_mut()
+                    .push((event, current.visible_bounds()));
+            })
+        });
+
+        let mut bottom_bar = display.bounds();
+        bottom_bar.size.height -= px(48.);
+        let mut top_bar = bottom_bar;
+        top_bar.origin.y += px(48.);
+        for area in [bottom_bar, bottom_bar, top_bar] {
+            cx.platform()
+                .simulate_display_visible_bounds_change(id, area);
+        }
+        let changed = DisplayEvent::Changed {
+            id,
+            changes: DisplayChanges::BOUNDS,
+        };
+        assert_eq!(observed.take(), [(changed, bottom_bar), (changed, top_bar)]);
+
+        drop(subscription);
+        cx.platform()
+            .simulate_display_visible_bounds_change(id, display.bounds());
+        assert!(observed.borrow().is_empty());
     }
 
     #[gpui::test]

@@ -71,6 +71,52 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
 }
 
 #[test]
+fn handled_side_button_messages_return_true() -> anyhow::Result<()> {
+    use gpui::NavigationDirection::{Back, Forward};
+    use windows::Win32::System::SystemServices::MK_XBUTTON2;
+
+    let (events, results) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                match event {
+                    PlatformInput::MouseDown(e) => events.borrow_mut().push((e.button, true)),
+                    PlatformInput::MouseUp(e) => events.borrow_mut().push((e.button, false)),
+                    _ => {}
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: true,
+                }
+            }
+        })));
+        let mut results = Vec::new();
+        for (button, flag) in [(XBUTTON1, MK_XBUTTON1), (XBUTTON2, MK_XBUTTON2)] {
+            let id = (button as usize) << 16;
+            for (msg, flags) in [(WM_XBUTTONDOWN, flag.0 as usize), (WM_XBUTTONUP, 0)] {
+                // SAFETY: Only scalar mouse messages go to this test's own HWND.
+                let result = unsafe { SendMessageW(hwnd, msg, Some(WPARAM(id | flags)), None) };
+                results.push(result.0);
+            }
+        }
+        (events.take(), results)
+    })?;
+    assert_eq!(
+        events,
+        [
+            (MouseButton::Navigate(Back), true),
+            (MouseButton::Navigate(Back), false),
+            (MouseButton::Navigate(Forward), true),
+            (MouseButton::Navigate(Forward), false),
+        ]
+    );
+    assert_eq!(results, [1, 1, 1, 1]);
+    Ok(())
+}
+
+#[test]
 fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
     let back = (XBUTTON1 as usize) << 16;
     let (left, right, x1) = (
@@ -124,6 +170,42 @@ fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
             })?;
         assert_eq!(captured, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn returning_to_the_same_position_delivers_one_mouse_move() -> anyhow::Result<()> {
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+
+    let moves = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let moves = moves.clone();
+            move |event| {
+                match event {
+                    PlatformInput::MouseMove(e) => moves.borrow_mut().push(Some(e.position)),
+                    PlatformInput::MouseExited(_) => moves.borrow_mut().push(None),
+                    _ => {}
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        let position = LPARAM(16 | (32 << 16));
+        // SAFETY: The test owns this hidden window. No message carries pointers.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+        }
+        moves.take()
+    })?;
+    assert!(
+        matches!(moves.as_slice(), [Some(first), None, Some(last)] if first == last),
+        "{moves:?}"
+    );
     Ok(())
 }
 
@@ -345,16 +427,18 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     let (events, height) = with_custom_title_bar(|window, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
-        let lines = &inner
-            .system_settings()
-            .mouse_wheel_settings
-            .wheel_scroll_lines;
+        let settings = &inner.system_settings().mouse_wheel_settings;
+        settings.wheel_scroll_chars.set(5);
         let events = Rc::new(RefCell::new(Vec::new()));
         inner.state.callbacks.input.set(Some(Box::new({
             let events = events.clone();
             move |event| {
                 if let PlatformInput::Scroll(event) = event {
-                    events.borrow_mut().push(event.delta);
+                    events.borrow_mut().push((
+                        event.delta,
+                        event.modifiers.shift,
+                        event.modifiers.control,
+                    ));
                 }
                 DispatchEventResult {
                     propagate: false,
@@ -362,20 +446,31 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
                 }
             }
         })));
-        for (setting, delta) in [(u32::MAX, 120i16), (u32::MAX, -60), (3, 60), (0, 120)] {
-            lines.set(setting);
-            let wheel = WPARAM((delta as u16 as usize) << 16);
+        for (message, setting, delta, flags) in [
+            (WM_MOUSEWHEEL, u32::MAX, 120i16, 0),
+            (WM_MOUSEWHEEL, u32::MAX, -60, 0),
+            (WM_MOUSEWHEEL, 3, 60, MK_CONTROL.0),
+            (WM_MOUSEWHEEL, 0, 120, 0),
+            (WM_MOUSEWHEEL, u32::MAX, 60, MK_SHIFT.0),
+            (WM_MOUSEHWHEEL, 3, 120, (MK_CONTROL | MK_SHIFT).0),
+            (WM_MOUSEHWHEEL, 3, -60, 0),
+        ] {
+            settings.wheel_scroll_lines.set(setting);
+            let wheel = WPARAM(((delta as u16 as usize) << 16) | flags as usize);
             // SAFETY: Only the hidden test window receives the packed wheel delta.
-            unsafe { SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel), Some(LPARAM(0))) };
+            unsafe { SendMessageW(hwnd, message, Some(wheel), Some(LPARAM(0))) };
         }
         (events.take(), window.viewport_size().height)
     })?;
     assert!(height > px(0.));
     let [
-        ScrollDelta::Pixels(up),
-        ScrollDelta::Pixels(down),
-        ScrollDelta::Lines(lines),
-        ScrollDelta::Lines(disabled),
+        (ScrollDelta::Pixels(up), false, false),
+        (ScrollDelta::Pixels(down), false, false),
+        (ScrollDelta::Lines(lines), false, true),
+        (ScrollDelta::Lines(disabled), false, false),
+        (ScrollDelta::Lines(shifted), true, false),
+        (ScrollDelta::Lines(horizontal), true, true),
+        (ScrollDelta::Lines(reverse), false, false),
     ] = events.as_slice()
     else {
         panic!("unexpected wheel events: {events:?}")
@@ -384,6 +479,50 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     assert_eq!(*down, point(px(0.), height * -0.5));
     assert_eq!(*lines, point(0., 1.5));
     assert_eq!(*disabled, point(0., 0.));
+    assert_eq!(*shifted, point(2.5, 0.));
+    assert_eq!(*horizontal, point(-5., 0.));
+    assert_eq!(*reverse, point(2.5, 0.));
+    Ok(())
+}
+
+#[test]
+fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let text = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut commits) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit(send)),
+                )));
+            for (ch, count) in [('a', 1), ('ж', 3), ('😀', 2), ('b', 0)] {
+                for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                    // SAFETY: The test owns this window. WM_CHAR carries a UTF-16 unit and flags.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_CHAR,
+                            Some(WPARAM(unit as usize)),
+                            Some(LPARAM((0x1e << 16) | count)),
+                        );
+                    }
+                }
+            }
+            let mut text = String::new();
+            while let Ok(commit) = commits.try_recv() {
+                text.push_str(&commit);
+            }
+            text
+        },
+    )?;
+    assert_eq!(text, "aжжж😀😀b");
     Ok(())
 }
 

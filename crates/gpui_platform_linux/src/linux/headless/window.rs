@@ -93,7 +93,11 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        WindowBounds::Windowed(self.bounds())
+        if self.is_fullscreen() {
+            WindowBounds::Fullscreen(self.bounds())
+        } else {
+            WindowBounds::Windowed(self.bounds())
+        }
     }
 
     fn content_size(&self) -> Size<Pixels> {

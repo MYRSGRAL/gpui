@@ -5,7 +5,7 @@ use futures::channel::oneshot;
 
 use crate::{
     AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
+    InteractiveElement, IntoElement, Modifiers, ParentElement, PromptButton, PromptLevel, Render,
     StatefulInteractiveElement, Styled, Subscription, div, opaque_grey,
     prelude::FluentBuilder as _, text, white,
 };
@@ -132,10 +132,26 @@ impl Render for FallbackPromptRenderer {
             })
             .cursor_default()
             .track_focus(&self.focus)
+            .on_key_down(|event, window, cx| {
+                let key = &event.keystroke;
+                if key.key != "tab"
+                    || !key.modifiers.is_subset_of(&Modifiers::shift())
+                    || window.default_prevented()
+                {
+                    return;
+                }
+                if key.modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            })
             .w_72()
             .bg(white())
             .rounded_lg()
             .overflow_hidden()
+            .overflow_y_scroll()
             .p_3()
             .child(
                 div()
@@ -170,6 +186,13 @@ impl Render for FallbackPromptRenderer {
                     .id(ix)
                     .role(Role::Button)
                     .aria_label(action.label().clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|style| {
+                        style
+                            .border_color(crate::rgb(0x1d4ed8))
+                            .bg(crate::rgb(0xdbeafe))
+                    })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(PromptResponse(ix));
                         cx.stop_propagation();
@@ -197,8 +220,10 @@ impl Render for FallbackPromptRenderer {
                     .flex_col()
                     .justify_around()
                     .child(
+                        // Shrinks to the window, so that a taller prompt scrolls.
                         div()
                             .w_full()
+                            .min_h_0()
                             .flex()
                             .flex_row()
                             .justify_around()
@@ -257,8 +282,9 @@ mod tests {
     use crate::{
         App, AppContext as _, Context, Empty, EventEmitter, FocusHandle, Focusable,
         InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, PromptLevel,
-        PromptResponse, Render, StatefulInteractiveElement as _, Styled as _, TestAppContext,
-        Window, div, fallback_prompt_renderer, point, px, white,
+        PromptResponse, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement as _,
+        Styled as _, TestAppContext, Window, div, fallback_prompt_renderer, opaque_grey, point, px,
+        white,
     };
     use accesskit::Role;
     use std::{cell::Cell, rc::Rc};
@@ -287,6 +313,53 @@ mod tests {
         let short = prompt_height("detail");
         let long = prompt_height(&"detail ".repeat(100));
         assert!(long > short, "{long:?} <= {short:?}");
+    }
+
+    #[gpui::test]
+    fn fallback_prompt_taller_than_the_window_can_be_answered(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut answer = cx.update(|window, cx| {
+            cx.set_prompt_builder(fallback_prompt_renderer);
+            window.prompt(
+                PromptLevel::Critical,
+                "message",
+                Some(&"detail ".repeat(2000)),
+                &["Ok"],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        let button_bounds = |window: &mut Window| {
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .rfind(|quad| quad.border_color == opaque_grey(0.2, 0.5))
+                .map(|quad| quad.bounds.map(|value| px(value.0 / window.scale_factor())))
+        };
+        let viewport_size = cx.update(|window, _| {
+            assert_eq!(button_bounds(window), None);
+            window.viewport_size()
+        });
+
+        let center = point(viewport_size.width / 2., viewport_size.height / 2.);
+        cx.simulate_mouse_move(center, None, Modifiers::default());
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+            ..Default::default()
+        });
+        let button = cx
+            .update(|window, _| button_bounds(window))
+            .expect("the button should scroll into view");
+        assert!(
+            button.bottom() <= viewport_size.height,
+            "{button:?} is outside {viewport_size:?}"
+        );
+        cx.simulate_click(button.center(), Modifiers::default());
+        assert_eq!(answer.try_recv(), Ok(Some(0)));
     }
 
     #[gpui::test]
@@ -361,6 +434,10 @@ mod tests {
                 [Some("Delete"), Some("Cancel")]
             );
 
+            for (_, button) in nodes_with_role(Role::Button) {
+                assert!(button.supports_action(accesskit::Action::Focus));
+                assert!(button.supports_action(accesskit::Action::Click));
+            }
             let (cancel, _) = nodes_with_role(Role::Button).nth(1).unwrap();
             let request = accesskit::ActionRequest {
                 action: accesskit::Action::Click,
@@ -415,6 +492,41 @@ mod tests {
             cx.run_until_parked();
             cx.simulate_keystrokes("a");
             assert_eq!(keys.get(), 1, "popover: {popover}");
+        }
+    }
+
+    #[gpui::test]
+    fn fallback_prompt_buttons_can_be_chosen_with_the_keyboard(cx: &mut TestAppContext) {
+        use crate::{KeyUpEvent, Keystroke};
+
+        let cx = cx.add_empty_window();
+        let previous = cx.update(|window, cx| {
+            cx.set_prompt_builder(fallback_prompt_renderer);
+            let previous = cx.focus_handle();
+            window.focus(&previous, cx);
+            previous
+        });
+        for (navigation, activation, expected) in [
+            ("tab", "enter", 0),
+            ("shift-tab", "space", 1),
+            ("tab tab tab", "space", 0),
+            ("ctrl-tab tab tab", "enter", 1),
+        ] {
+            let mut answer = cx.update(|window, cx| {
+                window.prompt(PromptLevel::Info, "Выйти?", None, &["Да", "Нет"], cx)
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(navigation);
+            cx.simulate_keystrokes(activation);
+            assert_eq!(answer.try_recv(), Ok(None));
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(activation).unwrap(),
+            });
+            assert_eq!(answer.try_recv(), Ok(Some(expected)), "{navigation}");
+            cx.update(|window, _| {
+                assert!(!window.has_active_prompt());
+                assert!(previous.is_focused(window));
+            });
         }
     }
 

@@ -537,10 +537,18 @@ fn linear_gradient_color(
     return vec4<f32>(color.rgb + dither * (1.0 / 255.0), color.a + dither * (1.5 / 255.0));
 }
 
+fn pattern_lengths(background: Background) -> vec3<f32> {
+    return vec3<f32>(
+        background.gradient_angle_or_pattern_height,
+        background.colors[0].percentage,
+        background.colors[1].percentage,
+    );
+}
+
 fn pattern_color(
     tag: u32,
     solid_color: vec4<f32>,
-    pattern_param: f32,
+    lengths: vec3<f32>,
     origin: vec2<f32>,
     position: vec2<f32>,
 ) -> vec4<f32> {
@@ -548,8 +556,8 @@ fn pattern_color(
     switch (tag) {
         case 2u: {
             // pattern slash
-            let pattern_width = (pattern_param / 65535.0) / 255.0;
-            let pattern_interval = (pattern_param % 65535.0) / 255.0;
+            let pattern_width = lengths.y;
+            let pattern_interval = lengths.z;
             let pattern_height = pattern_width + pattern_interval;
             // Only the rotated x coordinate is used, and multiplying by the
             // rotation reduces it to dot(v, vec2(cos a, sin a)).
@@ -564,8 +572,8 @@ fn pattern_color(
         case 3u: {
             // checkerboard
             let relative_position = position - origin;
-            let x_index = floor(relative_position.x / pattern_param);
-            let y_index = floor(relative_position.y / pattern_param);
+            let x_index = floor(relative_position.x / lengths.x);
+            let y_index = floor(relative_position.y / lengths.x);
             color.a *= saturate((x_index + y_index) % 2.0);
         }
         default: {}
@@ -654,7 +662,7 @@ struct QuadVarying {
     @location(5) @interpolate(flat) bounds: vec4<f32>,
     @location(6) @interpolate(flat) corner_radii: vec4<f32>,
     @location(7) @interpolate(flat) border_widths: vec4<f32>,
-    // Precomputed `gradient_axis` for linear gradients, or `gradient_angle_or_pattern_height` in `.x` for patterns.
+    // Ось градиента или размер клетки в x и размеры штриховки в yz.
     @location(8) @interpolate(flat) background_params: vec4<f32>,
     @location(9) @interpolate(flat) styles: vec2<u32>,
 }
@@ -692,7 +700,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
         quad.border_widths.bottom, quad.border_widths.left);
     out.background_params = select(
-        vec4<f32>(quad.background.gradient_angle_or_pattern_height, 0.0, 0.0, 0.0),
+        vec4<f32>(pattern_lengths(quad.background), 0.0),
         background.gradient_axis,
         background.tag == 1u,
     );
@@ -756,7 +764,7 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
         background = pattern_color(
             input.background_tag,
             input.background_color0,
-            input.background_params.x,
+            input.background_params.xyz,
             bounds.origin,
             input.position.xy,
         );
@@ -1609,7 +1617,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
         color = pattern_color(
             tag,
             input.background_color0,
-            paint.color.gradient_angle_or_pattern_height,
+            pattern_lengths(paint.color),
             paint.bounds.origin,
             input.position.xy,
         );

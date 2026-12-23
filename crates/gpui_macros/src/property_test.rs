@@ -34,8 +34,11 @@ pub(crate) fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     let inner_arg_decls = parsed_args.inner_fn_decl_args;
     let asyncness = func.sig.asyncness;
 
+    // The body captures the strategy arguments, so mutating one declared `mut` needs a
+    // mutable closure.
     let inner_fn = quote! {
-        let #inner_fn_name = #asyncness move |#inner_arg_decls| #inner_body;
+        #[allow(unused_mut)]
+        let mut #inner_fn_name = #asyncness move |#inner_arg_decls| #inner_body;
     };
 
     let arg_errors = parsed_args.errors;

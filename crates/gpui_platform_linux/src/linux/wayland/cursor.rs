@@ -15,7 +15,7 @@ pub(crate) struct Cursor {
     /// pool and buffers, so each one is kept to be used again.
     unused_themes: Vec<LoadedTheme>,
     size: u32,
-    scaled_size: u32,
+    scale: u32,
     surface: WlSurface,
     shm: WlShm,
     connection: Connection,
@@ -45,7 +45,7 @@ impl Cursor {
             loaded_theme: None,
             unused_themes: Vec::new(),
             size,
-            scaled_size: size,
+            scale: 1,
             surface: globals.compositor.create_surface(&globals.qh, ()),
             shm: globals.shm.clone(),
             connection: connection.clone(),
@@ -55,7 +55,7 @@ impl Cursor {
     }
 
     fn set_theme_internal(&mut self, theme_name: Option<String>) {
-        let scaled_size = self.scaled_size;
+        let scaled_size = self.size.saturating_mul(self.scale);
         let is_wanted = |loaded_theme: &LoadedTheme| {
             loaded_theme.name == theme_name && loaded_theme.scaled_size == scaled_size
         };
@@ -76,7 +76,7 @@ impl Cursor {
                 .clone()
                 .or_else(|| env::var("XCURSOR_THEME").ok())
                 .unwrap_or_else(|| "default".to_owned()),
-            self.scaled_size,
+            scaled_size,
         );
         if let Some(theme) = result
             .context("Wayland: Failed to load cursor theme")
@@ -96,8 +96,7 @@ impl Cursor {
         self.set_theme_internal(Some(theme_name));
     }
 
-    fn set_scaled_size(&mut self, scaled_size: u32) {
-        self.scaled_size = scaled_size;
+    fn update_theme_size(&mut self) {
         let theme_name = self
             .loaded_theme
             .as_ref()
@@ -106,8 +105,10 @@ impl Cursor {
     }
 
     pub(super) fn set_size(&mut self, size: u32) {
-        self.size = size;
-        self.set_scaled_size(size);
+        if size > 0 {
+            self.size = size;
+            self.update_theme_size();
+        }
     }
 
     pub(super) fn set_icon(
@@ -117,7 +118,8 @@ impl Cursor {
         cursor_icon_names: &[&str],
         scale: i32,
     ) {
-        self.set_scaled_size(self.size * scale as u32);
+        self.scale = scale.max(1) as u32;
+        self.update_theme_size();
 
         let Some(loaded_theme) = &mut self.loaded_theme else {
             log::warn!("Wayland: Unable to load cursor themes");
@@ -261,7 +263,7 @@ mod tests {
                 }),
                 unused_themes: Vec::new(),
                 size: 24,
-                scaled_size,
+                scale: output_scale,
                 surface: compositor.create_surface(&handle, ()),
                 shm,
                 connection: connection.clone(),
@@ -291,33 +293,75 @@ mod tests {
         }
     }
 
-    #[test]
-    fn theme_is_loaded_once_for_each_scale() {
-        let (client, mut server) = UnixStream::pair().unwrap();
+    fn test_cursor() -> (Cursor, WlPointer, UnixStream) {
+        let (client, server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let queue = connection.new_event_queue::<State>();
         let handle = queue.handle();
         let registry = connection.display().get_registry(&handle, ());
         let compositor: wl_compositor::WlCompositor = registry.bind(1, 6, &handle, ());
         let shm: WlShm = registry.bind(2, 1, &handle, ());
-        let shm_id = shm.id().protocol_id();
         let seat: wl_seat::WlSeat = registry.bind(3, 1, &handle, ());
         let pointer = seat.get_pointer(&handle, ());
-        let mut cursor = Cursor {
+        let cursor = Cursor {
             loaded_theme: None,
             unused_themes: Vec::new(),
             size: 24,
-            scaled_size: 24,
+            scale: 1,
             surface: compositor.create_surface(&handle, ()),
             shm,
-            connection: connection.clone(),
+            connection,
         };
+
+        (cursor, pointer, server)
+    }
+
+    #[test]
+    fn non_positive_scales_use_the_unscaled_theme() {
+        let (mut cursor, pointer, _server) = test_cursor();
+        for scale in [0, -1] {
+            cursor.set_icon(&pointer, 1, &["default"], scale);
+            assert_eq!(cursor.loaded_theme.as_ref().unwrap().scaled_size, 24);
+        }
+    }
+
+    #[test]
+    fn scaled_size_saturates_on_overflow() {
+        let (mut cursor, pointer, _server) = test_cursor();
+        cursor.set_size(u32::MAX);
+        cursor.set_icon(&pointer, 1, &["default"], 2);
+        assert_eq!(cursor.loaded_theme.as_ref().unwrap().scaled_size, u32::MAX);
+    }
+
+    #[test]
+    fn zero_size_keeps_the_current_size() {
+        let (mut cursor, pointer, _server) = test_cursor();
+        cursor.set_icon(&pointer, 1, &["default"], 2);
+        cursor.set_size(0);
+        assert_eq!(cursor.size, 24);
+        assert_eq!(cursor.loaded_theme.as_ref().unwrap().scaled_size, 48);
+    }
+
+    #[test]
+    fn size_changes_keep_the_output_scale() {
+        let (mut cursor, pointer, _server) = test_cursor();
+        cursor.set_icon(&pointer, 1, &["default"], 2);
+        cursor.set_size(32);
+        assert_eq!(cursor.loaded_theme.as_ref().unwrap().scaled_size, 64);
+        cursor.set_icon(&pointer, 1, &["default"], 2);
+        assert_eq!(cursor.unused_themes.len(), 1);
+    }
+
+    #[test]
+    fn theme_is_loaded_once_for_each_scale() {
+        let (mut cursor, pointer, mut server) = test_cursor();
+        let shm_id = cursor.shm.id().protocol_id();
 
         // The pointer moves back and forth between two monitors.
         for scale in [1, 2, 1, 2, 1] {
             cursor.set_icon(&pointer, 1, &["default"], scale);
         }
-        connection.flush().unwrap();
+        cursor.connection.flush().unwrap();
 
         let pools = sent_requests(&mut server)
             .iter()

@@ -164,6 +164,16 @@ impl TestPlatform {
     }
 
     #[cfg(test)]
+    pub(crate) fn simulate_display_visible_bounds_change(
+        &self,
+        display_id: DisplayId,
+        visible_bounds: crate::Bounds<crate::Pixels>,
+    ) {
+        self.set_display_visible_bounds(display_id, visible_bounds);
+        self.report_displays_changed();
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_display_visible_bounds(
         &self,
         display_id: DisplayId,

@@ -387,8 +387,8 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Entity, FocusHandle, IntoElement, Render, StyleRefinement, TestAppContext, Window,
-        canvas, div, prelude::*,
+        Context, Entity, FocusHandle, IntoElement, Pixels, Render, StyleRefinement, TestAppContext,
+        Window, canvas, div, prelude::*, px,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -566,6 +566,46 @@ mod tests {
         cx.update(|window, cx| window.blur(cx));
         cx.update(|_, _| {});
         assert_eq!(drawn.get(), "blurred");
+    }
+
+    #[gpui::test]
+    fn changing_the_rem_size_from_a_focus_listener_redraws_the_window(cx: &mut TestAppContext) {
+        struct SizeField {
+            focus_handle: FocusHandle,
+            drawn_rem_size: Rc<Cell<Pixels>>,
+        }
+
+        impl Render for SizeField {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.drawn_rem_size.set(window.rem_size());
+                div().track_focus(&self.focus_handle)
+            }
+        }
+
+        let drawn_rem_size = Rc::new(Cell::new(px(0.)));
+        let (field, cx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            let focus_handle = cx.focus_handle();
+            // Applies the new size when the user leaves the field.
+            cx.on_blur(&focus_handle, window, |_, window, _| {
+                window.set_rem_size(px(20.))
+            })
+            .detach();
+            SizeField {
+                focus_handle,
+                drawn_rem_size: drawn_rem_size.clone(),
+            }
+        });
+        cx.run_until_parked();
+        field.update_in(cx, |field, window, cx| {
+            window.focus(&field.focus_handle, cx)
+        });
+        assert_eq!(drawn_rem_size.get(), px(16.));
+
+        cx.update(|window, cx| window.blur(cx));
+        // Tests have no frame loop: the next update draws whatever is still dirty.
+        cx.update(|_, _| {});
+        assert_eq!(drawn_rem_size.get(), px(20.));
     }
 
     #[gpui::test]

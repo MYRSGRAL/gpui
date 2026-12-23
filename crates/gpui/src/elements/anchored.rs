@@ -267,7 +267,19 @@ impl Element for Anchored {
         }
 
         let edges = match self.fit_mode {
-            AnchoredFitMode::SnapToWindowWithMargin(edges) => edges,
+            AnchoredFitMode::SnapToWindowWithMargin(mut edges) => {
+                // A snap margin must not push a menu that fits past the opposite edge.
+                let room = limits.size - desired.size;
+                if room.width >= Pixels::ZERO {
+                    edges.left = edges.left.min(room.width);
+                    edges.right = edges.right.min(room.width);
+                }
+                if room.height >= Pixels::ZERO {
+                    edges.top = edges.top.min(room.height);
+                    edges.bottom = edges.bottom.min(room.height);
+                }
+                edges
+            }
             AnchoredFitMode::SnapToWindow | AnchoredFitMode::SwitchAnchor => Edges::default(),
         };
 
@@ -798,6 +810,45 @@ mod tests {
             }
         });
         assert_eq!(menu_bounds(window, cx).origin, point(px(355.), px(104.)));
+    }
+
+    #[gpui::test]
+    fn snap_margins_use_only_the_room_left_on_each_axis(cx: &mut TestAppContext) {
+        let inset = px(8.);
+        let margin = Edges {
+            left: px(4.),
+            top: px(8.),
+            right: px(12.),
+            bottom: px(16.),
+        };
+        let near = point(px(-20.), px(-20.));
+        let far = point(px(100.), px(100.));
+        // The menu and the two insets need 216 by 316 pixels.
+        for (viewport, origin, expected) in [
+            (size(px(216.), px(316.)), near, point(px(8.), px(8.))),
+            (size(px(220.), px(320.)), near, point(px(12.), px(12.))),
+            (size(px(220.), px(320.)), far, point(px(8.), px(8.))),
+            (size(px(232.), px(336.)), far, point(px(12.), px(12.))),
+            // An oversized axis keeps its leading margin.
+            (size(px(212.), px(320.)), far, point(px(12.), px(8.))),
+            (size(px(220.), px(312.)), far, point(px(8.), px(16.))),
+        ] {
+            let window = cx.open_window(viewport, |window, _| {
+                window.set_scale_factor(1.25);
+                window.set_client_inset(inset);
+                AttachedTestView {
+                    target: Bounds::new(origin, size(px(20.), px(20.))),
+                    corner: Anchor::TopLeft,
+                    anchor: Anchor::TopLeft,
+                    margin,
+                }
+            });
+            assert_eq!(
+                menu_bounds(window, cx),
+                Bounds::new(expected, size(px(200.), px(300.))),
+                "{viewport:?}, {origin:?}"
+            );
+        }
     }
 
     #[gpui::test]

@@ -10,7 +10,9 @@ use uuid::Uuid;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
+use crate::linux::platform::{
+    PIPE_READ_TIMEOUT, clipboard_image, is_utf8_plain_text, read_fd_with_timeout,
+};
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::ResultExt as _;
 
@@ -22,18 +24,6 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 const PREFERRED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
-
-fn is_utf8_plain_text(mime_type: &str) -> bool {
-    let Some((media_type, parameter)) = mime_type.split_once(';') else {
-        return false;
-    };
-    let parameter = parameter.trim_matches([' ', '\t']);
-    media_type
-        .trim_matches([' ', '\t'])
-        .eq_ignore_ascii_case("text/plain")
-        && (parameter.eq_ignore_ascii_case("charset=utf-8")
-            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
-}
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -124,6 +114,11 @@ impl<T: ReceiveData> DataOffer<T> {
                 self.mime_types
                     .iter()
                     .find(|mime_type| is_utf8_plain_text(mime_type))
+            })
+            .or_else(|| {
+                self.mime_types
+                    .iter()
+                    .find(|mime_type| mime_type.trim().eq_ignore_ascii_case("text/plain"))
             })?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
@@ -458,13 +453,13 @@ mod tests {
 
     #[test]
     fn request_utf8_text_with_the_offered_mime_type() {
-        struct Source(&'static str);
+        struct Source(&'static str, &'static [u8]);
 
         impl ReceiveData for Source {
             fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
                 assert_eq!(mime_type, self.0);
                 File::from(fd.try_clone_to_owned().unwrap())
-                    .write_all("Привет\r\nмир".as_bytes())
+                    .write_all(self.1)
                     .unwrap();
             }
         }
@@ -474,15 +469,19 @@ mod tests {
         let uppercase = "text/plain;charset=UTF-8";
         let quoted = "Text/Plain; Charset=\"utf-8\"";
         let lowercase = "text/plain;charset=utf-8";
+        let bare = "text/plain";
+        let bytes = "Привет\r\nмир".as_bytes();
         for (offered, expected) in [
+            (&[bare][..], bare),
+            (&["TEXT/PLAIN"][..], "TEXT/PLAIN"),
+            (&[bare, lowercase][..], lowercase),
+            (&[bare, quoted][..], quoted),
             (&[uppercase][..], uppercase),
             (&[quoted][..], quoted),
             (&[uppercase, "UTF8_STRING", lowercase][..], "UTF8_STRING"),
             (&[quoted, lowercase, "UTF8_STRING"][..], lowercase),
         ] {
-            let mut offer = DataOffer::new(Source(expected));
-            offer.add_mime_type("text/plain;charset=iso-8859-1".into());
-            offer.add_mime_type("text/html;charset=utf-8".into());
+            let mut offer = DataOffer::new(Source(expected, bytes));
             for &mime_type in offered {
                 offer.add_mime_type(mime_type.into());
             }
@@ -492,6 +491,15 @@ mod tests {
                 "{offered:?}"
             );
         }
+
+        let mut unsupported = DataOffer::new(Source("", bytes));
+        unsupported.add_mime_type("text/plain;charset=iso-8859-1".into());
+        unsupported.add_mime_type("text/html;charset=utf-8".into());
+        assert_eq!(unsupported.read_text(&connection), None);
+
+        let mut invalid = DataOffer::new(Source(bare, b"\xff"));
+        invalid.add_mime_type(bare.into());
+        assert_eq!(invalid.read_text(&connection), None);
     }
 
     #[test]

@@ -232,7 +232,9 @@ fn drag_offer(target: u32, offer: &str, data: &[u8]) -> Vec<u32> {
             }
             Event::ClientMessage(message) if message.type_ == status => {
                 if accepted.is_empty() {
-                    send("XdndPosition", [source, 0, position, 0, copy]);
+                    // Holding Shift asks for a move, but the window only reads the files.
+                    let action = atom("XdndActionMove");
+                    send("XdndPosition", [source, 0, position, 0, action]);
                     send("XdndDrop", [source, 0, 0, 0, 0]);
                 }
                 let [_, accept, _, _, action] = message.data.as_data32();

@@ -705,7 +705,7 @@ struct MacWindowState {
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
-    keystroke_for_do_command: Option<Keystroke>,
+    key_down_for_do_command: Option<KeyDownEvent>,
     do_command_handled: Option<bool>,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
@@ -1238,7 +1238,7 @@ impl MacWindow {
                         .as_ref()
                         .is_none_or(|titlebar| titlebar.appears_transparent),
                     previous_modifiers_changed_event: None,
-                    keystroke_for_do_command: None,
+                    key_down_for_do_command: None,
                     do_command_handled: None,
                     external_files_dragged: false,
                     first_mouse: false,
@@ -3202,7 +3202,7 @@ extern "C" fn handle_key_event(
                 // If the IME calls doCommandBySelector:, that callback does the key dispatch.
                 {
                     let mut lock = window_state.as_ref().lock();
-                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
+                    lock.key_down_for_do_command = Some(key_down_event.clone());
                     lock.do_command_handled.take();
                     drop(lock);
                 }
@@ -3215,7 +3215,7 @@ extern "C" fn handle_key_event(
                         msg_send![input_context, handleEvent: native_event]
                     }
                 };
-                window_state.as_ref().lock().keystroke_for_do_command.take();
+                window_state.as_ref().lock().key_down_for_do_command.take();
                 if let Some(handled) = window_state.as_ref().lock().do_command_handled.take() {
                     return handled.to_objc();
                 } else if handled == Bool::YES {
@@ -4130,16 +4130,12 @@ extern "C" fn attributed_substring_for_proposed_range(
 extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
     let state = unsafe { get_window_state(this) };
     let mut lock = state.as_ref().lock();
-    let keystroke = lock.keystroke_for_do_command.take();
+    let key_down = lock.key_down_for_do_command.take();
     let mut event_callback = lock.event_callback.take();
     drop(lock);
 
-    if let Some((keystroke, callback)) = keystroke.zip(event_callback.as_mut()) {
-        let handled = (callback)(PlatformInput::KeyDown(KeyDownEvent {
-            keystroke,
-            is_held: false,
-            prefer_character_input: false,
-        }));
+    if let Some((key_down, callback)) = key_down.zip(event_callback.as_mut()) {
+        let handled = (callback)(PlatformInput::KeyDown(key_down));
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);
     }
 

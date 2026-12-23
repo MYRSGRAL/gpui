@@ -248,8 +248,9 @@ impl Element for NativeViewElement {
 impl Window {
     /// Tells the platform which native view, if any, the focused handle belongs to.
     pub(super) fn sync_native_view_focus(&mut self) {
+        let had_native_views = !self.native_views.is_empty();
         self.native_views.retain(|view| view.strong_count() > 0);
-        if self.native_views.is_empty() {
+        if !had_native_views {
             return;
         }
         let focused = self
@@ -391,6 +392,51 @@ mod tests {
                 window.blur(cx);
             })
             .unwrap();
+        assert_eq!(platform_window.focused_native_view(), None);
+    }
+
+    #[gpui::test]
+    fn dropping_the_focused_native_view_clears_platform_focus(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let other_focus = window.update(|_, cx| cx.focus_handle());
+        let mut native_view = None;
+
+        let id = window.update(|window, cx| {
+            let view = new_native_view(window, cx);
+            let id = view.0.id;
+            window.focus(&view.focus_handle(cx), cx);
+            native_view = Some(view);
+            id
+        });
+        let platform_window = window.platform_window();
+        assert_eq!(platform_window.focused_native_view(), Some(id));
+
+        drop(native_view.take());
+        window.update(|window, cx| {
+            window.focus(&other_focus, cx);
+            assert!(window.native_views.is_empty());
+        });
+        assert_eq!(platform_window.focused_native_view(), None);
+        window.update(|window, cx| {
+            window.blur(cx);
+            assert!(window.native_views.is_empty());
+        });
+
+        let mut native_view = None;
+        let id = window.update(|window, cx| {
+            let view = new_native_view(window, cx);
+            let id = view.0.id;
+            window.focus(&view.focus_handle(cx), cx);
+            native_view = Some(view);
+            id
+        });
+        assert_eq!(platform_window.focused_native_view(), Some(id));
+
+        drop(native_view.take());
+        window.update(|window, cx| {
+            window.blur(cx);
+            assert!(window.native_views.is_empty());
+        });
         assert_eq!(platform_window.focused_native_view(), None);
     }
 

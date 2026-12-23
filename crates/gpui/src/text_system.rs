@@ -15,6 +15,7 @@ use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::scene::{BufferRetention, shrink_vec};
 use crate::{
     Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
     TextRenderingMode, px,
@@ -27,7 +28,7 @@ use gpui_util::{
     collections::{FxBuildHasher, FxHashMap, FxHashSet},
 };
 use hashlink::LruCache;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
@@ -833,6 +834,8 @@ struct WindowFontCache {
 pub struct WindowTextSystem {
     line_layout_cache: LineLayoutCache,
     font_runs_buffer: Cell<Vec<FontRun>>,
+    font_runs_peak: Cell<usize>,
+    font_runs_retention: Cell<BufferRetention>,
     font_cache: RefCell<WindowFontCache>,
     #[deref]
     text_system: Arc<TextSystem>,
@@ -848,6 +851,8 @@ impl WindowTextSystem {
                 text_system.font_generation.clone(),
             ),
             font_runs_buffer: Cell::default(),
+            font_runs_peak: Cell::default(),
+            font_runs_retention: Cell::default(),
             font_cache: RefCell::new(WindowFontCache {
                 font_generation,
                 last_fonts: [None, None],
@@ -1016,7 +1021,7 @@ impl WindowTextSystem {
         let mut lines = SmallVec::new();
         let mut remaining = line_clamp;
 
-        let mut process_line = |line_text: SharedString, line_start, line_end| {
+        let mut process_line = |line_text: Either<SharedString, &str>, line_start, line_end| {
             font_runs.clear();
 
             let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
@@ -1066,15 +1071,29 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self
-                .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+            self.track_font_runs(font_runs.len());
+            let cache = &self.line_layout_cache;
+            let (layout, text) = match line_text {
+                Either::Left(text) => (
+                    cache.layout_wrapped_line(&text, font_size, &font_runs, wrap_width, remaining),
+                    text,
+                ),
+                // Share the cached copy of a slice, so that a cache hit doesn't copy it again.
+                Either::Right(text) => cache.layout_wrapped_line_and_text(
+                    text,
+                    font_size,
+                    &font_runs,
+                    wrap_width,
+                    remaining,
+                    SharedString::clone,
+                ),
+            };
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
                 layout,
                 decoration_runs,
-                text: line_text,
+                text,
             });
 
             // Skip `\n` character.
@@ -1091,14 +1110,14 @@ impl WindowTextSystem {
             let mut line_start = 0;
             for line_text in std::iter::once(first).chain(rest.split('\n')) {
                 let line_end = line_start + line_text.len();
-                if !process_line(SharedString::new(line_text), line_start, line_end) {
+                if !process_line(Either::Right(line_text), line_start, line_end) {
                     break;
                 }
                 line_start = line_end + 1;
             }
         } else {
             let end = text.len();
-            process_line(text, 0, end);
+            process_line(Either::Left(text), 0, end);
         }
 
         self.font_runs_buffer.set(font_runs);
@@ -1106,7 +1125,18 @@ impl WindowTextSystem {
         Ok(lines)
     }
 
+    // A short final line can follow a large one in the same frame.
+    fn track_font_runs(&self, used: usize) {
+        self.font_runs_peak.set(self.font_runs_peak.get().max(used));
+    }
+
     pub(crate) fn finish_frame(&self) {
+        let mut runs = self.font_runs_buffer.take();
+        let mut retention = self.font_runs_retention.take();
+        runs.clear();
+        shrink_vec(&mut runs, &mut retention, self.font_runs_peak.take());
+        self.font_runs_buffer.set(runs);
+        self.font_runs_retention.set(retention);
         self.line_layout_cache.finish_frame()
     }
 
@@ -1134,6 +1164,7 @@ impl WindowTextSystem {
             );
         }
         let font_runs = self.font_runs(runs);
+        self.track_font_runs(font_runs.len());
         let layout = self
             .line_layout_cache
             .layout_line(text, font_size, &font_runs, force_width);
@@ -1154,23 +1185,10 @@ impl WindowTextSystem {
         font_runs.clear();
 
         for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
-            {
-                false
-            } else {
-                last_run = Some(run);
-                true
-            };
-
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
-                && !decoration_changed
+                && last_run.is_some_and(|last_run| run.same_shaping_style(last_run))
             {
                 font_run.len += run.len;
             } else {
@@ -1179,6 +1197,7 @@ impl WindowTextSystem {
                     font_id,
                 });
             }
+            last_run = Some(run);
         }
 
         font_runs
@@ -1418,6 +1437,21 @@ pub struct TextRun {
 }
 
 impl TextRun {
+    fn same_shaping_style(&self, other: &Self) -> bool {
+        // Фон влияет только на отрисовку, а шрифт сравнивается по идентификатору после разрешения.
+        let Self {
+            len: _,
+            font: _,
+            color,
+            background_color: _,
+            underline,
+            strikethrough,
+        } = self;
+        *color == other.color
+            && *underline == other.underline
+            && *strikethrough == other.strikethrough
+    }
+
     fn decoration(&self, len: usize) -> DecorationRun {
         DecorationRun {
             len: len as u32,
@@ -1459,9 +1493,35 @@ pub struct RenderGlyphParams {
     pub dilation: u8,
 }
 
+/// [`RenderGlyphParams`] packed for lookups.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GlyphKey {
+    font_id: usize,
+    flags: u64,
+    sizes: u64,
+}
+
+impl GlyphKey {
+    /// The key of another glyph for a key without a glyph and subpixel variant.
+    #[inline(always)]
+    pub(crate) fn with_glyph(self, glyph_id: GlyphId, subpixel_variant: Point<u8>) -> Self {
+        Self {
+            flags: self.flags | Self::glyph_flags(glyph_id, subpixel_variant),
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    fn glyph_flags(glyph_id: GlyphId, subpixel_variant: Point<u8>) -> u64 {
+        u64::from(subpixel_variant.x)
+            | (u64::from(subpixel_variant.y) << 8)
+            | (u64::from(glyph_id.0) << 32)
+    }
+}
+
 impl RenderGlyphParams {
     #[inline]
-    fn key(&self) -> (usize, u64, u64) {
+    pub(crate) fn key(&self) -> GlyphKey {
         let Self {
             font_id,
             glyph_id,
@@ -1472,15 +1532,17 @@ impl RenderGlyphParams {
             subpixel_rendering,
             dilation,
         } = *self;
-        let flags = u64::from(subpixel_variant.x)
-            | (u64::from(subpixel_variant.y) << 8)
+        let flags = GlyphKey::glyph_flags(glyph_id, subpixel_variant)
             | (u64::from(dilation) << 16)
             | (u64::from(is_emoji) << 24)
-            | (u64::from(subpixel_rendering) << 25)
-            | (u64::from(glyph_id.0) << 32);
+            | (u64::from(subpixel_rendering) << 25);
         let sizes = (u64::from(canonical_float_bits(font_size.0)) << 32)
             | u64::from(canonical_float_bits(scale_factor));
-        (font_id.0, flags, sizes)
+        GlyphKey {
+            font_id: font_id.0,
+            flags,
+            sizes,
+        }
     }
 }
 
@@ -1776,6 +1838,55 @@ pub(crate) mod font_resolution_tests {
         assert_eq!(system.get_font_for_id(id), Some(direct));
         system.add_fonts(Vec::new()).unwrap();
         assert_eq!(system.get_font_for_id(id), None);
+    }
+
+    #[test]
+    fn font_run_scratch_tracks_peak_demand_across_lines_and_frames() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let capacity = || {
+            let runs = system.font_runs_buffer.take();
+            let available = runs.capacity();
+            system.font_runs_buffer.set(runs);
+            available
+        };
+        let count = 4096;
+        let runs: Vec<_> = (0..count + 2)
+            .map(|ix| TextRun {
+                len: 1,
+                color: if ix % 2 == 0 {
+                    crate::black()
+                } else {
+                    crate::white()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let text = SharedString::from("x".repeat(count));
+        let layout = || system.layout_line(&text, px(14.), &runs[..count], None);
+        let original = layout();
+        system.finish_frame();
+        let peak = capacity();
+        assert!(peak >= count);
+
+        let light_frames = |frames| {
+            for _ in 0..frames {
+                system.layout_line("x", px(14.), &runs[..1], None);
+                system.finish_frame();
+            }
+        };
+        light_frames(63);
+        assert_eq!(capacity(), peak);
+        let lines = system
+            .shape_text(format!("{text}\ny").into(), px(14.), &runs, None, None)
+            .unwrap();
+        assert_eq!(lines.len(), 2);
+        system.finish_frame();
+        light_frames(63);
+        assert_eq!(capacity(), peak);
+        light_frames(1);
+        assert_eq!(capacity(), 0);
+        assert_eq!(layout().width, original.width);
     }
 
     #[test]

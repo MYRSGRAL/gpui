@@ -617,6 +617,21 @@ fn test_block_with_parking() {
 }
 
 #[test]
+fn block_with_timeout_polls_the_future_without_any_ticks() {
+    TestScheduler::once(async |scheduler| {
+        scheduler.set_timeout_ticks(0..=0);
+        let foreground = scheduler.foreground();
+
+        let ready = foreground.block_with_timeout(Duration::from_millis(100), future::ready(42));
+        assert_eq!(ready.ok(), Some(42));
+
+        let task = scheduler.background().spawn(async { 42 });
+        let queued = foreground.block_with_timeout(Duration::from_millis(100), task);
+        assert!(queued.is_err());
+    });
+}
+
+#[test]
 fn test_helper_methods() {
     // Test the once method
     let result = TestScheduler::once(async |scheduler: Arc<TestScheduler>| {
@@ -740,6 +755,25 @@ fn test_block_with_timeout() {
 
         let output = scheduler.foreground().block_on(&mut task);
         assert_eq!(output, 123);
+    });
+}
+
+#[test]
+fn block_with_timeout_does_not_wait_for_a_later_timer() {
+    TestScheduler::many(10, async |scheduler| {
+        scheduler.set_timeout_ticks(1000..=1000);
+        let background = scheduler.background();
+        let foreground = scheduler.foreground();
+        let start = background.now();
+        let timeout = Duration::from_millis(100);
+
+        let late = background.timer(Duration::from_secs(10));
+        assert!(foreground.block_with_timeout(timeout, late).is_err());
+        assert_eq!(background.now() - start, timeout);
+
+        let in_time = background.timer(timeout);
+        assert!(foreground.block_with_timeout(timeout, in_time).is_ok());
+        assert_eq!(background.now() - start, timeout * 2);
     });
 }
 
@@ -1069,6 +1103,35 @@ fn test_background_priority_scheduling() {
         high_before_low_count,
         iterations
     );
+}
+
+#[test]
+fn rendezvous_wakes_waiter_when_sender_drops() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let (task, sender) = Task::<()>::rendezvous();
+    let waiter = scheduler.background().spawn(task.fallible());
+    scheduler.run();
+    assert!(!waiter.is_ready());
+
+    drop(sender);
+    scheduler.run();
+    assert_eq!(waiter.now_or_never(), Some(None));
+}
+
+#[test]
+#[should_panic(expected = "Task polled after completion")]
+fn rendezvous_panics_when_sender_drops_before_poll() {
+    let (task, sender) = Task::<()>::rendezvous();
+    drop(sender);
+    assert!(task.is_ready());
+    let _ = task.now_or_never();
+}
+
+#[test]
+fn rendezvous_preserves_delivered_task() {
+    let (task, sender) = Task::rendezvous();
+    sender.deliver(Task::ready(42));
+    assert_eq!(task.now_or_never(), Some(42));
 }
 
 #[test]

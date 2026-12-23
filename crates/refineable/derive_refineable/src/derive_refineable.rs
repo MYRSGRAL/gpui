@@ -22,6 +22,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
 
     let mut impl_debug_on_refinement = false;
     let mut derives_serialize = false;
+    let mut derives_deserialize = false;
     let mut refinement_traits_to_derive = vec![];
 
     if let Some(refineable_attr) = refineable_attr {
@@ -32,6 +33,9 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
                 if meta.path.is_ident("Serialize") {
                     derives_serialize = true;
                 }
+                if meta.path.is_ident("Deserialize") {
+                    derives_deserialize = true;
+                }
                 refinement_traits_to_derive.push(meta.path);
             }
             Ok(())
@@ -40,6 +44,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
 
     let refinement_ident = format_ident!("{}Refinement", ident);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let struct_where_clause = where_clause;
 
     let fields = match data {
         syn::Data::Struct(syn::DataStruct {
@@ -62,6 +67,8 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
                 } else {
                     quote! { #[serde(skip_serializing_if = "::std::option::Option::is_none")] }
                 }
+            } else if derives_deserialize && is_refineable_field(f) {
+                quote! { #[serde(default)] }
             } else {
                 quote! {}
             }
@@ -394,7 +401,9 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
         /// A refinable version of [`#ident`], see that documentation for details.
         #[derive(Clone)]
         #derive_stream
-        pub struct #refinement_ident #impl_generics {
+        pub struct #refinement_ident #impl_generics
+            #struct_where_clause
+        {
             #(
                 #[allow(missing_docs)]
                 #field_attributes
@@ -525,23 +534,17 @@ fn is_optional_field(f: &Field) -> bool {
 
 fn get_wrapper_type(field: &Field, ty: &Type) -> syn::Type {
     if is_refineable_field(field) {
-        let struct_name = if let Type::Path(tp) = ty {
-            tp.path.segments.last().unwrap().ident.clone()
+        let mut refinement_type = if let Type::Path(tp) = ty {
+            tp.clone()
         } else {
             panic!("Expected struct type for a refineable field");
         };
 
-        let refinement_struct_name = if struct_name.to_string().ends_with("Refinement") {
-            format_ident!("{}", struct_name)
-        } else {
-            format_ident!("{}Refinement", struct_name)
-        };
-        let generics = if let Type::Path(tp) = ty {
-            &tp.path.segments.last().unwrap().arguments
-        } else {
-            &syn::PathArguments::None
-        };
-        parse_quote!(#refinement_struct_name #generics)
+        let struct_name = &mut refinement_type.path.segments.last_mut().unwrap().ident;
+        if !struct_name.to_string().ends_with("Refinement") {
+            *struct_name = format_ident!("{}Refinement", struct_name);
+        }
+        Type::Path(refinement_type)
     } else if is_optional_field(field) {
         ty.clone()
     } else {

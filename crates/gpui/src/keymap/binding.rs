@@ -76,7 +76,7 @@ impl KeyBinding {
         keyboard_mapper: &dyn PlatformKeyboardMapper,
         parse_keystroke: impl Fn(&'a str) -> std::result::Result<Keystroke, InvalidKeystrokeError>,
     ) -> std::result::Result<Self, InvalidKeystrokeError> {
-        let keystrokes: SmallVec<[KeybindingKeystroke; 2]> = keystrokes
+        let parsed_keystrokes: SmallVec<[KeybindingKeystroke; 2]> = keystrokes
             .split_whitespace()
             .map(|source| {
                 let keystroke = parse_keystroke(source)?;
@@ -87,9 +87,14 @@ impl KeyBinding {
                 ))
             })
             .collect::<std::result::Result<_, _>>()?;
+        if parsed_keystrokes.is_empty() {
+            return Err(InvalidKeystrokeError {
+                keystroke: keystrokes.to_owned(),
+            });
+        }
 
         Ok(Self {
-            keystrokes,
+            keystrokes: parsed_keystrokes,
             action,
             context_predicate,
             meta: None,
@@ -164,3 +169,64 @@ impl std::fmt::Debug for KeyBinding {
 /// associated with the binding, such as the source of the binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyBindingMetaIndex(pub u32);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NoAction, TestAppContext};
+
+    #[crate::test]
+    fn load_rejects_empty_and_whitespace_keystrokes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for source in ["", "   ", "\t\n"] {
+                let err = match KeyBinding::load(source, Box::new(NoAction), None, false, None, cx)
+                {
+                    Ok(binding) => panic!("{source:?} loaded as {binding:?}"),
+                    Err(err) => err,
+                };
+                assert_eq!(err.keystroke, source);
+            }
+        });
+    }
+
+    #[crate::test]
+    fn load_preserves_valid_keystroke_sequences(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let single =
+                KeyBinding::load("ctrl-a", Box::new(NoAction), None, false, None, cx).unwrap();
+            assert_eq!(single.keystrokes().len(), 1);
+            assert_eq!(
+                single.match_keystrokes(&[Keystroke::parse("ctrl-a").unwrap()]),
+                Some(false)
+            );
+
+            let chord = KeyBinding::load(
+                "  ctrl-k   ctrl-b  ",
+                Box::new(NoAction),
+                None,
+                false,
+                None,
+                cx,
+            )
+            .unwrap();
+            assert_eq!(chord.keystrokes().len(), 2);
+            assert_eq!(
+                chord.match_keystrokes(&[Keystroke::parse("ctrl-k").unwrap()]),
+                Some(true)
+            );
+            assert_eq!(
+                chord.match_keystrokes(&[
+                    Keystroke::parse("ctrl-k").unwrap(),
+                    Keystroke::parse("ctrl-b").unwrap(),
+                ]),
+                Some(false)
+            );
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn new_panics_on_empty_keystrokes() {
+        let _ = KeyBinding::new("   ", NoAction, None);
+    }
+}

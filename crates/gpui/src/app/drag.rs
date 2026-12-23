@@ -294,14 +294,23 @@ impl App {
     }
 
     pub(crate) fn exit_platform_file_drag(&mut self, window_id: WindowId) {
-        let Some(drag) = self.drag.active.take() else {
-            return;
-        };
-        if let Some(platform_drag) = self.drag.platform.as_mut().filter(|drag| {
-            drag.source_window == window_id
-                && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
-        }) {
-            platform_drag.state = PlatformDragState::Suspended(drag.item);
+        match self.drag.active.as_ref().map(|drag| drag.owner) {
+            Some(DragOwner::ExternalTarget(target)) if target == window_id => {
+                self.drag.active = None;
+            }
+            Some(DragOwner::PlatformSession) => {
+                if let Some(platform_drag) = &mut self.drag.platform
+                    && platform_drag.source_window == window_id
+                    && matches!(
+                        platform_drag.state,
+                        PlatformDragState::RestoredInSourceWindow
+                    )
+                    && let Some(drag) = self.drag.active.take()
+                {
+                    platform_drag.state = PlatformDragState::Suspended(drag.item);
+                }
+            }
+            _ => {}
         }
     }
 

@@ -588,8 +588,9 @@ mod tests {
 
     use crate::{
         Animation, Context, Div, ImageFrame, InteractiveElement, Pixels, Render, RenderImage,
-        ScrollStrategy, SpringAnimation, SpringConfig, TestAppContext, UniformListScrollHandle,
-        VisualTestContext, WindowHandle, div, img, prelude::*, px, size, uniform_list,
+        ScrollDelta, ScrollEvent, ScrollStrategy, SpringAnimation, SpringConfig, TestAppContext,
+        UniformListScrollHandle, VisualTestContext, WindowHandle, div, img, point, prelude::*, px,
+        size, uniform_list,
     };
 
     use super::*;
@@ -1149,6 +1150,48 @@ mod tests {
         for (first_row, animates) in [(0, true), (50, false), (0, true)] {
             scroll_handle.scroll_to_item_strict(first_row, ScrollStrategy::Top);
             view.update(cx, |_, cx| cx.notify());
+            assert_eq!(keeps_rendering(&renders, cx), animates);
+        }
+    }
+
+    #[gpui::test]
+    fn an_animated_image_does_not_redraw_the_window_while_scrolled_out_of_view(
+        cx: &mut TestAppContext,
+    ) {
+        struct View {
+            image: Arc<RenderImage>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .id("scroll")
+                    .h(px(100.))
+                    .overflow_y_scroll()
+                    .child(div().h(px(200.)))
+                    .child(img(self.image.clone()).id("image"))
+                    .child(div().h(px(200.)))
+            }
+        }
+
+        let frames = [0, 1].map(|shade| {
+            ImageFrame::from_bgra(1, 1, vec![shade, 0, 0, 255], Duration::from_millis(50)).unwrap()
+        });
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| View {
+            image: Arc::new(RenderImage::from_frames(frames)),
+            renders: renders.clone(),
+        });
+        cx.update(|window, _| window.activate_window());
+
+        for (scroll_by, animates) in [(0., false), (-150., true), (150., false)] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(scroll_by))),
+                ..Default::default()
+            });
             assert_eq!(keeps_rendering(&renders, cx), animates);
         }
     }

@@ -37,6 +37,15 @@ use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+fn wheel_modifiers(wparam: WPARAM) -> Modifiers {
+    let keys = MODIFIERKEYS_FLAGS(u32::from(wparam.loword()));
+    Modifiers {
+        shift: keys.contains(MK_SHIFT),
+        control: keys.contains(MK_CONTROL),
+        ..current_modifiers()
+    }
+}
+
 fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     let ch = wparam.0;
     if ch == VK_SPACE.0 as usize {
@@ -134,7 +143,7 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
-            WM_CHAR => self.handle_char_msg(wparam),
+            WM_CHAR => self.handle_char_msg(wparam, lparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
             WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
@@ -178,10 +187,10 @@ impl WindowsWindowInner {
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
-            minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
-                + boarder_offset.width_offset.get();
-            minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
-                + boarder_offset.height_offset.get();
+            // Rounded like the size a window is created and resized with.
+            let min_size = min_size.to_device_pixels(scale_factor);
+            minmax_info.ptMinTrackSize.x = min_size.width.0 + boarder_offset.width_offset.get();
+            minmax_info.ptMinTrackSize.y = min_size.height.0 + boarder_offset.height_offset.get();
         }
         Some(0)
     }
@@ -320,6 +329,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+        let was_hovered = self.state.hovered.get();
         self.start_tracking_mouse(handle, TME_LEAVE);
 
         let x = lparam.signed_loword() as f32;
@@ -343,8 +353,11 @@ impl WindowsWindowInner {
         // Suppress synthetic WM_MOUSEMOVE events that Windows fires when a window
         // repaints under the cursor (e.g. command palette opening). These are not
         // real mouse movements and should not move the editor cursor or clobber
-        // selections. A real move always has a different position OR a button held.
-        if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
+        // selections. After a leave, the first move can return to the same position.
+        if was_hovered
+            && pressed_button.is_none()
+            && new_position == self.state.mouse_position.get()
+        {
             return Some(1);
         }
         self.restore_cursor_after_hide();
@@ -465,8 +478,13 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
-        let input = self.parse_char_message(wparam)?;
+    fn handle_char_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let mut input = self.parse_char_message(wparam)?;
+        // Repeat the decoded character, keeping UTF-16 surrogate pairs together.
+        let repeats = usize::from(lparam.loword());
+        if repeats > 1 {
+            input = input.repeat(repeats);
+        }
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
@@ -586,13 +604,12 @@ impl WindowsWindowInner {
             CaptionButtonPress::Idle
         };
 
-        let click_count = self.state.click_state.current_count.get();
         let logical_position = logical_point(
             position.x as f32,
             position.y as f32,
             self.state.scale_factor.get(),
         );
-        let result = self.dispatch_mouse_up(button, logical_position, click_count);
+        let result = self.dispatch_mouse_up(button, logical_position);
         if !press.is_held() {
             return if result.is_some_and(|result| !result.propagate) {
                 Some(0)
@@ -633,14 +650,13 @@ impl WindowsWindowInner {
         &self,
         button: MouseButton,
         position: Point<Pixels>,
-        click_count: usize,
     ) -> Option<DispatchEventResult> {
         let mut func = self.state.callbacks.input.take()?;
         let result = func(PlatformInput::MouseUp(MouseUpEvent {
             button,
             position,
             modifiers: current_modifiers(),
-            click_count,
+            click_count: self.state.click_state.count(button).get(),
         }));
         self.state.callbacks.input.set(Some(func));
         Some(result)
@@ -658,7 +674,9 @@ impl WindowsWindowInner {
             XBUTTON2 => NavigationDirection::Forward,
             _ => return Some(1),
         };
-        handler(self, handle, MouseButton::Navigate(nav_dir), lparam)
+        // Unlike the other mouse buttons, WM_XBUTTONDOWN and WM_XBUTTONUP
+        // require TRUE when the window processes the message.
+        handler(self, handle, MouseButton::Navigate(nav_dir), lparam).map(|_| 1)
     }
 
     fn handle_mouse_wheel_msg(
@@ -667,7 +685,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let modifiers = current_modifiers();
+        let modifiers = wheel_modifiers(wparam);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -734,7 +752,7 @@ impl WindowsWindowInner {
                 x: wheel_distance,
                 y: 0.0,
             }),
-            modifiers: current_modifiers(),
+            modifiers: wheel_modifiers(wparam),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
         });
@@ -1355,11 +1373,7 @@ impl WindowsWindowInner {
                 return;
             };
             // An off-window release can still click a captured hitbox (gpui#615).
-            window.dispatch_mouse_up(
-                MouseButton::Left,
-                point(px(-1.), px(-1.)),
-                window.state.click_state.current_count.get(),
-            );
+            window.dispatch_mouse_up(MouseButton::Left, point(px(-1.), px(-1.)));
             window.handle_mouse_leave_msg(handle);
         });
         self.state.pending_caption_cancel.set(Some(cancel));
@@ -1463,9 +1477,8 @@ impl WindowsWindowInner {
                 position.y as f32,
                 self.state.scale_factor.get(),
             );
-            let click_count = self.state.click_state.current_count.get();
             if self
-                .dispatch_mouse_up(button, position, click_count)
+                .dispatch_mouse_up(button, position)
                 .is_none_or(|result| result.propagate && !result.default_prevented)
             {
                 self.request_window_menu(lparam);

@@ -168,7 +168,7 @@ bitflags::bitflags! {
     /// The properties of a display that a [`DisplayEvent::Changed`] reports.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct DisplayChanges: u8 {
-        /// [`PlatformDisplay::bounds`] changed.
+        /// [`PlatformDisplay::bounds`] or [`PlatformDisplay::visible_bounds`] changed.
         const BOUNDS = 1 << 0;
         /// [`PlatformDisplay::refresh_interval`] changed.
         const REFRESH_INTERVAL = 1 << 1;

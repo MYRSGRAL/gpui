@@ -132,6 +132,12 @@ impl WindowsDisplay {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_visible_bounds(mut self, bounds: Bounds<Pixels>) -> Self {
+        self.visible_bounds = bounds;
+        self
+    }
+
     pub(crate) fn physical_bounds(&self) -> Bounds<DevicePixels> {
         self.physical_bounds
     }

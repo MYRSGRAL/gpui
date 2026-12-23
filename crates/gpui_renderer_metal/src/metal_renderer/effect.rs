@@ -534,7 +534,7 @@ impl Effects {
         textures: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<()> {
-        self.prepare_steps(device, command_buffer, frame, textures, steps, false)
+        self.prepare_steps(device, command_buffer, frame, textures, steps, None)
     }
 
     /// [`Self::prepare`], for the steps of an effect or of an [`EffectImage`].
@@ -545,9 +545,9 @@ impl Effects {
         frame: &ProtocolObject<dyn MTLTexture>,
         textures: &[EffectTexture],
         steps: &[EffectStep],
-        in_image: bool,
+        image_format: Option<EffectFormat>,
     ) -> Result<()> {
-        validate(textures, steps, in_image)?;
+        validate(textures, steps, image_format)?;
         if self.sampler.is_none() {
             let descriptor = MTLSamplerDescriptor::new();
             descriptor.setMinFilter(MTLSamplerMinMagFilter::Linear);
@@ -570,7 +570,7 @@ impl Effects {
                     target,
                     ..
                 } => {
-                    // An image's format isn't known here. Its pipelines are built when it is written.
+                    // Image pipelines are built when the image is written.
                     let format = match target {
                         EffectTarget::Frame => Some(frame.pixelFormat()),
                         EffectTarget::Texture { index, .. } => textures
@@ -666,7 +666,14 @@ impl Effects {
                     )),
                     "steps can only write an effect image with one mip level"
                 );
-                self.prepare_steps(device, command_buffer, frame, textures, steps, true)?;
+                self.prepare_steps(
+                    device,
+                    command_buffer,
+                    frame,
+                    textures,
+                    steps,
+                    Some(description.format),
+                )?;
                 let texture = new_effect_texture(device, description)?;
                 // Textures that the effect being prepared already holds stay taken.
                 let taken: Vec<_> = self.pool.iter().map(|pooled| pooled.in_use).collect();
@@ -1329,14 +1336,18 @@ fn validate_texture(texture: &EffectTexture) -> Result<()> {
 }
 
 /// Rejects what Metal would abort the process for, such as a missing mip level.
-fn validate(textures: &[EffectTexture], steps: &[EffectStep], in_image: bool) -> Result<()> {
+fn validate(
+    textures: &[EffectTexture],
+    steps: &[EffectStep],
+    image_format: Option<EffectFormat>,
+) -> Result<()> {
     for texture in textures {
         validate_texture(texture)?;
     }
     let level = |index: usize, mip: u32| {
         let texture = textures.get(index).context("no such effect texture")?;
         anyhow::ensure!(mip < texture.mip_levels, "no such mip level");
-        anyhow::Ok(())
+        anyhow::Ok(texture.format)
     };
     for step in steps {
         let bindings = step.bindings();
@@ -1347,8 +1358,12 @@ fn validate(textures: &[EffectTexture], steps: &[EffectStep], in_image: bool) ->
                 "a sampler can't be bound at {slot}"
             );
             match binding {
-                EffectBinding::Texture(index) => level(*index, 0)?,
-                EffectBinding::TextureMip(index, mip) => level(*index, *mip)?,
+                EffectBinding::Texture(index) => {
+                    level(*index, 0)?;
+                }
+                EffectBinding::TextureMip(index, mip) => {
+                    level(*index, *mip)?;
+                }
                 EffectBinding::Uniform(values) | EffectBinding::Storage(values) => {
                     anyhow::ensure!(!values.is_empty(), "an empty buffer can't be bound")
                 }
@@ -1358,13 +1373,17 @@ fn validate(textures: &[EffectTexture], steps: &[EffectStep], in_image: bool) ->
                 | EffectBinding::Target => {}
             }
         }
-        match step.target() {
-            EffectTarget::Texture { index, mip } => level(index, mip)?,
+        let format = match step.target() {
+            EffectTarget::Texture { index, mip } => Some(level(index, mip)?),
             EffectTarget::Image => {
-                anyhow::ensure!(in_image, "only an effect image's steps can write an image")
+                Some(image_format.context("only an effect image's steps can write an image")?)
             }
-            EffectTarget::Frame => {}
-        }
+            EffectTarget::Frame => None,
+        };
+        anyhow::ensure!(
+            format != Some(EffectFormat::R8Unorm),
+            "an R8Unorm texture can't be written by a step"
+        );
         match step {
             EffectStep::Compute {
                 target, workgroups, ..
@@ -1449,10 +1468,10 @@ fn new_effect_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     description: &EffectTexture,
 ) -> Result<Texture> {
-    let usage = MTLTextureUsage::ShaderRead
-        | MTLTextureUsage::ShaderWrite
-        | MTLTextureUsage::RenderTarget
-        | MTLTextureUsage::PixelFormatView;
+    let mut usage = MTLTextureUsage::ShaderRead | MTLTextureUsage::PixelFormatView;
+    if description.format != EffectFormat::R8Unorm {
+        usage |= MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget;
+    }
     new_texture(
         device,
         description.size.map(|side| side as usize),
@@ -1721,6 +1740,73 @@ mod tests {
             encode(&mut encoder, 32)?;
         }
         assert_eq!(encoder.pooled().0, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn r8_unorm_is_read_only() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let texture = EffectTexture {
+            size: SIZE,
+            format: EffectFormat::R8Unorm,
+            mip_levels: 1,
+        };
+        let pixels = Rc::new(EffectImage {
+            texture,
+            contents: EffectContents::Pixels(vec![128; 64 * 64]),
+        });
+        let mut effect = test_effects::channel_rotation(AREA, SIZE);
+        effect.textures[0] = texture;
+        let mut compute = effect.steps.remove(0);
+        if let EffectStep::Compute { bindings, .. } = &mut compute {
+            bindings[0] = EffectBinding::Image(pixels.clone());
+        }
+        let copy = test_effects::image_over(pixels, AREA, SIZE);
+        let commands = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        for mut step in [compute, copy.steps[0].clone()] {
+            let set_target = |step: &mut EffectStep, output| match step {
+                EffectStep::Compute { target, .. } | EffectStep::Draw { target, .. } => {
+                    *target = output
+                }
+            };
+            set_target(&mut step, EffectTarget::Texture { index: 0, mip: 0 });
+            let write = BackdropEffect {
+                bounds: effect.bounds,
+                textures: vec![texture],
+                steps: vec![step.clone()],
+            };
+            let error = encoder
+                .encode(&write, &frame, &commands)
+                .expect_err("R8Unorm texture write");
+            assert!(error.to_string().contains("R8Unorm"), "{error:#}");
+
+            set_target(&mut step, EffectTarget::Image);
+            let image = Rc::new(EffectImage {
+                texture,
+                contents: EffectContents::Steps {
+                    textures: Vec::new(),
+                    steps: vec![step],
+                },
+            });
+            let write = test_effects::image_over(image, AREA, SIZE);
+            let error = encoder
+                .encode(&write, &frame, &commands)
+                .expect_err("R8Unorm image write");
+            assert!(error.to_string().contains("R8Unorm"), "{error:#}");
+        }
+
+        effect.steps.extend(copy.steps);
+        let result = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&effect, &frame, commands)
+        })?;
+        assert_eq!(bgra(&result, 20, 20), [0, 0, 128, 255]);
+        let usage = new_effect_texture(&renderer.device, &texture)?.usage();
+        assert!(!usage.intersects(MTLTextureUsage::ShaderWrite | MTLTextureUsage::RenderTarget));
         Ok(())
     }
 

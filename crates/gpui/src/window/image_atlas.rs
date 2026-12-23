@@ -19,6 +19,9 @@ pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 /// Unused glyphs and SVGs stay in the atlas until at least this many bytes are added.
 pub(super) const MIN_SPRITE_EVICTION_BYTES: usize = 8 * 1024 * 1024;
 
+/// A few short-circuiting searches cost less than marking every paint in a frame.
+const SMALL_DROP_LIMIT: usize = 8;
+
 /// Identifies an image tile in [`WindowImageAtlasCache`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ImageTileKey {
@@ -57,6 +60,7 @@ struct ResidentImageTile {
     bytes: usize,
     last_used_frame: u64,
     drop_requested: bool,
+    pinned_for_reap: bool,
     animation_over_budget: bool,
 }
 
@@ -136,20 +140,28 @@ impl ImageOwners {
             .any(|entry| entry.image.strong_count() == 0)
     }
 
-    fn any_dropped(&mut self) -> bool {
+    fn count_dropped_tiles_until_batch(&mut self) -> usize {
         if self.entries.is_empty() {
-            return false;
+            return 0;
         }
         let generation = RenderImage::drop_generation();
         if self.checked_generation == generation {
-            return false;
+            return 0;
         }
-        if self.has_expired_owner() {
-            // A paint record may still pin the tile. Retry even without another drop.
-            return true;
+        let mut dropped = 0;
+        for owner in &self.entries {
+            if owner.image.strong_count() == 0 {
+                dropped += owner.tiles;
+                if dropped > SMALL_DROP_LIMIT {
+                    break;
+                }
+            }
         }
-        self.checked_generation = generation;
-        false
+        // A paint record may still pin a dropped tile. Retry even without another drop.
+        if dropped == 0 {
+            self.checked_generation = generation;
+        }
+        dropped
     }
 }
 
@@ -204,6 +216,7 @@ impl WindowImageAtlasCache {
             bytes,
             last_used_frame: self.frame_counter,
             drop_requested,
+            pinned_for_reap: false,
             animation_over_budget: frame_count > 1
                 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes,
         });
@@ -365,13 +378,27 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
-        if !self.owners.any_dropped() {
+        let dropped = self.owners.count_dropped_tiles_until_batch();
+        if dropped == 0 {
             return;
         }
-        self.retain_tiles(sprite_atlas, |key, _, owners| {
-            !owners.is_dropped(*key)
-                || rendered_painted.contains(key)
-                || records.contains_painted_image(*key)
+        if dropped <= SMALL_DROP_LIMIT {
+            self.retain_tiles(sprite_atlas, |key, _, owners| {
+                !owners.is_dropped(*key)
+                    || rendered_painted.contains(key)
+                    || records.contains_painted_image(*key)
+            });
+            return;
+        }
+        // A whole grid can lose its last image references in one update.
+        // Mark the tiles once instead of rescanning both lists for each owner.
+        for key in rendered_painted.iter().chain(records.painted_image_keys()) {
+            if let Some(tile) = self.resident_tiles.get_mut(key) {
+                tile.pinned_for_reap = true;
+            }
+        }
+        self.retain_tiles(sprite_atlas, |key, tile, owners| {
+            std::mem::take(&mut tile.pinned_for_reap) || !owners.is_dropped(*key)
         });
     }
 
@@ -452,19 +479,26 @@ fn shrink_to_fit(
     (shrunk, Cow::Owned(output))
 }
 
-/// Multiplies the colors of straight-alpha BGRA `pixels` by their alpha, borrowing opaque images.
+/// Multiplies straight-alpha BGRA colors by their alpha, borrowing unchanged images.
 fn premultiply(pixels: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
-    // Folding over blocks instead of stopping at the first pixel lets the scan vectorize.
-    let is_opaque = pixels
+    const BLOCK_PIXELS: usize = 128;
+    // Keep the opaque scan vectorized. Transparent black is also unchanged, but
+    // a fully transparent pixel with hidden color still needs that color cleared.
+    let Some(first) = pixels
         .as_chunks::<4>()
         .0
-        .chunks(64)
-        .all(|block| block.iter().fold(u8::MAX, |alpha, pixel| alpha & pixel[3]) == u8::MAX);
-    if is_opaque {
+        .chunks(BLOCK_PIXELS)
+        .position(|block| {
+            block.iter().fold(u8::MAX, |alpha, pixel| alpha & pixel[3]) != u8::MAX
+                && block
+                    .iter()
+                    .any(|pixel| pixel[3] != u8::MAX && *pixel != [0; 4])
+        })
+    else {
         return pixels;
-    }
+    };
     let mut pixels = pixels.into_owned();
-    for [color @ .., alpha] in pixels.as_chunks_mut::<4>().0 {
+    for [color @ .., alpha] in &mut pixels.as_chunks_mut::<4>().0[first * BLOCK_PIXELS..] {
         for channel in color {
             *channel = ((u16::from(*channel) * u16::from(*alpha) + 127) / 255) as u8;
         }
@@ -1288,7 +1322,8 @@ mod tests {
                         is_emoji: false,
                         subpixel_rendering: false,
                         dilation: 0,
-                    },
+                    }
+                    .key(),
                     stale,
                 );
             }
@@ -1526,6 +1561,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn svg_with_empty_bounds_paints_nothing(cx: &mut TestAppContext) {
+        struct Collapsed;
+        impl Render for Collapsed {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |_, _, _| (),
+                    |_, _, window, cx| {
+                        for size in [size(px(0.), px(16.)), size(px(16.), px(0.))] {
+                            window
+                                .paint_svg(
+                                    Bounds::new(point(px(0.), px(0.)), size),
+                                    "collapsed".into(),
+                                    Some(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#),
+                                    crate::TransformationMatrix::unit(),
+                                    crate::white(),
+                                    cx,
+                                )
+                                .unwrap();
+                        }
+                    },
+                )
+                .size_full()
+            }
+        }
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            window.replace_root(cx, |_, _| Collapsed);
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.scene.monochrome_sprites.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn monochrome_svg_respects_atlas_limit(cx: &mut TestAppContext) {
         struct Portrait;
         impl Render for Portrait {
@@ -1631,6 +1699,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn image_upload_borrows_opaque_pixels_with_clear_gaps(cx: &mut TestAppContext) {
+        for (last, expected, borrowed) in [
+            ([0; 4], [0; 4], true),
+            ([1, 0, 0, 0], [0; 4], false),
+            ([200, 100, 50, 128], [100, 50, 25, 128], false),
+        ] {
+            let mut pixels = [[10, 20, 30, 255]; 129];
+            pixels[0] = [0; 4];
+            pixels[128] = last;
+            let frame = crate::ImageFrame::from_bgra(
+                129,
+                1,
+                pixels.as_flattened().to_vec(),
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+            let image = Arc::new(RenderImage::from_frames([frame]));
+            let atlas = Rc::new(ImageUploadAtlas::default());
+            let window = cx.add_empty_window();
+            window.update(|window, cx| {
+                window.sprite_atlas = atlas.clone();
+                window.replace_root(cx, |_, _| AtlasTestView {
+                    image: Some(image),
+                    frame_index: Rc::new(Cell::new(0)),
+                    cached_child: None,
+                });
+                window.draw(cx).clear(cx);
+                pixels[128] = expected;
+                assert_eq!(*atlas.last_pixels.borrow(), pixels.as_flattened());
+                assert_eq!(atlas.last_borrowed.get(), borrowed);
+            });
+        }
+    }
+
+    #[gpui::test]
     fn images_are_uploaded_and_drawn_with_premultiplied_alpha(cx: &mut TestAppContext) {
         let pixels = [[200, 100, 50, 128], [255, 255, 255, 0]].concat();
         let frame = crate::ImageFrame::from_bgra(2, 1, pixels, std::time::Duration::ZERO).unwrap();
@@ -1669,6 +1772,7 @@ mod tests {
         reject_next: Cell<bool>,
         uploads: RefCell<Vec<(crate::Size<DevicePixels>, bool)>>,
         last_pixels: RefCell<Vec<u8>>,
+        last_borrowed: Cell<bool>,
     }
 
     impl crate::PlatformAtlas for ImageUploadAtlas {
@@ -1692,6 +1796,7 @@ mod tests {
                 let covered = bytes.chunks_exact(4).any(|pixel| pixel[3] > 0);
                 self.uploads.borrow_mut().push((size, covered));
                 *self.last_pixels.borrow_mut() = bytes.to_vec();
+                self.last_borrowed.set(matches!(bytes, Cow::Borrowed(_)));
                 if size.width.max(size.height) > limit || self.reject_next.take() {
                     return Ok(None);
                 }
@@ -1786,6 +1891,32 @@ mod tests {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
         });
+    }
+
+    #[test]
+    fn dropped_images_survive_only_while_their_tiles_are_painted() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let mut records = super::FrameRecords::default();
+        let keys: Vec<_> = (0..64)
+            .map(|i| atlas.record(&mut cache, &make_test_render_image(1, 1, 1), i))
+            .collect();
+        for &key in &keys[16..48] {
+            records.push_painted_image(key);
+        }
+        cache.reap_dropped_images(&atlas, &keys[..32], &records);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(cache.resident_tiles.contains_key(key), i < 48);
+        }
+        let records = super::FrameRecords::default();
+        cache.reap_dropped_images(&atlas, &keys[32..40], &records);
+        assert_eq!(cache.resident_tiles.len(), 8);
+        for key in &keys[32..40] {
+            assert!(cache.resident_tiles.contains_key(key));
+        }
+        cache.reap_dropped_images(&atlas, &[], &records);
+        assert!(cache.resident_tiles.is_empty());
+        assert!(atlas.keys.borrow().is_empty());
     }
 
     #[test]

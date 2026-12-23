@@ -3,6 +3,7 @@ use std::{
     ffi::{c_uint, c_void},
     hash::{Hash, Hasher},
     mem::ManuallyDrop,
+    ops::Deref,
     ptr, slice,
     sync::{Arc, OnceLock},
 };
@@ -2737,39 +2738,65 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
 };
 
 fn font_face_info(font_face: &IDWriteFontFace3) -> FontFaceInfo {
-    FontFaceInfo::from_tables(|tag| font_table(font_face, tag), COLOR_GLYPH_SUPPORT)
+    FontFaceInfo::from_tables(|tag| FontTable::new(font_face, tag), COLOR_GLYPH_SUPPORT)
 }
 
-/// A copy of the font table with the given tag, if the face has it.
-fn font_table(font_face: &IDWriteFontFace3, tag: [u8; 4]) -> Option<Vec<u8>> {
-    let mut data = std::ptr::null_mut();
-    let mut size = 0;
-    let mut table_context = std::ptr::null_mut();
-    let mut exists = BOOL(0);
-    // SAFETY: the out pointers are valid for the duration of the call.
-    unsafe {
-        font_face.TryGetFontTable(
-            u32::from_le_bytes(tag),
-            &mut data,
-            &mut size,
-            &mut table_context,
-            &mut exists,
-        )
+/// A table of a font face, borrowed from DirectWrite.
+///
+/// DirectWrite maps system fonts into memory, so only the parts of a table that are read get
+/// loaded. The `COLR` table of Segoe UI Emoji takes 7 MB, and its version 0 glyph records 20 KB.
+struct FontTable<'a> {
+    font_face: &'a IDWriteFontFace3,
+    data: *const u8,
+    len: usize,
+    context: *mut c_void,
+}
+
+impl<'a> FontTable<'a> {
+    /// Returns the table with the given tag, if the face has it.
+    fn new(font_face: &'a IDWriteFontFace3, tag: [u8; 4]) -> Option<Self> {
+        let mut data = ptr::null_mut();
+        let mut size = 0;
+        let mut context = ptr::null_mut();
+        let mut exists = BOOL(0);
+        // SAFETY: the out pointers are valid for the duration of the call.
+        unsafe {
+            font_face.TryGetFontTable(
+                u32::from_le_bytes(tag),
+                &mut data,
+                &mut size,
+                &mut context,
+                &mut exists,
+            )
+        }
+        .log_err()?;
+        exists.as_bool().then(|| Self {
+            font_face,
+            data: data.cast(),
+            len: size as usize,
+            context,
+        })
     }
-    .log_err()?;
-    if !exists.as_bool() {
-        return None;
+}
+
+impl Deref for FontTable<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        if self.data.is_null() {
+            return &[];
+        }
+        // SAFETY: DirectWrite keeps the `len` bytes at `data` alive and unchanged until the table
+        // context is released, which happens on drop.
+        unsafe { slice::from_raw_parts(self.data, self.len) }
     }
-    let table = if data.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: DirectWrite keeps the `size` bytes at `data` alive until the table context is
-        // released below.
-        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) }.to_vec()
-    };
-    // SAFETY: `table_context` came from the `TryGetFontTable` call above and is released once.
-    unsafe { font_face.ReleaseFontTable(table_context) };
-    Some(table)
+}
+
+impl Drop for FontTable<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `context` came from `TryGetFontTable` on this face and is released only here.
+        unsafe { self.font_face.ReleaseFontTable(self.context) };
+    }
 }
 
 const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
@@ -2792,7 +2819,7 @@ fn is_line_separator(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DirectWriteTextSystem, get_font_names_from_collection,
+        DirectWriteTextSystem, FontTable, get_font_names_from_collection,
         get_typographic_names_from_collection,
     };
     use std::{borrow::Cow, sync::Arc};
@@ -3677,6 +3704,23 @@ mod tests {
         assert_eq!(super::get_name(names, &simplified_chinese)?, "測試字型");
         let names: IDWriteLocalizedStrings = LocalizedNames(Vec::new()).into();
         assert!(super::get_name(names, &simplified_chinese).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn font_tables_are_borrowed_from_directwrite() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI Emoji".into(),
+            ..Default::default()
+        })?;
+        let state = fonts.state.read();
+        let font_face = &state.fonts[font_id.0].font_face;
+        let first = FontTable::new(font_face, *b"COLR").context("no COLR table")?;
+        let second = FontTable::new(font_face, *b"COLR").context("no COLR table")?;
+        assert!(!first.is_empty());
+        assert_eq!(first.as_ptr_range(), second.as_ptr_range());
+        assert!(FontTable::new(font_face, *b"none").is_none());
         Ok(())
     }
 

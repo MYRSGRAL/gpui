@@ -621,6 +621,8 @@ enum TaskState<T> {
 enum RendezvousState<T> {
     /// No task delivered yet; holds the consumer's waker if it polled.
     Pending(Option<Waker>),
+    /// The producer dropped the sender without delivering a task.
+    Closed,
     /// The producer delivered before the consumer consumed the task.
     Delivered(Task<T>),
     /// The consumer was dropped before delivery; delivery cancels the task.
@@ -636,10 +638,14 @@ pub(crate) struct RendezvousReceiver<T> {
 }
 
 impl<T> RendezvousReceiver<T> {
-    fn poll_take(&self, cx: &mut Context) -> Poll<Task<T>> {
+    fn poll_take(&self, cx: &mut Context) -> Poll<Option<Task<T>>> {
         let mut state = self.shared.lock();
         match std::mem::replace(&mut *state, RendezvousState::Taken) {
-            RendezvousState::Delivered(task) => Poll::Ready(task),
+            RendezvousState::Delivered(task) => Poll::Ready(Some(task)),
+            RendezvousState::Closed => {
+                *state = RendezvousState::Closed;
+                Poll::Ready(None)
+            }
             RendezvousState::Pending(_) => {
                 *state = RendezvousState::Pending(Some(cx.waker().clone()));
                 Poll::Pending
@@ -652,6 +658,7 @@ impl<T> RendezvousReceiver<T> {
 
     fn is_ready(&self) -> bool {
         match &*self.shared.lock() {
+            RendezvousState::Closed => true,
             RendezvousState::Delivered(task) => task.is_ready(),
             RendezvousState::Pending(_)
             | RendezvousState::Cancelled
@@ -668,8 +675,8 @@ impl<T> RendezvousReceiver<T> {
                 drop(state);
                 task.detach();
             }
-            // The producer applies the detached disposition on delivery.
-            RendezvousState::Pending(_) => {}
+            // Only a pending producer can still deliver a task to detach.
+            RendezvousState::Pending(_) | RendezvousState::Closed => {}
             RendezvousState::Cancelled | RendezvousState::Detached | RendezvousState::Taken => {
                 unreachable!("a rendezvous task was detached after its receiver was consumed")
             }
@@ -687,10 +694,13 @@ impl<T> Drop for RendezvousReceiver<T> {
                 drop(state);
                 drop(delivered);
             }
-            // `Taken`, `Detached`, and `Cancelled` record dispositions that
+            // These states record dispositions that
             // this drop must not overwrite: the receiver is also dropped as a
             // normal side effect of taking or detaching.
-            RendezvousState::Cancelled | RendezvousState::Detached | RendezvousState::Taken => {}
+            RendezvousState::Closed
+            | RendezvousState::Cancelled
+            | RendezvousState::Detached
+            | RendezvousState::Taken => {}
         }
     }
 }
@@ -725,8 +735,22 @@ impl<T> RendezvousSender<T> {
                 drop(state);
                 task.detach();
             }
-            RendezvousState::Delivered(_) | RendezvousState::Taken => {
+            RendezvousState::Closed | RendezvousState::Delivered(_) | RendezvousState::Taken => {
                 unreachable!("a rendezvous task was delivered twice")
+            }
+        }
+    }
+}
+
+impl<T> Drop for RendezvousSender<T> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        if let RendezvousState::Pending(waker) = &mut *state {
+            let waker = waker.take();
+            *state = RendezvousState::Closed;
+            drop(state);
+            if let Some(waker) = waker {
+                waker.wake();
             }
         }
     }
@@ -879,7 +903,8 @@ impl<T: 'static> Future for FallibleTask<T> {
                     };
                 }
                 FallibleTaskState::Rendezvous(receiver) => match receiver.poll_take(cx) {
-                    Poll::Ready(task) => {
+                    Poll::Ready(None) => return Poll::Ready(None),
+                    Poll::Ready(Some(task)) => {
                         this.0 = task.fallible().0;
                         continue;
                     }
@@ -927,7 +952,7 @@ impl<T: 'static> Future for Task<T> {
                 }
                 TaskState::Rendezvous(receiver) => match receiver.poll_take(cx) {
                     Poll::Ready(task) => {
-                        this.0 = task.0;
+                        this.0 = task.expect("Task polled after completion").0;
                         continue;
                     }
                     Poll::Pending => return Poll::Pending,

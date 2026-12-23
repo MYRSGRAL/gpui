@@ -351,11 +351,7 @@ pub(crate) unsafe fn platform_input_from_native(
 pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
     let first_char = unsafe {
         let characters: *mut AnyObject = msg_send![native_event, charactersIgnoringModifiers];
-        characters
-            .to_str()
-            .chars()
-            .next()
-            .map(|ch| u32::from(ch as u16))
+        characters.to_str().chars().next().map(u32::from)
     };
     let mut key_char = None;
     let modifiers = native_event.modifierFlags();
@@ -711,6 +707,7 @@ mod tests {
     #[test]
     fn key_char_follows_caps_lock() {
         use NSEventModifierFlags as Flags;
+        let expected_key = parse_keystroke(&key_event(0, Flags::empty(), "a", "a")).key;
         for (flags, mods) in [
             (Flags::empty(), NO_MOD),
             (Flags::Shift, SHIFT_MOD),
@@ -733,12 +730,24 @@ mod tests {
 
         let keystroke = parse_keystroke(&key_event(0, NSEventModifierFlags::CapsLock, "A", "a"));
 
-        assert_eq!(keystroke.key, "a");
+        assert_eq!(keystroke.key, expected_key);
         // Key code 0 is the A key on the runner's layout.
         assert_eq!(
             keystroke.key_char,
             Some(chars_for_modified_key(0, SHIFT_MOD))
         );
+
+        let expected = chars_for_modified_key(0, NO_MOD);
+        for character in ["\u{1000D}", "\u{10020}"] {
+            let stroke = parse_keystroke(&key_event(0, Flags::empty(), character, character));
+            assert_eq!(stroke.key, expected_key);
+            assert_eq!(stroke.key_char, Some(expected.clone()));
+        }
+
+        let stroke = parse_keystroke(&key_event(0, Flags::Function, "\u{1F700}", "\u{1F700}"));
+        assert_eq!(stroke.key, expected_key);
+        assert_eq!(stroke.key_char, None);
+        assert!(stroke.modifiers.function);
     }
 
     #[test]

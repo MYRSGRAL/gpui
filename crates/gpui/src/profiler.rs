@@ -531,13 +531,15 @@ impl std::fmt::Display for TaskStatistics {
     }
 }
 
+const MIN_TRACKED_DURATION: Duration = Duration::from_micros(100);
+
 impl Default for TaskStatistics {
     fn default() -> Self {
         Self {
             // Do not track polls that are not problematic
             // this keeps more calls on the fast path
-            poll_time_to_beat: Duration::from_micros(100),
-            runtime_to_beat: Duration::from_micros(100),
+            poll_time_to_beat: MIN_TRACKED_DURATION,
+            runtime_to_beat: MIN_TRACKED_DURATION,
             longest_poll_times: [TaskTiming::placeholder(); 5],
             longest_runtimes: [TaskTiming::placeholder(); 5],
         }
@@ -571,7 +573,8 @@ impl TaskStatistics {
                 .iter()
                 .map(|task| task.poll_duration())
                 .min()
-                .expect("never empty");
+                .expect("never empty")
+                .max(MIN_TRACKED_DURATION);
         }
     }
 
@@ -592,7 +595,8 @@ impl TaskStatistics {
                 .iter()
                 .map(|task| task.since_spawn())
                 .min()
-                .expect("never empty");
+                .expect("never empty")
+                .max(MIN_TRACKED_DURATION);
         }
     }
 }
@@ -1845,6 +1849,35 @@ impl FrameTimingCollector {
 #[cfg(test)]
 mod statistics_tests {
     use super::*;
+
+    #[test]
+    fn short_tasks_stay_out_of_partially_filled_rankings() {
+        let task = TaskTiming::placeholder();
+        let timing = |micros| TaskTiming {
+            end: YieldTime(task.start + Duration::from_micros(micros)),
+            ..task
+        };
+        let mut stats = TaskStatistics::default();
+        stats.record(timing(200), TaskKind::Cooperative);
+        let thresholds = (stats.poll_time_to_beat, stats.runtime_to_beat);
+        stats.record(timing(99), TaskKind::Cooperative);
+        let count = |tasks: [TaskTiming; 5]| tasks.iter().filter(|t| t.end.0 > t.start).count();
+        let floor = Duration::from_micros(100);
+        assert_eq!(
+            (
+                thresholds,
+                count(stats.longest_poll_times),
+                count(stats.longest_runtimes)
+            ),
+            ((floor, floor), 1, 1)
+        );
+
+        for micros in [400, 150, 500, 300] {
+            stats.record(timing(micros), TaskKind::Cooperative);
+        }
+        assert_eq!(stats.poll_time_to_beat, Duration::from_micros(150));
+        assert_eq!(stats.runtime_to_beat, Duration::from_micros(150));
+    }
 
     #[test]
     fn longest_poll_times_are_ranked_by_poll_duration() {

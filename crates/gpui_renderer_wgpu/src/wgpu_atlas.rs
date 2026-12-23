@@ -29,9 +29,16 @@ const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 const MAX_UPLOAD_BAND_BYTES: usize = 4 * 1024 * 1024;
-// A fixed pitch lets neighbouring glyphs append to each row without moving earlier pixels.
-const MASK_STRIP_PITCH: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+const ROW_BYTES_ALIGNMENT: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+const OPEN_SHELF_SLOTS: usize = 16;
+// A fixed row pitch per shelf slot lets neighbouring tiles append without moving earlier pixels.
+const MAX_SHELF_STRIP_PITCH: usize = 8 * ROW_BYTES_ALIGNMENT;
+const MAX_SHELF_STRIP_HEIGHT: i32 = 128;
+const MAX_SHELF_STAGING_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_UPLOAD_BYTES: usize = 256 * 1024;
+const MIN_STAGING_SHRINK_CAPACITY_BYTES: usize = 16 * 1024;
+const STAGING_SHRINK_DIVISOR: usize = 4;
+const STAGING_SHRINK_FRAMES: u32 = 64;
 /// wgpu keeps the staging memory and destination textures of queued writes until the
 /// next submit, and no frame is submitted while a window is hidden, so the atlas submits
 /// past this much.
@@ -96,8 +103,8 @@ struct WgpuAtlasTextures {
     max_texture_size: u32,
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
-    image_strip: UploadStrip<[u8; 4]>,
-    mask_strip: UploadStrip<u8>,
+    image_strip: ImageUploadStrip,
+    shelf_strips: ShelfUploadStaging,
     pending_upload_bytes: usize,
     pending_upload_padding_bytes: usize,
     /// Textures released while writes were queued, which may still be allocated.
@@ -135,8 +142,8 @@ impl WgpuAtlas {
             max_texture_size,
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
-            image_strip: UploadStrip::default(),
-            mask_strip: UploadStrip::default(),
+            image_strip: ImageUploadStrip::default(),
+            shelf_strips: ShelfUploadStaging::default(),
             pending_upload_bytes: 0,
             pending_upload_padding_bytes: 0,
             released_texture_bytes: 0,
@@ -172,6 +179,7 @@ impl WgpuAtlas {
         let textures = &mut self.state.borrow_mut().backend;
         textures.flush_strips();
         textures.reset_queued_bytes();
+        textures.shrink_staging_buffers();
         textures.changes = AtlasChanges::default();
     }
 
@@ -329,6 +337,7 @@ impl WgpuAtlas {
             textures.changes = AtlasChanges::Everything;
             textures.storage = WgpuAtlasStorage::default();
             textures.reset_queued_bytes();
+            textures.reset_staging_retention();
             textures.live_packed_bytes = 0;
             textures.live_dedicated_bytes = 0;
             textures.live_image_bytes = 0;
@@ -346,6 +355,7 @@ impl WgpuAtlas {
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.reset_queued_bytes();
+            textures.reset_staging_retention();
             textures.live_packed_bytes = 0;
             textures.live_dedicated_bytes = 0;
             textures.live_image_bytes = 0;
@@ -464,7 +474,7 @@ impl AtlasBackend for WgpuAtlasTextures {
             "atlas tile needs {required} bytes, got {}",
             bytes.len()
         );
-        let tile = self
+        let (tile, shelf_height) = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
         let pixels = &bytes[..required];
@@ -473,10 +483,16 @@ impl AtlasBackend for WgpuAtlasTextures {
             || self.color_texture_format != wgpu::TextureFormat::Rgba8Unorm
             || kind == AtlasTextureKind::Monochrome
         {
-            self.upload_texture(tile.texture_id, tile.bounds, pixels, &mut rgba);
+            self.upload_texture(
+                tile.texture_id,
+                tile.bounds,
+                shelf_height,
+                pixels,
+                &mut rgba,
+            );
         } else {
             for (bounds, band) in upload_bands(tile.bounds, bytes_per_pixel, pixels) {
-                self.upload_texture(tile.texture_id, bounds, band, &mut rgba);
+                self.upload_texture(tile.texture_id, bounds, bounds.size.height, band, &mut rgba);
             }
         }
         Ok(tile)
@@ -492,18 +508,22 @@ impl AtlasBackend for WgpuAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
-                if let Some(bounds) = self
-                    .image_strip
-                    .discard(id)
-                    .or_else(|| self.mask_strip.discard(id))
-                {
-                    self.pending_upload_bytes -= bounds.size.width.0 as usize
-                        * bounds.size.height.0 as usize
-                        * texture.bytes_per_pixel() as usize;
+                if let Some(bounds) = self.image_strip.discard(id) {
+                    let image_bytes = (bounds.size.width.0 as usize)
+                        .saturating_mul(bounds.size.height.0 as usize)
+                        .saturating_mul(texture.bytes_per_pixel() as usize);
+                    self.pending_upload_bytes =
+                        self.pending_upload_bytes.saturating_sub(image_bytes);
                     self.pending_upload_padding_bytes = self
                         .pending_upload_padding_bytes
                         .saturating_sub(texture.upload_padding_bytes(bounds.size));
                 }
+                let (discarded_bytes, discarded_padding) = self.shelf_strips.discard(id);
+                self.pending_upload_bytes =
+                    self.pending_upload_bytes.saturating_sub(discarded_bytes);
+                self.pending_upload_padding_bytes = self
+                    .pending_upload_padding_bytes
+                    .saturating_sub(discarded_padding);
                 if texture.dedicated {
                     self.live_dedicated_bytes =
                         self.live_dedicated_bytes.saturating_sub(texture.byte_size);
@@ -548,7 +568,7 @@ impl WgpuAtlasTextures {
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
         is_image: bool,
-    ) -> Option<AtlasTile> {
+    ) -> Option<(AtlasTile, DevicePixels)> {
         let max_texture_size = self.max_texture_size as i32;
         if size.width.0 <= 0
             || size.height.0 <= 0
@@ -561,13 +581,13 @@ impl WgpuAtlasTextures {
         if !dedicated {
             let textures = &mut self.storage[texture_kind];
 
-            if let Some(tile) = textures
+            if let Some(allocated) = textures
                 .iter_mut()
                 .rev()
                 .filter(|texture| !texture.dedicated && texture.is_image == is_image)
                 .find_map(|texture| texture.allocate(size))
             {
-                return Some(tile);
+                return Some(allocated);
             }
         }
 
@@ -651,6 +671,14 @@ impl WgpuAtlasTextures {
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel);
 
+        let usage = if cfg!(test) {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
+
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("atlas"),
             size: wgpu::Extent3d {
@@ -662,7 +690,7 @@ impl WgpuAtlasTextures {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -733,23 +761,23 @@ impl WgpuAtlasTextures {
         &mut self,
         id: AtlasTextureId,
         bounds: Bounds<DevicePixels>,
+        shelf_height: DevicePixels,
         bytes: &[u8],
         rgba: &mut Vec<[u8; 4]>,
     ) {
         let Some(texture) = self.storage.get(id) else {
             return;
         };
-        let mut padding_bytes = texture.upload_padding_bytes(bounds.size);
+        let padding_bytes = texture.upload_padding_bytes(bounds.size);
         let format = texture.format;
         let pixel_bytes = texture.bytes_per_pixel() as usize;
+        let texture_width = texture.texture.width() as usize;
+        let dedicated = texture.dedicated;
+        let is_image = texture.is_image;
         let row_bytes = bounds.size.width.0 as usize * pixel_bytes;
         let height = bounds.size.height.0 as usize;
-        let can_batch = !texture.dedicated && bytes.len() == row_bytes * height;
-        if can_batch
-            && texture.is_image
-            && pixel_bytes == 4
-            && bytes.len() <= MAX_IMAGE_UPLOAD_BYTES / 2
-        {
+        let can_batch = !dedicated && bytes.len() == row_bytes * height;
+        if can_batch && is_image && pixel_bytes == 4 && bytes.len() <= MAX_IMAGE_UPLOAD_BYTES / 2 {
             let strip = &mut self.image_strip;
             if let Some((target, region)) = &mut strip.region
                 && *target == id
@@ -768,52 +796,45 @@ impl WgpuAtlasTextures {
             } else {
                 strip.pixels.extend_from_slice(bytes.as_chunks::<4>().0);
             }
+            strip.record_peak();
+            self.pending_upload_padding_bytes = self
+                .pending_upload_padding_bytes
+                .saturating_add(padding_bytes);
         } else if can_batch
-            && !texture.is_image
-            && row_bytes <= MASK_STRIP_PITCH / 2
-            && format != wgpu::TextureFormat::Rgba8Unorm
+            && !is_image
+            && shelf_height.0 > 0
+            && shelf_height.0 <= MAX_SHELF_STRIP_HEIGHT
+            && bounds.size.height <= shelf_height
+            && row_bytes <= shelf_strip_pitch(texture_width, pixel_bytes) / 2
         {
-            let strip = &mut self.mask_strip;
-            // Glyphs and SVGs occupy horizontal shelves. Join only exact neighbours.
-            let offset = if let Some((target, region)) = &mut strip.region
-                && *target == id
-                && region.top() == bounds.top()
-                && region.size.height == bounds.size.height
-                && region.right() == bounds.left()
-                && region.size.width.0 as usize * pixel_bytes + row_bytes <= MASK_STRIP_PITCH
-            {
-                let offset = region.size.width.0 as usize * pixel_bytes;
-                region.size.width += bounds.size.width;
-                // The new pixels replace padding already counted for this strip.
-                self.pending_upload_padding_bytes -= bytes.len();
-                padding_bytes = 0;
-                offset
-            } else {
-                strip.flush(&self.storage, &self.queue);
-                strip.region = Some((id, bounds));
-                strip.pixels.resize(height * MASK_STRIP_PITCH, 0);
-                0
-            };
-            for (dst, src) in strip
-                .pixels
-                .chunks_exact_mut(MASK_STRIP_PITCH)
-                .zip(bytes.chunks_exact(row_bytes))
-            {
-                dst[offset..offset + row_bytes].copy_from_slice(src);
-            }
+            let pitch = shelf_strip_pitch(texture_width, pixel_bytes);
+            self.shelf_strips.stage(
+                id,
+                bounds,
+                shelf_height,
+                pixel_bytes,
+                pitch,
+                format,
+                bytes,
+                &self.storage,
+                &self.queue,
+                &mut self.pending_upload_padding_bytes,
+            );
         } else {
             self.image_strip
                 .flush_if_target(id, &self.storage, &self.queue);
-            self.mask_strip
+            self.shelf_strips
                 .flush_if_target(id, &self.storage, &self.queue);
             let data = swizzle_upload_data(bytes, format, rgba);
-            texture.write_texture(&self.queue, bounds, data, row_bytes);
+            if let Some(texture) = self.storage.get(id) {
+                texture.write_texture(&self.queue, bounds, data, row_bytes);
+            }
+            self.pending_upload_padding_bytes = self
+                .pending_upload_padding_bytes
+                .saturating_add(padding_bytes);
         }
         self.changes.add(id, bounds);
         self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(bytes.len());
-        self.pending_upload_padding_bytes = self
-            .pending_upload_padding_bytes
-            .saturating_add(padding_bytes);
         if self.upload_limit_reached() {
             *rgba = Vec::new();
             self.submit_uploads();
@@ -822,7 +843,7 @@ impl WgpuAtlasTextures {
 
     fn flush_strips(&mut self) {
         self.image_strip.flush(&self.storage, &self.queue);
-        self.mask_strip.flush(&self.storage, &self.queue);
+        self.shelf_strips.flush_all(&self.storage, &self.queue);
     }
 
     fn upload_limit_reached(&self) -> bool {
@@ -840,22 +861,132 @@ impl WgpuAtlasTextures {
 
     fn reset_queued_bytes(&mut self) {
         self.image_strip.clear();
-        self.mask_strip.clear();
+        self.shelf_strips.clear();
         self.pending_upload_bytes = 0;
         self.pending_upload_padding_bytes = 0;
         self.released_texture_bytes = 0;
     }
+
+    fn shrink_staging_buffers(&mut self) {
+        self.image_strip.finish_frame();
+        self.shelf_strips.finish_frame();
+    }
+
+    fn reset_staging_retention(&mut self) {
+        self.image_strip.reset_retention();
+        self.shelf_strips.reset_retention();
+    }
+}
+
+fn shelf_strip_pitch(texture_width: usize, pixel_bytes: usize) -> usize {
+    texture_width
+        .saturating_mul(pixel_bytes)
+        .next_multiple_of(ROW_BYTES_ALIGNMENT)
+        .clamp(ROW_BYTES_ALIGNMENT, MAX_SHELF_STRIP_PITCH)
+}
+
+fn shelf_staged_padding_bytes(
+    width: DevicePixels,
+    height: DevicePixels,
+    pixel_bytes: usize,
+    uploaded_bytes: usize,
+) -> usize {
+    let row_bytes = (width.0 as usize).saturating_mul(pixel_bytes);
+    let aligned_row = row_bytes.next_multiple_of(ROW_BYTES_ALIGNMENT);
+    let total_staged = aligned_row.saturating_mul(height.0 as usize);
+    total_staged.saturating_sub(uploaded_bytes)
+}
+
+fn write_shelf_tile_rows(
+    slot_bytes: &mut [u8],
+    pitch: usize,
+    offset: usize,
+    row_bytes: usize,
+    bytes: &[u8],
+    format: wgpu::TextureFormat,
+) {
+    if format == wgpu::TextureFormat::Rgba8Unorm {
+        for (dst_row, src_row) in slot_bytes
+            .chunks_exact_mut(pitch)
+            .zip(bytes.chunks_exact(row_bytes))
+        {
+            for (dst_pixel, &[b, g, r, a]) in dst_row[offset..offset + row_bytes]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<4>().0)
+            {
+                *dst_pixel = [r, g, b, a];
+            }
+        }
+    } else {
+        for (dst_row, src_row) in slot_bytes
+            .chunks_exact_mut(pitch)
+            .zip(bytes.chunks_exact(row_bytes))
+        {
+            dst_row[offset..offset + row_bytes].copy_from_slice(src_row);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StagingBufferRetention {
+    low_usage_frames: u32,
+    peak_low_bytes: usize,
+}
+
+impl StagingBufferRetention {
+    fn shrink_target_bytes(
+        &mut self,
+        frame_peak_bytes: usize,
+        capacity_bytes: usize,
+    ) -> Option<usize> {
+        if capacity_bytes > MIN_STAGING_SHRINK_CAPACITY_BYTES
+            && frame_peak_bytes <= capacity_bytes / STAGING_SHRINK_DIVISOR
+        {
+            self.peak_low_bytes = self.peak_low_bytes.max(frame_peak_bytes);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= STAGING_SHRINK_FRAMES {
+                let target = self
+                    .peak_low_bytes
+                    .saturating_mul(2)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .max(MIN_STAGING_SHRINK_CAPACITY_BYTES);
+                self.reset();
+                return (target < capacity_bytes).then_some(target);
+            }
+        } else {
+            self.reset();
+        }
+        None
+    }
+
+    fn reset(&mut self) {
+        self.low_usage_frames = 0;
+        self.peak_low_bytes = 0;
+    }
 }
 
 #[derive(Default)]
-struct UploadStrip<T> {
+struct ImageUploadStrip {
     region: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
-    pixels: Vec<T>,
+    pixels: Vec<[u8; 4]>,
+    frame_peak_bytes: usize,
+    retention: StagingBufferRetention,
 }
 
-impl<T: bytemuck::NoUninit> UploadStrip<T> {
+impl ImageUploadStrip {
     fn bytes(&self) -> &[u8] {
-        bytemuck::cast_slice(&self.pixels)
+        self.pixels.as_flattened()
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.pixels.capacity().saturating_mul(size_of::<[u8; 4]>())
+    }
+
+    fn record_peak(&mut self) {
+        self.frame_peak_bytes = self.frame_peak_bytes.max(self.bytes().len());
     }
 
     fn discard(&mut self, id: AtlasTextureId) -> Option<Bounds<DevicePixels>> {
@@ -889,6 +1020,406 @@ impl<T: bytemuck::NoUninit> UploadStrip<T> {
     fn clear(&mut self) {
         self.region = None;
         self.pixels.clear();
+    }
+
+    fn finish_frame(&mut self) {
+        debug_assert!(self.region.is_none() && self.pixels.is_empty());
+        let frame_peak = std::mem::take(&mut self.frame_peak_bytes);
+        let capacity_bytes = self.capacity_bytes();
+        let release_all = self.retention.peak_low_bytes == 0 && frame_peak == 0;
+        if let Some(target_bytes) = self
+            .retention
+            .shrink_target_bytes(frame_peak, capacity_bytes)
+        {
+            if release_all {
+                self.pixels = Vec::new();
+            } else {
+                self.pixels = Vec::with_capacity(target_bytes / size_of::<[u8; 4]>());
+            }
+        }
+    }
+
+    fn reset_retention(&mut self) {
+        self.frame_peak_bytes = 0;
+        self.retention.reset();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveShelfStrip {
+    texture_id: AtlasTextureId,
+    origin: Point<DevicePixels>,
+    width: DevicePixels,
+    height: DevicePixels,
+    shelf_height: DevicePixels,
+    pixel_bytes: usize,
+    pitch: usize,
+    uploaded_bytes: usize,
+    padding_bytes: usize,
+    last_used_tick: u64,
+}
+
+impl ActiveShelfStrip {
+    fn bounds(&self) -> Bounds<DevicePixels> {
+        Bounds {
+            origin: self.origin,
+            size: Size {
+                width: self.width,
+                height: self.height,
+            },
+        }
+    }
+
+    fn overlaps_shelf_box(
+        &self,
+        texture_id: AtlasTextureId,
+        bounds: Bounds<DevicePixels>,
+        shelf_height: DevicePixels,
+    ) -> bool {
+        self.texture_id == texture_id
+            && self.origin.x < bounds.right()
+            && bounds.left() < self.origin.x + self.width
+            && self.origin.y < bounds.origin.y + shelf_height
+            && bounds.origin.y < self.origin.y + self.shelf_height
+    }
+
+    fn follows_on_same_shelf(
+        &self,
+        texture_id: AtlasTextureId,
+        bounds: Bounds<DevicePixels>,
+        shelf_height: DevicePixels,
+    ) -> bool {
+        self.texture_id == texture_id
+            && self.origin.y == bounds.origin.y
+            && self.shelf_height == shelf_height
+            && self.origin.x + self.width == bounds.origin.x
+    }
+
+    fn can_append(
+        &self,
+        texture_id: AtlasTextureId,
+        bounds: Bounds<DevicePixels>,
+        shelf_height: DevicePixels,
+        row_bytes: usize,
+    ) -> bool {
+        self.follows_on_same_shelf(texture_id, bounds, shelf_height)
+            && (self.width.0 as usize)
+                .saturating_mul(self.pixel_bytes)
+                .saturating_add(row_bytes)
+                <= self.pitch
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ShelfStripSlot {
+    active: Option<ActiveShelfStrip>,
+    buffer_offset: usize,
+    reserved_len: usize,
+}
+
+struct ShelfUploadStaging {
+    slots: [ShelfStripSlot; OPEN_SHELF_SLOTS],
+    bytes: Vec<u8>,
+    used_len: usize,
+    frame_peak_bytes: usize,
+    retention: StagingBufferRetention,
+    tick: u64,
+}
+
+impl Default for ShelfUploadStaging {
+    fn default() -> Self {
+        Self {
+            slots: [ShelfStripSlot::default(); OPEN_SHELF_SLOTS],
+            bytes: Vec::new(),
+            used_len: 0,
+            frame_peak_bytes: 0,
+            retention: StagingBufferRetention::default(),
+            tick: 0,
+        }
+    }
+}
+
+impl ShelfUploadStaging {
+    #[expect(clippy::too_many_arguments)]
+    fn stage(
+        &mut self,
+        id: AtlasTextureId,
+        bounds: Bounds<DevicePixels>,
+        shelf_height: DevicePixels,
+        pixel_bytes: usize,
+        pitch: usize,
+        format: wgpu::TextureFormat,
+        bytes: &[u8],
+        storage: &WgpuAtlasStorage,
+        queue: &wgpu::Queue,
+        pending_upload_padding_bytes: &mut usize,
+    ) {
+        for slot_index in 0..OPEN_SHELF_SLOTS {
+            if self.slots[slot_index]
+                .active
+                .is_some_and(|active| active.overlaps_shelf_box(id, bounds, shelf_height))
+            {
+                self.flush_slot(slot_index, storage, queue);
+            }
+        }
+
+        let row_bytes = (bounds.size.width.0 as usize).saturating_mul(pixel_bytes);
+        let tile_height = bounds.size.height.0 as usize;
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+
+        if let Some(slot_index) = self.slots.iter().position(|slot| {
+            slot.active
+                .is_some_and(|active| active.can_append(id, bounds, shelf_height, row_bytes))
+        }) {
+            let slot = &mut self.slots[slot_index];
+            let mut active = slot.active.expect("matched active shelf slot");
+            let old_padding = active.padding_bytes;
+            let offset = (active.width.0 as usize).saturating_mul(pixel_bytes);
+            let old_height = active.height.0 as usize;
+            let slot_bytes =
+                &mut self.bytes[slot.buffer_offset..slot.buffer_offset + slot.reserved_len];
+
+            if tile_height > old_height {
+                for row_index in old_height..tile_height {
+                    let row_start = row_index * active.pitch;
+                    slot_bytes[row_start..row_start + offset].fill(0);
+                }
+            }
+            write_shelf_tile_rows(slot_bytes, active.pitch, offset, row_bytes, bytes, format);
+            if tile_height < old_height {
+                for row_index in tile_height..old_height {
+                    let row_start = row_index * active.pitch + offset;
+                    slot_bytes[row_start..row_start + row_bytes].fill(0);
+                }
+            }
+
+            active.width += bounds.size.width;
+            if bounds.size.height > active.height {
+                active.height = bounds.size.height;
+            }
+            active.uploaded_bytes = active.uploaded_bytes.saturating_add(bytes.len());
+            active.padding_bytes = shelf_staged_padding_bytes(
+                active.width,
+                active.height,
+                pixel_bytes,
+                active.uploaded_bytes,
+            );
+            active.last_used_tick = tick;
+            slot.active = Some(active);
+
+            *pending_upload_padding_bytes = pending_upload_padding_bytes
+                .saturating_sub(old_padding)
+                .saturating_add(active.padding_bytes);
+            return;
+        }
+
+        let needed_len = (shelf_height.0 as usize).saturating_mul(pitch);
+        let slot_index = if let Some(predecessor_index) = self.slots.iter().position(|slot| {
+            slot.active
+                .is_some_and(|active| active.follows_on_same_shelf(id, bounds, shelf_height))
+        }) {
+            self.flush_slot(predecessor_index, storage, queue);
+            predecessor_index
+        } else {
+            self.acquire_free_slot(needed_len, storage, queue)
+        };
+
+        let slot_index = self.reserve_slot_buffer(slot_index, needed_len, storage, queue);
+        let slot = &mut self.slots[slot_index];
+        let slot_bytes =
+            &mut self.bytes[slot.buffer_offset..slot.buffer_offset + slot.reserved_len];
+        write_shelf_tile_rows(slot_bytes, pitch, 0, row_bytes, bytes, format);
+
+        let padding_bytes = shelf_staged_padding_bytes(
+            bounds.size.width,
+            bounds.size.height,
+            pixel_bytes,
+            bytes.len(),
+        );
+        slot.active = Some(ActiveShelfStrip {
+            texture_id: id,
+            origin: bounds.origin,
+            width: bounds.size.width,
+            height: bounds.size.height,
+            shelf_height,
+            pixel_bytes,
+            pitch,
+            uploaded_bytes: bytes.len(),
+            padding_bytes,
+            last_used_tick: tick,
+        });
+        *pending_upload_padding_bytes = pending_upload_padding_bytes.saturating_add(padding_bytes);
+    }
+
+    fn acquire_free_slot(
+        &mut self,
+        needed_len: usize,
+        storage: &WgpuAtlasStorage,
+        queue: &wgpu::Queue,
+    ) -> usize {
+        if let Some((best_index, _)) = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.active.is_none() && slot.reserved_len >= needed_len)
+            .min_by_key(|(_, slot)| slot.reserved_len)
+        {
+            return best_index;
+        }
+        if let Some(tail_index) = self.slots.iter().position(|slot| {
+            slot.active.is_none()
+                && slot.reserved_len > 0
+                && slot.buffer_offset + slot.reserved_len == self.used_len
+        }) {
+            return tail_index;
+        }
+        if let Some(empty_index) = self
+            .slots
+            .iter()
+            .position(|slot| slot.active.is_none() && slot.reserved_len == 0)
+        {
+            return empty_index;
+        }
+        if let Some(free_index) = self.slots.iter().position(|slot| slot.active.is_none()) {
+            return free_index;
+        }
+        let victim_index = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, slot)| slot.active.map_or(0, |active| active.last_used_tick))
+            .map_or(0, |(index, _)| index);
+        self.flush_slot(victim_index, storage, queue);
+        victim_index
+    }
+
+    fn reserve_slot_buffer(
+        &mut self,
+        mut slot_index: usize,
+        needed_len: usize,
+        storage: &WgpuAtlasStorage,
+        queue: &wgpu::Queue,
+    ) -> usize {
+        if self.slots[slot_index].reserved_len >= needed_len {
+            return slot_index;
+        }
+
+        let is_tail = self.slots[slot_index].reserved_len > 0
+            && self.slots[slot_index].buffer_offset + self.slots[slot_index].reserved_len
+                == self.used_len;
+        if is_tail {
+            let new_used = self.slots[slot_index].buffer_offset + needed_len;
+            if new_used <= MAX_SHELF_STAGING_BYTES || !self.has_active_slots() {
+                if self.bytes.len() < new_used {
+                    self.bytes.resize(new_used, 0);
+                }
+                self.used_len = new_used;
+                self.frame_peak_bytes = self.frame_peak_bytes.max(new_used);
+                self.slots[slot_index].reserved_len = needed_len;
+                return slot_index;
+            }
+        }
+
+        if self.used_len > 0 && self.used_len + needed_len > MAX_SHELF_STAGING_BYTES {
+            self.flush_all(storage, queue);
+            self.clear();
+            slot_index = 0;
+        }
+
+        let offset = self.used_len;
+        let new_used = offset + needed_len;
+        if self.bytes.len() < new_used {
+            self.bytes.resize(new_used, 0);
+        }
+        self.used_len = new_used;
+        self.frame_peak_bytes = self.frame_peak_bytes.max(new_used);
+        self.slots[slot_index].buffer_offset = offset;
+        self.slots[slot_index].reserved_len = needed_len;
+        slot_index
+    }
+
+    fn has_active_slots(&self) -> bool {
+        self.slots.iter().any(|slot| slot.active.is_some())
+    }
+
+    fn discard(&mut self, id: AtlasTextureId) -> (usize, usize) {
+        let mut uploaded = 0usize;
+        let mut padding = 0usize;
+        for slot in &mut self.slots {
+            if let Some(active) = slot.active
+                && active.texture_id == id
+            {
+                uploaded = uploaded.saturating_add(active.uploaded_bytes);
+                padding = padding.saturating_add(active.padding_bytes);
+                slot.active = None;
+            }
+        }
+        (uploaded, padding)
+    }
+
+    fn flush_if_target(
+        &mut self,
+        id: AtlasTextureId,
+        storage: &WgpuAtlasStorage,
+        queue: &wgpu::Queue,
+    ) {
+        for slot_index in 0..OPEN_SHELF_SLOTS {
+            if self.slots[slot_index]
+                .active
+                .is_some_and(|active| active.texture_id == id)
+            {
+                self.flush_slot(slot_index, storage, queue);
+            }
+        }
+    }
+
+    fn flush_all(&mut self, storage: &WgpuAtlasStorage, queue: &wgpu::Queue) {
+        for slot_index in 0..OPEN_SHELF_SLOTS {
+            if self.slots[slot_index].active.is_some() {
+                self.flush_slot(slot_index, storage, queue);
+            }
+        }
+    }
+
+    fn flush_slot(&mut self, slot_index: usize, storage: &WgpuAtlasStorage, queue: &wgpu::Queue) {
+        let Some(active) = self.slots[slot_index].active.take() else {
+            return;
+        };
+        let Some(texture) = storage.get(active.texture_id) else {
+            return;
+        };
+        let height = active.height.0 as usize;
+        let width_bytes = (active.width.0 as usize).saturating_mul(active.pixel_bytes);
+        if height == 0 || width_bytes == 0 {
+            return;
+        }
+        let copy_len = (height - 1) * active.pitch + width_bytes;
+        let start = self.slots[slot_index].buffer_offset;
+        let data = &self.bytes[start..start + copy_len];
+        texture.write_texture(queue, active.bounds(), data, active.pitch);
+    }
+
+    fn clear(&mut self) {
+        self.slots = [ShelfStripSlot::default(); OPEN_SHELF_SLOTS];
+        self.used_len = 0;
+    }
+
+    fn finish_frame(&mut self) {
+        debug_assert!(!self.has_active_slots() && self.used_len == 0);
+        let frame_peak = std::mem::take(&mut self.frame_peak_bytes);
+        let capacity_bytes = self.bytes.capacity();
+        if let Some(target_bytes) = self
+            .retention
+            .shrink_target_bytes(frame_peak, capacity_bytes)
+        {
+            self.bytes = Vec::with_capacity(target_bytes);
+        }
+    }
+
+    fn reset_retention(&mut self) {
+        self.frame_peak_bytes = 0;
+        self.retention.reset();
     }
 }
 
@@ -963,6 +1494,8 @@ impl WgpuAtlasTexture {
         data: &[u8],
         pitch: usize,
     ) {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        tests::record_test_write_texture();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -988,11 +1521,12 @@ impl WgpuAtlasTexture {
         );
     }
 
-    fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
+    fn allocate(&mut self, size: Size<DevicePixels>) -> Option<(AtlasTile, DevicePixels)> {
         if !self.dedicated && self.live_atlas_keys >= MAX_PACKED_TILES_PER_TEXTURE {
             return None;
         }
         let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
+        let shelf_height = DevicePixels(allocation.rectangle.height());
         let tile = AtlasTile {
             texture_id: self.id,
             tile_id: allocation.id.into(),
@@ -1003,7 +1537,7 @@ impl WgpuAtlasTexture {
             },
         };
         self.live_atlas_keys += 1;
-        Some(tile)
+        Some((tile, shelf_height))
     }
 
     fn bytes_per_pixel(&self) -> u8 {
@@ -1366,22 +1900,30 @@ mod tests {
             &[5, 6, 7, 8, 9, 10],
         )?;
 
-        let (id, strip) = textures.mask_strip.region.context("missing mask upload")?;
-        assert_eq!(id, first.texture_id);
-        assert_eq!(strip.origin, first.bounds.origin);
-        assert_eq!(strip.size, size(5));
-        let (top, bottom) = textures.mask_strip.pixels.split_at(MASK_STRIP_PITCH);
+        let slot = textures
+            .shelf_strips
+            .slots
+            .iter()
+            .find(|slot| slot.active.is_some())
+            .context("missing shelf upload")?;
+        let active = slot.active.context("missing active shelf strip")?;
+        assert_eq!(active.texture_id, first.texture_id);
+        assert_eq!(active.origin, first.bounds.origin);
+        assert_eq!(active.bounds().size, size(5));
+        let slot_bytes =
+            &textures.shelf_strips.bytes[slot.buffer_offset..slot.buffer_offset + 2 * active.pitch];
+        let (top, bottom) = slot_bytes.split_at(active.pitch);
         assert_eq!(&top[..5], &[1, 2, 5, 6, 7]);
         assert_eq!(&bottom[..5], &[3, 4, 8, 9, 10]);
         assert_eq!(textures.pending_upload_bytes, 10);
         assert_eq!(
             textures.pending_upload_padding_bytes,
-            2 * MASK_STRIP_PITCH - 10
+            2 * ROW_BYTES_ALIGNMENT - 10
         );
 
         textures.remove(first);
         textures.remove(second);
-        assert!(textures.mask_strip.region.is_none());
+        assert!(!textures.shelf_strips.has_active_slots());
         assert_eq!(textures.pending_upload_bytes, 0);
         assert_eq!(textures.pending_upload_padding_bytes, 0);
         Ok(())
@@ -2235,6 +2777,799 @@ mod tests {
             })?
             .context("reset svg tile")?;
         assert_eq!(atlas.texture_bytes(reset_svg_tile.texture_id), 512 * 512);
+        Ok(())
+    }
+
+    std::thread_local! {
+        static TEST_WRITE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record_test_write_texture() {
+        TEST_WRITE_CALLS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    fn reset_test_write_calls() {
+        TEST_WRITE_CALLS.with(|cell| cell.set(0));
+    }
+
+    fn take_test_write_calls() -> usize {
+        TEST_WRITE_CALLS.with(|cell| cell.replace(0))
+    }
+
+    fn readback_full_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        bytes_per_pixel: usize,
+    ) -> anyhow::Result<(usize, Vec<u8>)> {
+        let width = texture.width() as usize;
+        let height = texture.height() as usize;
+        let row_bytes = width * bytes_per_pixel;
+        let padded_row_bytes = row_bytes.next_multiple_of(ROW_BYTES_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atlas_test_readback"),
+            size: (padded_row_bytes * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("atlas_test_readback_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row_bytes as u32),
+                    rows_per_image: Some(height as u32),
+                },
+            },
+            wgpu::Extent3d {
+                width: width as u32,
+                height: height as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| anyhow::anyhow!("device poll failed: {error}"))?;
+        receiver
+            .recv()
+            .context("missing buffer map callback")?
+            .map_err(|error| anyhow::anyhow!("buffer map failed: {error}"))?;
+
+        let mapped = buffer
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| anyhow::anyhow!("mapped range failed: {error}"))?;
+        let mut pixels = Vec::with_capacity(row_bytes * height);
+        for row in 0..height {
+            let start = row * padded_row_bytes;
+            pixels.extend_from_slice(&mapped[start..start + row_bytes]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Ok((width, pixels))
+    }
+
+    fn extract_region_bytes(
+        full_pixels: &[u8],
+        texture_width: usize,
+        bytes_per_pixel: usize,
+        bounds: Bounds<DevicePixels>,
+    ) -> Vec<u8> {
+        let full_row_bytes = texture_width * bytes_per_pixel;
+        let x_bytes = bounds.origin.x.0 as usize * bytes_per_pixel;
+        let row_bytes = bounds.size.width.0 as usize * bytes_per_pixel;
+        let y_start = bounds.origin.y.0 as usize;
+        let height = bounds.size.height.0 as usize;
+        let mut region = Vec::with_capacity(row_bytes * height);
+        for row in 0..height {
+            let start = (y_start + row) * full_row_bytes + x_bytes;
+            region.extend_from_slice(&full_pixels[start..start + row_bytes]);
+        }
+        region
+    }
+
+    fn deterministic_tile_bytes(
+        seed: usize,
+        size: Size<DevicePixels>,
+        bytes_per_pixel: usize,
+    ) -> Vec<u8> {
+        let width = size.width.0 as usize;
+        let height = size.height.0 as usize;
+        let mut bytes = Vec::with_capacity(width * height * bytes_per_pixel);
+        for y in 0..height {
+            for x in 0..width {
+                for channel in 0..bytes_per_pixel {
+                    let value = ((seed.wrapping_mul(53))
+                        .wrapping_add(x.wrapping_mul(19))
+                        .wrapping_add(y.wrapping_mul(37))
+                        .wrapping_add(channel.wrapping_mul(71))
+                        % 251
+                        + 1) as u8;
+                    bytes.push(value);
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn varying_height_multi_shelf_uploads_match_uncoalesced_gpu_readback() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let heights = [9, 12, 15, 16, 19, 23, 27, 31, 38, 45];
+
+        for color_format in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            let atlas = WgpuAtlas::new(device.clone(), queue.clone(), color_format);
+            // Dirty the shelf staging buffer first so the next pass verifies vertical slack zeroing.
+            {
+                let backend = &mut atlas.state.borrow_mut().backend;
+                backend.shelf_strips.bytes.resize(512 * 1024, 0xFE);
+            }
+
+            reset_test_write_calls();
+            let mut placed_tiles = Vec::new();
+            let kinds = [
+                (
+                    AtlasTextureKind::Monochrome,
+                    1usize,
+                    wgpu::TextureFormat::R8Unorm,
+                ),
+                (AtlasTextureKind::Subpixel, 4usize, color_format),
+                (AtlasTextureKind::Polychrome, 4usize, color_format),
+            ];
+
+            for index in 0..96usize {
+                for &(kind, bpp, expected_format) in &kinds {
+                    let width = 5 + (index * 7 + bpp * 3) % 25;
+                    let height = heights[(index * 3 + bpp) % heights.len()];
+                    let size = Size {
+                        width: DevicePixels(width as i32),
+                        height: DevicePixels(height),
+                    };
+                    let raw = deterministic_tile_bytes(index * 13 + bpp, size, bpp);
+                    let tile = atlas
+                        .state
+                        .borrow_mut()
+                        .backend
+                        .insert(kind, false, size, &raw)?;
+                    placed_tiles.push((tile, bpp, expected_format, raw));
+                }
+            }
+
+            atlas.before_frame();
+            let write_calls = take_test_write_calls();
+            assert!(
+                write_calls < placed_tiles.len() / 4,
+                "expected multi-shelf coalescing for {color_format:?}, got {write_calls} writes for {} tiles",
+                placed_tiles.len()
+            );
+
+            // Build per-page uncoalesced reference GPU textures and read back both GPU textures.
+            let mut coalesced_pages = gpui_util::collections::FxHashMap::default();
+            let mut reference_pages = gpui_util::collections::FxHashMap::default();
+            {
+                let state = atlas.state.borrow();
+                for (tile, bpp, format, _) in &placed_tiles {
+                    let bpp = *bpp;
+                    let format = *format;
+                    coalesced_pages.entry(tile.texture_id).or_insert_with(|| {
+                        let texture = &state
+                            .backend
+                            .storage
+                            .get(tile.texture_id)
+                            .expect("atlas page exists")
+                            .texture;
+                        let ref_texture = device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("uncoalesced_reference"),
+                            size: wgpu::Extent3d {
+                                width: texture.width(),
+                                height: texture.height(),
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                            texture_binding_view_dimension: None,
+                        });
+                        reference_pages.insert(tile.texture_id, (bpp, format, ref_texture));
+                        readback_full_texture(&device, &queue, texture, bpp)
+                            .expect("coalesced texture readback")
+                    });
+                }
+            }
+
+            let mut rgba = Vec::new();
+            for (tile, bpp, format, raw) in &placed_tiles {
+                let (_, _, ref_texture) = &reference_pages[&tile.texture_id];
+                let swizzled = swizzle_upload_data(raw, *format, &mut rgba);
+                let row_bytes = tile.bounds.size.width.0 as usize * *bpp;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: ref_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: tile.bounds.origin.x.0 as u32,
+                            y: tile.bounds.origin.y.0 as u32,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    swizzled,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes as u32),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width: tile.bounds.size.width.0 as u32,
+                        height: tile.bounds.size.height.0 as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+
+            let mut reference_readbacks = gpui_util::collections::FxHashMap::default();
+            for (texture_id, (bpp, _, ref_texture)) in &reference_pages {
+                let readback = readback_full_texture(&device, &queue, ref_texture, *bpp)?;
+                reference_readbacks.insert(*texture_id, readback);
+            }
+
+            for (tile, bpp, format, raw) in &placed_tiles {
+                let (coalesced_width, coalesced_bytes) = &coalesced_pages[&tile.texture_id];
+                let (reference_width, reference_bytes) = &reference_readbacks[&tile.texture_id];
+                let actual =
+                    extract_region_bytes(coalesced_bytes, *coalesced_width, *bpp, tile.bounds);
+                let uncoalesced =
+                    extract_region_bytes(reference_bytes, *reference_width, *bpp, tile.bounds);
+                let mut rgba = Vec::new();
+                let expected = swizzle_upload_data(raw, *format, &mut rgba);
+                assert_eq!(
+                    actual, uncoalesced,
+                    "coalesced GPU readback diverged from uncoalesced write for {format:?} tile {:?}",
+                    tile.bounds
+                );
+                assert_eq!(
+                    actual.as_slice(),
+                    expected,
+                    "GPU readback diverged from expected swizzled bytes for {format:?} tile {:?}",
+                    tile.bounds
+                );
+            }
+
+            for (texture_id, (_, coalesced_bytes)) in &coalesced_pages {
+                let (_, reference_bytes) = &reference_readbacks[texture_id];
+                assert_eq!(
+                    coalesced_bytes, reference_bytes,
+                    "full atlas texture {texture_id:?} differed outside tile bounds (vertical slack leak)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mid_shelf_remove_and_gap_uploads_preserve_live_neighbors_and_order() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+
+        // Part 1: Gap across a live middle tile on the same shelf (`x = 0..48`, `48..96`, `96..144`, `144..192`).
+        {
+            let atlas = WgpuAtlas::new(
+                device.clone(),
+                queue.clone(),
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            let slot_size = Size {
+                width: DevicePixels(48),
+                height: DevicePixels(14),
+            };
+            let insert = |atlas: &WgpuAtlas, size: Size<DevicePixels>, seed: usize| {
+                let raw = deterministic_tile_bytes(seed, size, 4);
+                let tile = atlas.state.borrow_mut().backend.insert(
+                    AtlasTextureKind::Subpixel,
+                    false,
+                    size,
+                    &raw,
+                )?;
+                anyhow::Ok((tile, raw))
+            };
+
+            let (removable_left, _) = insert(&atlas, slot_size, 101)?;
+            let (keeper_mid, keeper_mid_raw) = insert(&atlas, slot_size, 102)?;
+            let (removable_mid, _) = insert(&atlas, slot_size, 103)?;
+            let (keeper_right, keeper_right_raw) = insert(&atlas, slot_size, 104)?;
+
+            assert_eq!(removable_left.bounds.origin.x, DevicePixels(0));
+            assert_eq!(keeper_mid.bounds.origin.x, DevicePixels(48));
+            assert_eq!(removable_mid.bounds.origin.x, DevicePixels(96));
+            assert_eq!(keeper_right.bounds.origin.x, DevicePixels(144));
+            atlas.before_frame();
+
+            // Reuse slot 0 on a different shelf in an intermediate frame so staging memory no
+            // longer mirrors the first shelf's earlier bytes.
+            insert(
+                &atlas,
+                Size {
+                    width: DevicePixels(160),
+                    height: DevicePixels(22),
+                },
+                999,
+            )?;
+            atlas.before_frame();
+
+            // Free [0..48) first so `replacement_left` stages at x=0..36, then free [96..144)
+            // so `replacement_mid` stages at x=96..132 to the right of `replacement_left` across
+            // live `keeper_mid` at [48..96).
+            atlas.state.borrow_mut().backend.remove(removable_left);
+            let (replacement_left, replacement_left_raw) = insert(
+                &atlas,
+                Size {
+                    width: DevicePixels(36),
+                    height: DevicePixels(15),
+                },
+                201,
+            )?;
+            atlas.state.borrow_mut().backend.remove(removable_mid);
+            let (replacement_mid, replacement_mid_raw) = insert(
+                &atlas,
+                Size {
+                    width: DevicePixels(36),
+                    height: DevicePixels(16),
+                },
+                202,
+            )?;
+            assert_eq!(replacement_left.bounds.origin.x, DevicePixels(0));
+            assert_eq!(replacement_mid.bounds.origin.x, DevicePixels(96));
+            assert_eq!(replacement_left.bounds.origin.y, keeper_mid.bounds.origin.y);
+            assert_eq!(replacement_mid.bounds.origin.y, keeper_mid.bounds.origin.y);
+
+            atlas.before_frame();
+
+            let (tex_width, full_bytes) = {
+                let state = atlas.state.borrow();
+                let texture = &state
+                    .backend
+                    .storage
+                    .get(keeper_mid.texture_id)
+                    .context("subpixel page exists")?
+                    .texture;
+                readback_full_texture(&device, &queue, texture, 4)?
+            };
+
+            for (label, tile, raw) in [
+                ("replacement_left", replacement_left, replacement_left_raw),
+                ("keeper_mid", keeper_mid, keeper_mid_raw),
+                ("replacement_mid", replacement_mid, replacement_mid_raw),
+                ("keeper_right", keeper_right, keeper_right_raw),
+            ] {
+                let actual = extract_region_bytes(&full_bytes, tex_width, 4, tile.bounds);
+                let mut rgba = Vec::new();
+                let expected =
+                    swizzle_upload_data(&raw, wgpu::TextureFormat::Rgba8Unorm, &mut rgba);
+                assert_eq!(
+                    actual.as_slice(),
+                    expected,
+                    "{label} corrupted after gap upload"
+                );
+            }
+        }
+
+        // Part 2: Unflushed remove-and-reuse within the same frame (same shelf + merged vertical shelves).
+        {
+            let atlas = WgpuAtlas::new(
+                device.clone(),
+                queue.clone(),
+                wgpu::TextureFormat::Bgra8Unorm,
+            );
+            let full_shelf = Size {
+                width: DevicePixels(256),
+                height: DevicePixels(16),
+            };
+            let tile_slot = Size {
+                width: DevicePixels(64),
+                height: DevicePixels(14),
+            };
+            let insert_mono = |size: Size<DevicePixels>, fill: u8| {
+                let raw = vec![fill; (size.width.0 * size.height.0) as usize];
+                let tile = atlas.state.borrow_mut().backend.insert(
+                    AtlasTextureKind::Monochrome,
+                    false,
+                    size,
+                    &raw,
+                )?;
+                anyhow::Ok((tile, raw))
+            };
+
+            // Same-shelf unflushed recycle before `before_frame()`: `old_first` and
+            // `same_shelf_keeper` coalesce into one active strip [0..128), then `old_first`
+            // [0..64) is removed and replaced with `reused_first` [0..48) before flush.
+            let (old_first, _) = insert_mono(tile_slot, 0x22)?;
+            let (same_shelf_keeper, keeper_raw) = insert_mono(tile_slot, 0x77)?;
+            atlas.state.borrow_mut().backend.remove(old_first);
+            let (reused_first, reused_raw) = insert_mono(
+                Size {
+                    width: DevicePixels(48),
+                    height: DevicePixels(15),
+                },
+                0xDD,
+            )?;
+            assert_eq!(reused_first.bounds.origin, old_first.bounds.origin);
+
+            // Close out the remaining 384px of shelf 0 so `shelf_a*` and `shelf_b*` occupy two
+            // complete adjacent 16px shelves (`y = 16..32` and `y = 32..48`) on page 0.
+            let mut fillers = Vec::new();
+            fillers.push(insert_mono(full_shelf, 0x51)?.0);
+            fillers.push(
+                insert_mono(
+                    Size {
+                        width: DevicePixels(128),
+                        height: DevicePixels(16),
+                    },
+                    0x52,
+                )?
+                .0,
+            );
+            let (shelf_a1, _) = insert_mono(full_shelf, 0x31)?;
+            let (shelf_a2, _) = insert_mono(full_shelf, 0x32)?;
+            let (shelf_b1, _) = insert_mono(full_shelf, 0x41)?;
+            let (shelf_b2, _) = insert_mono(full_shelf, 0x42)?;
+            loop {
+                let (tile, _) = insert_mono(full_shelf, 0x55)?;
+                if tile.texture_id != same_shelf_keeper.texture_id {
+                    atlas.state.borrow_mut().backend.remove(tile);
+                    break;
+                }
+                fillers.push(tile);
+            }
+            for stale in [shelf_a1, shelf_a2, shelf_b1, shelf_b2] {
+                atlas.state.borrow_mut().backend.remove(stale);
+            }
+            let (merged_tall, merged_raw) = insert_mono(
+                Size {
+                    width: DevicePixels(200),
+                    height: DevicePixels(30),
+                },
+                0xCC,
+            )?;
+            assert_eq!(merged_tall.texture_id, same_shelf_keeper.texture_id);
+
+            atlas.before_frame();
+
+            let (tex_width, full_bytes) = {
+                let state = atlas.state.borrow();
+                let texture = &state
+                    .backend
+                    .storage
+                    .get(same_shelf_keeper.texture_id)
+                    .context("monochrome page exists")?
+                    .texture;
+                readback_full_texture(&device, &queue, texture, 1)?
+            };
+
+            assert_eq!(
+                extract_region_bytes(&full_bytes, tex_width, 1, reused_first.bounds),
+                reused_raw
+            );
+            assert_eq!(
+                extract_region_bytes(&full_bytes, tex_width, 1, same_shelf_keeper.bounds),
+                keeper_raw
+            );
+            assert_eq!(
+                extract_region_bytes(&full_bytes, tex_width, 1, merged_tall.bounds),
+                merged_raw
+            );
+            let _ = fillers;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn staging_buffers_reuse_warm_capacity_and_shrink_after_sustained_low_usage()
+    -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let stage_burst = |atlas: &WgpuAtlas, base: usize| -> anyhow::Result<Vec<AtlasTile>> {
+            let mut tiles = Vec::new();
+            for shelf_step in 0..8usize {
+                let height = 12 + (shelf_step as i32) * 8;
+                let size = Size {
+                    width: DevicePixels(32),
+                    height: DevicePixels(height),
+                };
+                let bytes = vec![(base + shelf_step) as u8; (32 * height * 4) as usize];
+                let tile = atlas.state.borrow_mut().backend.insert(
+                    AtlasTextureKind::Polychrome,
+                    false,
+                    size,
+                    &bytes,
+                )?;
+                tiles.push(tile);
+            }
+            let image_size = Size {
+                width: DevicePixels(128),
+                height: DevicePixels(64),
+            };
+            let image_bytes = vec![0xABu8; 128 * 64 * 4];
+            for _ in 0..6usize {
+                let tile = atlas.state.borrow_mut().backend.insert(
+                    AtlasTextureKind::Polychrome,
+                    true,
+                    image_size,
+                    &image_bytes,
+                )?;
+                tiles.push(tile);
+            }
+            Ok(tiles)
+        };
+
+        let first_burst = stage_burst(&atlas, 1)?;
+        atlas.before_frame();
+        let (warm_shelf_cap, warm_shelf_ptr, warm_image_cap, warm_image_ptr) = {
+            let backend = &atlas.state.borrow().backend;
+            (
+                backend.shelf_strips.bytes.capacity(),
+                backend.shelf_strips.bytes.as_ptr(),
+                backend.image_strip.capacity_bytes(),
+                backend.image_strip.pixels.as_ptr(),
+            )
+        };
+        assert!(warm_shelf_cap >= 256 * 1024);
+        assert!(warm_image_cap >= 192 * 1024);
+
+        for tile in first_burst {
+            atlas.state.borrow_mut().backend.remove(tile);
+        }
+        let second_burst = stage_burst(&atlas, 2)?;
+        atlas.before_frame();
+        {
+            let backend = &atlas.state.borrow().backend;
+            assert_eq!(backend.shelf_strips.bytes.capacity(), warm_shelf_cap);
+            assert_eq!(backend.shelf_strips.bytes.as_ptr(), warm_shelf_ptr);
+            assert_eq!(backend.image_strip.capacity_bytes(), warm_image_cap);
+            assert_eq!(backend.image_strip.pixels.as_ptr(), warm_image_ptr);
+        }
+
+        // Brief dip (< 64 frames) followed by a high-usage frame must preserve warm capacity.
+        for _ in 0..(STAGING_SHRINK_FRAMES - 1) {
+            atlas.before_frame();
+        }
+        {
+            let backend = &atlas.state.borrow().backend;
+            assert_eq!(backend.shelf_strips.bytes.capacity(), warm_shelf_cap);
+            assert_eq!(backend.image_strip.capacity_bytes(), warm_image_cap);
+        }
+
+        for tile in second_burst {
+            atlas.state.borrow_mut().backend.remove(tile);
+        }
+        let third_burst = stage_burst(&atlas, 3)?;
+        atlas.before_frame();
+        for _ in 0..(STAGING_SHRINK_FRAMES - 1) {
+            atlas.before_frame();
+        }
+        {
+            let backend = &atlas.state.borrow().backend;
+            assert_eq!(backend.shelf_strips.bytes.capacity(), warm_shelf_cap);
+            assert_eq!(backend.image_strip.capacity_bytes(), warm_image_cap);
+        }
+
+        // 64th consecutive idle frame shrinks shelf staging to 16 KiB and releases unused image_strip.
+        atlas.before_frame();
+        {
+            let backend = &atlas.state.borrow().backend;
+            assert_eq!(
+                backend.shelf_strips.bytes.capacity(),
+                MIN_STAGING_SHRINK_CAPACITY_BYTES
+            );
+            assert_eq!(backend.image_strip.capacity_bytes(), 0);
+        }
+
+        // Sustained non-zero low usage shrinks to `next_power_of_two(peak_low_bytes * 2).max(16 KiB)`.
+        for tile in third_burst {
+            atlas.state.borrow_mut().backend.remove(tile);
+        }
+        let fourth_burst = stage_burst(&atlas, 4)?;
+        atlas.before_frame();
+        for tile in fourth_burst {
+            atlas.state.borrow_mut().backend.remove(tile);
+        }
+
+        let small_glyph_size = Size {
+            width: DevicePixels(12),
+            height: DevicePixels(20), // 24px monochrome shelf * 1024 or 512 pitch => <= 24 KiB
+        };
+        let small_glyph = [0x5Au8; 12 * 20];
+        let small_image_size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64), // 16 KiB => target 32 KiB
+        };
+        let small_image = [0x3Cu8; 64 * 64 * 4];
+
+        for frame in 0..STAGING_SHRINK_FRAMES {
+            let glyph_tile = atlas.state.borrow_mut().backend.insert(
+                AtlasTextureKind::Monochrome,
+                false,
+                small_glyph_size,
+                &small_glyph,
+            )?;
+            let image_tile = atlas.state.borrow_mut().backend.insert(
+                AtlasTextureKind::Polychrome,
+                true,
+                small_image_size,
+                &small_image,
+            )?;
+            atlas.before_frame();
+            atlas.state.borrow_mut().backend.remove(glyph_tile);
+            atlas.state.borrow_mut().backend.remove(image_tile);
+
+            if frame + 1 < STAGING_SHRINK_FRAMES {
+                let backend = &atlas.state.borrow().backend;
+                assert_eq!(backend.shelf_strips.bytes.capacity(), warm_shelf_cap);
+                assert!(backend.image_strip.capacity_bytes() >= 192 * 1024);
+            }
+        }
+        {
+            let backend = &atlas.state.borrow().backend;
+            // 24px shelf on 512px monochrome page reserves 24 * 512 = 12 KiB -> target 32 KiB.
+            assert_eq!(backend.shelf_strips.bytes.capacity(), 32 * 1024);
+            // 64x64 RGBA image stages 16 KiB -> target next_power_of_two(32 KiB) = 32 KiB.
+            assert_eq!(backend.image_strip.capacity_bytes(), 32 * 1024);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn clear_and_device_lost_discard_pending_multi_shelf_strips_cleanly() -> anyhow::Result<()> {
+        let (instance, adapter, device, queue) = test_device(None)?;
+        let bgra_context = WgpuContext::from_native_adapter_and_device(
+            instance,
+            adapter,
+            device,
+            queue,
+            false,
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
+        let (instance2, adapter2, device2, queue2) = test_device(None)?;
+        let rgba_context = WgpuContext::from_native_adapter_and_device(
+            instance2,
+            adapter2,
+            device2,
+            queue2,
+            false,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+
+        let atlas = WgpuAtlas::from_context(&bgra_context);
+        let stage_multi_shelf = |atlas: &WgpuAtlas| -> anyhow::Result<Vec<AtlasTile>> {
+            let mut tiles = Vec::new();
+            for (kind, bpp) in [
+                (AtlasTextureKind::Monochrome, 1usize),
+                (AtlasTextureKind::Subpixel, 4usize),
+                (AtlasTextureKind::Polychrome, 4usize),
+            ] {
+                for height in [12, 22, 30] {
+                    let size = Size {
+                        width: DevicePixels(14),
+                        height: DevicePixels(height),
+                    };
+                    let bytes = vec![0x99u8; 14 * height as usize * bpp];
+                    tiles.push(
+                        atlas
+                            .state
+                            .borrow_mut()
+                            .backend
+                            .insert(kind, false, size, &bytes)?,
+                    );
+                }
+            }
+            Ok(tiles)
+        };
+
+        // Multi-slot unreferenced texture removal returns pending upload & padding bytes to 0.
+        let initial_tiles = stage_multi_shelf(&atlas)?;
+        {
+            let backend = &atlas.state.borrow().backend;
+            let active_count = backend
+                .shelf_strips
+                .slots
+                .iter()
+                .filter(|slot| slot.active.is_some())
+                .count();
+            assert_eq!(active_count, 9);
+            assert!(backend.pending_upload_bytes > 0);
+            assert!(backend.pending_upload_padding_bytes > 0);
+        }
+        for tile in initial_tiles {
+            atlas.state.borrow_mut().backend.remove(tile);
+        }
+        {
+            let backend = &atlas.state.borrow().backend;
+            assert!(!backend.shelf_strips.has_active_slots());
+            assert_eq!(backend.pending_upload_bytes, 0);
+            assert_eq!(backend.pending_upload_padding_bytes, 0);
+        }
+
+        // `clear()` drops active multi-shelf strips without emitting stale writes on `before_frame()`.
+        stage_multi_shelf(&atlas)?;
+        reset_test_write_calls();
+        atlas.clear();
+        {
+            let backend = &atlas.state.borrow().backend;
+            assert!(!backend.shelf_strips.has_active_slots());
+            assert_eq!(backend.shelf_strips.used_len, 0);
+            assert_eq!(backend.pending_upload_bytes, 0);
+            assert_eq!(backend.pending_upload_padding_bytes, 0);
+        }
+        atlas.before_frame();
+        assert_eq!(take_test_write_calls(), 0);
+
+        // `handle_device_lost()` drops active multi-shelf strips and switches format cleanly.
+        stage_multi_shelf(&atlas)?;
+        reset_test_write_calls();
+        atlas.handle_device_lost(&rgba_context);
+        {
+            let backend = &atlas.state.borrow().backend;
+            assert!(!backend.shelf_strips.has_active_slots());
+            assert_eq!(backend.shelf_strips.used_len, 0);
+            assert_eq!(backend.pending_upload_bytes, 0);
+            assert_eq!(backend.pending_upload_padding_bytes, 0);
+        }
+        atlas.before_frame();
+        assert_eq!(take_test_write_calls(), 0);
+
+        let rgba_size = Size {
+            width: DevicePixels(10),
+            height: DevicePixels(14),
+        };
+        let bgra_input = [0x10u8, 0x20, 0x30, 0xFF].repeat(10 * 14);
+        let tile = atlas.state.borrow_mut().backend.insert(
+            AtlasTextureKind::Polychrome,
+            false,
+            rgba_size,
+            &bgra_input,
+        )?;
+        atlas.before_frame();
+        let (tex_width, full_bytes) = {
+            let state = atlas.state.borrow();
+            let texture = &state
+                .backend
+                .storage
+                .get(tile.texture_id)
+                .context("new rgba page exists")?
+                .texture;
+            readback_full_texture(&rgba_context.device, &rgba_context.queue, texture, 4)?
+        };
+        let actual = extract_region_bytes(&full_bytes, tex_width, 4, tile.bounds);
+        assert!(
+            actual
+                .chunks_exact(4)
+                .all(|pixel| pixel == [0x30, 0x20, 0x10, 0xFF])
+        );
         Ok(())
     }
 }

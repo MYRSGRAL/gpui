@@ -104,6 +104,7 @@ impl TestScheduler {
         });
 
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let clock_deadline = timeout.and_then(|timeout| self.clock.now().checked_add(timeout));
         let awoken = Arc::new(AtomicBool::new(false));
         let waker = Box::new(TracingWaker {
             id: None,
@@ -123,13 +124,18 @@ impl TestScheduler {
         let mut cx = Context::from_waker(&waker);
 
         let mut completed = false;
-        for _ in 0..max_ticks {
+        let mut ticks = 0..max_ticks;
+        loop {
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(()) => {
                     completed = true;
                     break;
                 }
                 Poll::Pending => {}
+            }
+            // A future that is already ready completes even without any ticks.
+            if ticks.next().is_none() {
+                break;
             }
 
             let mut stepped = None;
@@ -144,7 +150,7 @@ impl TestScheduler {
 
             let stepped = stepped.unwrap_or(true);
             let awoken = awoken.swap(false, SeqCst);
-            if !stepped && !awoken && !self.park(deadline) {
+            if !stepped && !awoken && !self.park(deadline, clock_deadline) {
                 break;
             }
         }
@@ -462,12 +468,19 @@ impl TestScheduler {
     }
 
     pub fn advance_clock_to_next_timer(&self) -> bool {
-        if let Some(timer) = self.state.lock().timers.first() {
-            self.clock.advance(timer.expiration - self.clock.now());
-            true
-        } else {
-            false
-        }
+        self.advance_clock_to_next_timer_before(None)
+    }
+
+    /// Advances the clock to the next timer, or only to `deadline` if that comes first.
+    /// Returns whether a timer elapsed.
+    fn advance_clock_to_next_timer_before(&self, deadline: Option<Instant>) -> bool {
+        let state = self.state.lock();
+        let Some(timer) = state.timers.first() else {
+            return false;
+        };
+        let target = deadline.map_or(timer.expiration, |deadline| deadline.min(timer.expiration));
+        self.clock.advance(target - self.clock.now());
+        target == timer.expiration
     }
 
     pub fn advance_clock(&self, duration: Duration) {
@@ -508,7 +521,8 @@ impl TestScheduler {
         }
     }
 
-    fn park(&self, deadline: Option<Instant>) -> bool {
+    /// Waits for work, up to `deadline` in real time or `clock_deadline` on the test clock.
+    fn park(&self, deadline: Option<Instant>, clock_deadline: Option<Instant>) -> bool {
         let parking_allowed = {
             let mut state = self.state.lock();
             if mem::take(&mut state.blocking.completed_since_poll) {
@@ -571,7 +585,7 @@ impl TestScheduler {
                     return true;
                 }
             }
-        } else if self.advance_clock_to_next_timer() {
+        } else if self.advance_clock_to_next_timer_before(clock_deadline) {
             true
         } else if deadline.is_some() {
             false

@@ -222,7 +222,7 @@ impl FrameDamage {
         let painted = if has_outside_content {
             Vec::new()
         } else {
-            painted_in_order(scene)
+            painted_in_order(scene, &self.painted)
         };
         if has_outside_content || self.target != Some(target) {
             self.target = (!has_outside_content).then_some(target);
@@ -260,9 +260,20 @@ impl FrameDamage {
     }
 }
 
-fn painted_in_order(scene: &Scene) -> Vec<Painted> {
+fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Vec<Painted> {
     let mut painted = Vec::with_capacity(scene.len());
     for batch in scene.batches() {
+        let mut push_sprite =
+            |key,
+             bounds: &Bounds<ScaledPixels>,
+             mask: &ContentMask<ScaledPixels>,
+             transformation: &TransformationMatrix| {
+                let region = match previous.get(painted.len()) {
+                    Some(last) if last.key == key => last.region,
+                    _ => sprite_region(bounds, mask, transformation),
+                };
+                painted.push(Painted { key, region });
+            };
         match batch {
             PrimitiveBatch::Shadows(range) => {
                 painted.extend(scene.shadows[range].iter().map(|shadow| Painted {
@@ -301,54 +312,57 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                     region: DamageRegion::painted(&underline.bounds, &underline.content_mask),
                 }))
             }
-            PrimitiveBatch::MonochromeSprites { range, .. } => painted.extend(
-                scene.monochrome_sprites[range]
-                    .iter()
-                    .map(|sprite| Painted {
-                        key: key(
-                            4,
-                            &MonochromeSprite {
-                                order: 0,
-                                ..*sprite
-                            },
-                        ),
-                        region: sprite_region(
-                            &sprite.bounds,
-                            &sprite.content_mask,
-                            &sprite.transformation,
-                        ),
-                    }),
-            ),
+            PrimitiveBatch::MonochromeSprites { range, .. } => {
+                for sprite in &scene.monochrome_sprites[range] {
+                    let key = key(
+                        4,
+                        &MonochromeSprite {
+                            order: 0,
+                            ..*sprite
+                        },
+                    );
+                    push_sprite(
+                        key,
+                        &sprite.bounds,
+                        &sprite.content_mask,
+                        &sprite.transformation,
+                    );
+                }
+            }
             PrimitiveBatch::SubpixelSprites { range, .. } => {
-                painted.extend(scene.subpixel_sprites[range].iter().map(|sprite| Painted {
-                    key: key(
+                for sprite in &scene.subpixel_sprites[range] {
+                    let key = key(
                         5,
                         &SubpixelSprite {
                             order: 0,
                             ..*sprite
                         },
-                    ),
-                    region: sprite_region(
+                    );
+                    push_sprite(
+                        key,
                         &sprite.bounds,
                         &sprite.content_mask,
                         &sprite.transformation,
-                    ),
-                }))
+                    );
+                }
             }
-            PrimitiveBatch::PolychromeSprites { range, .. } => painted.extend(
-                scene.polychrome_sprites[range]
-                    .iter()
-                    .map(|sprite| Painted {
-                        key: key(
-                            6,
-                            &PolychromeSprite {
-                                order: 0,
-                                ..*sprite
-                            },
-                        ),
-                        region: DamageRegion::painted(&sprite.bounds, &sprite.content_mask),
-                    }),
-            ),
+            PrimitiveBatch::PolychromeSprites { range, .. } => {
+                for sprite in &scene.polychrome_sprites[range] {
+                    let key = key(
+                        6,
+                        &PolychromeSprite {
+                            order: 0,
+                            ..*sprite
+                        },
+                    );
+                    push_sprite(
+                        key,
+                        &sprite.bounds,
+                        &sprite.content_mask,
+                        &TransformationMatrix::unit(),
+                    );
+                }
+            }
             // Their content can change while the scene stays the same.
             PrimitiveBatch::Customs(_)
             | PrimitiveBatch::Surfaces(_)
@@ -482,32 +496,47 @@ fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
 }
 
 /// Covers the sprites whose pixels in the atlas were replaced since the last frame.
-fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, mut damage: impl FnMut(DamageRegion)) {
-    let mut add = |tile: &AtlasTile, painted: DamageRegion| {
-        if atlas.touches(tile) {
-            damage(painted);
-        }
-    };
+fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, damage: impl FnMut(DamageRegion)) {
     if atlas.is_empty() {
         return;
     }
+    let count = scene.monochrome_sprites.len()
+        + scene.subpixel_sprites.len()
+        + scene.polychrome_sprites.len();
+    if let Some(touches) = atlas.tile_filter(count) {
+        visit_repainted_tiles(scene, touches, damage);
+    } else {
+        visit_repainted_tiles(scene, |tile| atlas.touches(tile), damage);
+    }
+}
+
+fn visit_repainted_tiles(
+    scene: &Scene,
+    touches: impl Fn(&AtlasTile) -> bool,
+    mut damage: impl FnMut(DamageRegion),
+) {
     for sprite in &scene.monochrome_sprites {
-        add(
-            &sprite.tile,
-            sprite_region(&sprite.bounds, &sprite.content_mask, &sprite.transformation),
-        );
+        if touches(&sprite.tile) {
+            damage(sprite_region(
+                &sprite.bounds,
+                &sprite.content_mask,
+                &sprite.transformation,
+            ));
+        }
     }
     for sprite in &scene.subpixel_sprites {
-        add(
-            &sprite.tile,
-            sprite_region(&sprite.bounds, &sprite.content_mask, &sprite.transformation),
-        );
+        if touches(&sprite.tile) {
+            damage(sprite_region(
+                &sprite.bounds,
+                &sprite.content_mask,
+                &sprite.transformation,
+            ));
+        }
     }
     for sprite in &scene.polychrome_sprites {
-        add(
-            &sprite.tile,
-            DamageRegion::painted(&sprite.bounds, &sprite.content_mask),
-        );
+        if touches(&sprite.tile) {
+            damage(DamageRegion::painted(&sprite.bounds, &sprite.content_mask));
+        }
     }
 }
 
@@ -522,6 +551,57 @@ mod tests {
         height: 100,
         clear_color: [0.0; 4],
     };
+
+    #[test]
+    fn tile_filter_matches_individual_queries() {
+        use crate::{AtlasTextureId, AtlasTextureKind, TileId, size};
+
+        let texture = AtlasTextureId {
+            kind: AtlasTextureKind::Monochrome,
+            index: 0,
+        };
+        let other = AtlasTextureId {
+            kind: AtlasTextureKind::Subpixel,
+            index: 0,
+        };
+        let bounds = |x, y, width| {
+            Bounds::new(
+                point(DevicePixels(x), DevicePixels(y)),
+                size(DevicePixels(width), DevicePixels(8)),
+            )
+        };
+        let mut changes = AtlasChanges::default();
+        // Фрагменты внутри широкой записи не должны скрыть её правый край.
+        changes.add(texture, bounds(10, 0, 80));
+        for x in (1..=15).rev() {
+            changes.add(other, bounds(4 * x, 12, 3));
+        }
+        let check = |changes: &AtlasChanges| {
+            let touches = changes.tile_filter(512).expect("индекс записей атласа");
+            for texture_id in [texture, other] {
+                for x in 0..=96 {
+                    for y in [0, 8, 12, 20, 32, 63, 64, 72] {
+                        let tile = AtlasTile {
+                            texture_id,
+                            tile_id: TileId(0),
+                            padding: 0,
+                            bounds: bounds(x, y, 2),
+                        };
+                        assert_eq!(touches(&tile), changes.touches(&tile), "{tile:?}");
+                    }
+                }
+            }
+        };
+        check(&changes);
+        let mut column = AtlasChanges::default();
+        for y in (1..=8).rev() {
+            column.add(texture, bounds(12, y * 8, 4));
+        }
+        check(&column);
+        assert!(changes.tile_filter(1).is_none());
+        changes.add_texture(other);
+        assert!(changes.tile_filter(512).is_none());
+    }
 
     #[test]
     fn path_damage_tracks_paint_and_geometry_with_equal_bounds() {
@@ -611,6 +691,82 @@ mod tests {
         }
         scene.finish();
         damage.advance(&scene, &AtlasChanges::default(), target, buffer_count)
+    }
+
+    #[test]
+    fn changing_a_glyph_replaces_the_previous_region_even_at_the_same_index() {
+        use crate::{AtlasTextureId, AtlasTextureKind, TileId, size};
+
+        let glyph = |index, cell, x| {
+            let bounds = quad(x, 10.).bounds;
+            MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile: AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index,
+                        kind: AtlasTextureKind::Monochrome,
+                    },
+                    tile_id: TileId(cell),
+                    bounds: Bounds::new(
+                        point(DevicePixels(cell as i32 * 16), DevicePixels(0)),
+                        size(DevicePixels(16), DevicePixels(16)),
+                    ),
+                    padding: 0,
+                },
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: crate::black(),
+                transformation: TransformationMatrix::unit(),
+            }
+        };
+        let mut changed = glyph(1, 1, 40.);
+        changed.content_mask.bounds = Bounds::new(
+            point(ScaledPixels(36.), ScaledPixels(4.)),
+            size(ScaledPixels(24.), ScaledPixels(32.)),
+        );
+        changed.transformation =
+            TransformationMatrix::unit().translate(point(ScaledPixels(2.), ScaledPixels(0.)));
+        let frame = |sprite: MonochromeSprite| {
+            let mut scene = Scene::default();
+            for entry in [glyph(0, 0, 2.), sprite, glyph(1, 2, 70.)] {
+                scene.insert_primitive(entry);
+            }
+            scene.finish();
+            scene
+        };
+        let original = frame(glyph(1, 1, 20.));
+        let shifted = frame(changed);
+        let mut history = FrameDamage::default();
+        let mut writes = AtlasChanges::default();
+        history.advance(&original, &writes, TARGET, 1);
+        assert!(
+            history
+                .advance(&original, &writes, TARGET, 1)
+                .bounds
+                .is_empty()
+        );
+        assert_eq!(
+            history.advance(&shifted, &writes, TARGET, 1).bounds,
+            region(19, 3, 61, 37)
+        );
+        assert!(
+            history
+                .advance(&shifted, &writes, TARGET, 1)
+                .bounds
+                .is_empty()
+        );
+        writes.add(changed.tile.texture_id, changed.tile.bounds);
+        assert_eq!(
+            history.advance(&shifted, &writes, TARGET, 1).bounds,
+            region(35, 3, 61, 37)
+        );
+        assert_eq!(
+            history
+                .advance(&original, &AtlasChanges::default(), TARGET, 1)
+                .bounds,
+            region(19, 3, 61, 37)
+        );
     }
 
     #[test]

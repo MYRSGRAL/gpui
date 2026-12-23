@@ -278,7 +278,11 @@ impl PlatformDispatcher for WebDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        let millis = duration.as_millis().min(i32::MAX as u128) as i32;
+        // `setTimeout` takes whole milliseconds, and truncating would fire the timer early.
+        let millis = duration
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as i32;
         if self.on_main_thread() {
             let callback = Closure::once_into_js(move || {
                 runnable.run();

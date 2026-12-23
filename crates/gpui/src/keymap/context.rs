@@ -66,12 +66,13 @@ impl KeyContext {
         let mut source = skip_whitespace(source);
         while !source.is_empty() {
             let (key, rest) = take_identifier(source, is_identifier_char);
+            anyhow::ensure!(!key.is_empty(), "unexpected character in {rest:?}");
             if let Some(suffix) = rest.strip_prefix('=') {
                 let (value, rest) = take_identifier(skip_whitespace(suffix), is_identifier_char);
+                anyhow::ensure!(!value.is_empty(), "unexpected character in {rest:?}");
                 context.set(key, value);
                 source = rest;
             } else {
-                anyhow::ensure!(!key.is_empty(), "unexpected character in {rest:?}");
                 context.add(key);
                 source = rest;
             }
@@ -693,6 +694,16 @@ mod tests {
     #[test]
     fn test_parse_context_rejects_unexpected_characters() {
         for source in ["Editor, Pane", "Editor && Pane", "(Editor)", "mode=full;"] {
+            assert!(
+                KeyContext::parse(source).is_err(),
+                "{source:?} should not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_context_rejects_empty_keys_and_values() {
+        for source in ["=bar", "=", "foo=", "foo = ", "a = b = c"] {
             assert!(
                 KeyContext::parse(source).is_err(),
                 "{source:?} should not parse"

@@ -84,7 +84,7 @@ impl<T: 'static> Element for Canvas<T> {
 
         Some(window.with_element_opacity(style.opacity, |window| {
             window.with_text_style(style.text_style().cloned(), |window| {
-                window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
+                window.with_content_clip(window.overflow_clip(bounds, style), |window| {
                     self.callbacks.prepaint(bounds, window, cx)
                 })
             })
@@ -108,10 +108,9 @@ impl<T: 'static> Element for Canvas<T> {
             Visibility::Visible => window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
                     window.with_text_style(style.text_style().cloned(), |window| {
-                        window.with_content_mask(
-                            style.overflow_mask(bounds, window.rem_size()),
-                            |window| self.callbacks.paint(bounds, prepaint, window, cx),
-                        )
+                        window.with_content_clip(window.overflow_clip(bounds, style), |window| {
+                            self.callbacks.paint(bounds, prepaint, window, cx)
+                        })
                     })
                 });
             }),
@@ -243,6 +242,44 @@ mod tests {
                 assert_eq!(hits(15.), !clipped);
             });
         }
+    }
+
+    #[gpui::test]
+    fn canvas_overflow_is_clipped_inside_a_border_rounded_to_device_pixels(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.add_empty_window();
+        window.update(|window, _| window.set_scale_factor(1.75));
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            canvas(
+                |bounds, window, _| {
+                    window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
+                },
+                |bounds, _, window, _| window.paint_quad(fill(bounds, black())),
+            )
+            .size(px(100.))
+            .border_1()
+            .border_color(crate::red())
+            .overflow_hidden()
+        });
+
+        window.update(|window, _| {
+            let frame = &window.rendered_frame;
+            let content = frame
+                .scene
+                .quads
+                .iter()
+                .find(|quad| quad.background == black().into())
+                .expect("the canvas should paint its quad");
+            // The border is 1.75 device pixels wide, painted as 2.
+            assert_eq!(
+                content.content_mask.bounds,
+                Bounds::new(point(2., 2.), size(171., 171.)).map(crate::ScaledPixels)
+            );
+            let hits = |x: f32| !frame.hit_test(point(px(x / 1.75), px(50.))).ids.is_empty();
+            assert!(!hits(1.9));
+            assert!(hits(2.1));
+        });
     }
 
     #[gpui::test]

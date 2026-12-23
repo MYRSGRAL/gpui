@@ -92,12 +92,12 @@ impl Element for ContainerQuery {
             return None;
         }
         let render = self.render.take()?;
-        let mask = style.overflow_mask(bounds, window.rem_size());
+        let clip = window.overflow_clip(bounds, style);
         let invisible = style.visibility == Visibility::Hidden;
         window.with_invisible_contents(invisible, |window| {
             window.with_element_opacity(style.opacity, |window| {
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(mask, |window| {
+                    window.with_content_clip(clip, |window| {
                         let mut child = render(bounds.size, window, cx);
                         child.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
                         child.prepaint_at(bounds.origin, window, cx);
@@ -124,9 +124,9 @@ impl Element for ContainerQuery {
         match style.visibility {
             Visibility::Visible => window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
-                    let mask = style.overflow_mask(bounds, window.rem_size());
+                    let clip = window.overflow_clip(bounds, style);
                     window.with_text_style(style.text_style().cloned(), |window| {
-                        window.with_content_mask(mask, |window| child.paint(window, cx))
+                        window.with_content_clip(clip, |window| child.paint(window, cx))
                     })
                 });
             }),
@@ -144,7 +144,10 @@ impl Styled for ContainerQuery {
 #[cfg(test)]
 mod tests {
     use super::ContainerQuery;
-    use crate::{TestAppContext, black, canvas, container_query, point, prelude::*, px, red, size};
+    use crate::{
+        Bounds, ScaledPixels, TestAppContext, black, canvas, container_query, div, point,
+        prelude::*, px, red, size,
+    };
     use std::{cell::Cell, rc::Rc};
 
     #[gpui::test]
@@ -177,6 +180,30 @@ mod tests {
                 panic!("expected only the background");
             };
             assert_eq!(background.background, black().opacity(0.5).into());
+        });
+    }
+
+    #[gpui::test]
+    fn contents_are_clipped_inside_a_border_rounded_to_device_pixels(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.75));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            container_query(|_, _, _| div().size_full().bg(black()))
+                .size(px(100.))
+                .border_1()
+                .border_color(red())
+                .overflow_hidden()
+        });
+        cx.update(|window, _| {
+            let mut quads = window.rendered_frame.scene.quads.iter();
+            let contents = quads
+                .find(|quad| quad.background == black().into())
+                .expect("the contents should be painted");
+            // The border is 1.75 device pixels wide, painted as 2.
+            assert_eq!(
+                contents.content_mask.bounds,
+                Bounds::new(point(2., 2.), size(171., 171.)).map(ScaledPixels)
+            );
         });
     }
 

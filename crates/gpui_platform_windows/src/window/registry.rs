@@ -32,12 +32,13 @@ pub(crate) struct WindowRegistry {
 }
 
 impl WindowRegistry {
-    pub(crate) fn new(validation_number: usize) -> Rc<Self> {
+    pub(crate) fn new(validation_number: usize, refresh_dirty: Arc<AtomicBool>) -> Rc<Self> {
         Rc::new(Self {
             windows: RefCell::default(),
             vsync: Arc::new(VsyncWindows {
                 windows: RwLock::default(),
                 validation_number,
+                refresh_dirty,
             }),
         })
     }
@@ -72,7 +73,9 @@ impl WindowRegistry {
         debug_assert_eq!(windows.len(), vsync.len());
         debug_assert_eq!(vsync[index].handle.as_raw(), hwnd);
         windows.remove(index);
-        vsync.remove(index);
+        if vsync.remove(index).presentable.into_inner() {
+            self.vsync.refresh_dirty.store(true, Ordering::Release);
+        }
     }
 
     pub(crate) fn get(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
@@ -197,6 +200,7 @@ fn thread_windows() -> Option<Vec<HWND>> {
 pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
     validation_number: usize,
+    refresh_dirty: Arc<AtomicBool>,
 }
 
 struct VsyncWindow {
@@ -257,6 +261,8 @@ impl VsyncWindows {
             let presentable = shown && !is_cloaked(hwnd);
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
             if was_presentable != presentable {
+                // The fastest visible display can change without a monitor change.
+                self.refresh_dirty.store(true, Ordering::Release);
                 // SAFETY: The read lock keeps the HWND registered. The message carries no pointers.
                 unsafe {
                     PostMessageW(

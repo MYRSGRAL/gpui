@@ -2222,7 +2222,12 @@ impl Interactivity {
             |inspector_state: &mut Option<DivInspectorState>, _window| {
                 if let Some(inspector_state) = inspector_state {
                     inspector_state.bounds = bounds;
-                    inspector_state.content_size = content_size;
+                    // The content of an element without children has no size.
+                    inspector_state.content_size = if content_size == Size::default() {
+                        bounds.size
+                    } else {
+                        content_size
+                    };
                 }
             },
         );
@@ -2230,21 +2235,10 @@ impl Interactivity {
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
 
-            if window.a11y.is_active() {
-                if let Some(global_id) = global_id {
-                    let node_id = global_id.accesskit_node_id();
-                    window.a11y.set_focusable(node_id, focus_handle.id);
-                    if focus_handle.is_focused(window) {
-                        window.a11y.set_focus(node_id);
-                    }
-                } else if focus_handle.is_focused(window) {
-                    // Focusable, but with no element id it can't have an
-                    // accessibility node, so screen readers fall back to the
-                    // whole window.
-                    window
-                        .a11y
-                        .note_focus_without_node(focus_handle.id, "it has no element id");
-                }
+            if window.a11y.is_active() && global_id.is_none() && focus_handle.is_focused(window) {
+                window
+                    .a11y
+                    .note_focus_without_node(focus_handle.id, "it has no element id");
             }
         }
 
@@ -2264,15 +2258,20 @@ impl Interactivity {
                 if window.a11y.is_active()
                     && let Some(global_id) = global_id
                 {
+                    let node_id = global_id.accesskit_node_id();
                     if style.display == Display::None {
-                        window
-                            .a11y
-                            .nodes
-                            .hide_if_current(global_id.accesskit_node_id());
-                    } else if self.report_active_descendant_focus {
-                        window
-                            .a11y
-                            .set_active_descendant(global_id.accesskit_node_id());
+                        // AccessKit exposes the focused node even when it is marked hidden.
+                        window.a11y.nodes.hide_if_current(node_id);
+                    } else {
+                        if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
+                            window.a11y.set_focusable(node_id, focus_handle.id);
+                            if focus_handle.is_focused(window) {
+                                window.a11y.set_focus(node_id);
+                            }
+                        }
+                        if self.report_active_descendant_focus {
+                            window.a11y.set_active_descendant(node_id);
+                        }
                     }
                 }
 
@@ -2583,16 +2582,26 @@ impl Interactivity {
                 }
 
                 self.paint_hover_group_handler(element_state.as_deref(), window, cx);
+                self.paint_drag_over_handler(hitbox, window, cx);
 
                 if style.visibility == Visibility::Hidden {
                     // A hover or an active style can show the element, or be what hides it.
                     if let Some(hitbox) = hitbox {
                         self.paint_hover_listener(hitbox, element_state.as_deref(), window);
                     }
-                    if (self.active_style.is_some() || self.group_active_style.is_some())
-                        && let Some(element_state) = element_state
-                    {
-                        self.paint_active_state_listeners(None, element_state, window, cx);
+                    if let Some(element_state) = element_state {
+                        if let Some(hitbox) = hitbox {
+                            self.paint_on_hover_listeners(
+                                hitbox,
+                                element_state,
+                                style.visibility,
+                                window,
+                                cx,
+                            );
+                        }
+                        if self.active_style.is_some() || self.group_active_style.is_some() {
+                            self.paint_active_state_listeners(None, element_state, window, cx);
+                        }
                     }
                     return;
                 }
@@ -2631,16 +2640,6 @@ impl Interactivity {
                                                 }
                                             }
 
-                                            if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(
-                                                    group,
-                                                    hitbox.id,
-                                                    self.prepaint_group_contains_mouse,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-
                                             if let Some(area) = self.window_control {
                                                 window
                                                     .insert_window_control_hitbox(area, hitbox.id);
@@ -2652,6 +2651,17 @@ impl Interactivity {
                                                 window,
                                                 cx,
                                             );
+
+                                            if let Some(group) = self.group.clone() {
+                                                GroupHitboxes::push(
+                                                    group,
+                                                    hitbox.id,
+                                                    self.prepaint_group_contains_mouse,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+
                                             self.paint_scroll_listener(hitbox, style, window, cx);
                                         }
 
@@ -2865,7 +2875,9 @@ impl Interactivity {
         self.paint_hover_listener(hitbox, element_state.as_deref(), window);
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
-            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window, cx) {
+            if let Some(group_hitbox_id) =
+                self.styling_group(&group_hover.group, Some(hitbox), window, cx)
+            {
                 let hover_state = hover_state.clone();
                 painted_hover.group = group_hitbox_id.is_hovered(window);
                 let current_view = window.current_view();
@@ -2878,7 +2890,9 @@ impl Interactivity {
                     if group_hovered != was_group_hovered {
                         if let Some(hover_state) = &hover_state {
                             hover_state.borrow_mut().group = group_hovered;
-                            cx.notify(current_view);
+                            if !cx.has_active_drag() {
+                                cx.notify(current_view);
+                            }
                         }
                     }
                 });
@@ -3192,72 +3206,7 @@ impl Interactivity {
                 });
             }
 
-            if let Some(hover_listener) = self.hover_listener.take() {
-                let was_hovered = element_state
-                    .hover_listener_state
-                    .get_or_insert_with(Default::default)
-                    .clone();
-                let has_mouse_down = element_state
-                    .pending_mouse_down
-                    .get_or_insert_with(Default::default)
-                    .clone();
-                let hover_listener = Rc::new(hover_listener);
-                let hover_listener_state = was_hovered.clone();
-                let update_hover = move |is_hovered: bool, window: &mut Window, cx: &mut App| {
-                    let mut was_hovered = hover_listener_state.borrow_mut();
-                    if is_hovered != *was_hovered {
-                        *was_hovered = is_hovered;
-                        drop(was_hovered);
-                        hover_listener(&is_hovered, window, cx);
-                    }
-                };
-                let hover_listener_mode = self.hover_listener_mode;
-
-                if has_mouse_down.borrow().is_none() {
-                    let is_hovered =
-                        !cx.has_active_drag() && hover_listener_mode.is_hovered(hitbox, window);
-                    if is_hovered != *was_hovered.borrow() {
-                        let update_hover = update_hover.clone();
-                        window.defer(cx, move |window, cx| {
-                            update_hover(is_hovered, window, cx);
-                        });
-                    }
-                }
-
-                window.on_mouse_event({
-                    let update_hover = update_hover.clone();
-                    let hitbox = hitbox.clone();
-                    let is_hovered = move |window: &Window, cx: &App| {
-                        has_mouse_down.borrow().is_none()
-                            && !cx.has_active_drag()
-                            && hover_listener_mode.is_hovered(&hitbox, window)
-                    };
-                    move |_: &MouseMoveEvent, phase, window, cx| {
-                        let is_hovered_now = is_hovered(window, cx);
-                        // Hover ends in the capture phase, because the element that is hovered now
-                        // can stop the propagation of the event.
-                        if phase == DispatchPhase::Bubble || !is_hovered_now {
-                            update_hover(is_hovered_now, window, cx);
-                        } else if !*was_hovered.borrow() {
-                            // A child can stop the event too, so start hover after the dispatch
-                            // unless the bubble phase gets here first.
-                            let update_hover = update_hover.clone();
-                            let is_hovered = is_hovered.clone();
-                            window.defer(cx, move |window, cx| {
-                                if is_hovered(window, cx) {
-                                    update_hover(true, window, cx);
-                                }
-                            });
-                        }
-                    }
-                });
-
-                // The pointer can leave the window without a final MouseMove, so also
-                // clear hover on MouseExited.
-                window.on_mouse_event(move |_: &MouseExitEvent, _phase, window, cx| {
-                    update_hover(false, window, cx);
-                });
-            }
+            self.paint_on_hover_listeners(hitbox, element_state, Visibility::Visible, window, cx);
 
             if let Some(tooltip_builder) = self.tooltip_builder.take() {
                 let active_tooltip = element_state
@@ -3316,6 +3265,89 @@ impl Interactivity {
         }
     }
 
+    /// Paints the listeners behind `on_hover`. A hidden element stays hovered until the pointer
+    /// leaves it, but doesn't start to be hovered.
+    fn paint_on_hover_listeners(
+        &mut self,
+        hitbox: &Hitbox,
+        element_state: &mut InteractiveElementState,
+        visibility: Visibility,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(hover_listener) = self.hover_listener.take() else {
+            return;
+        };
+        let was_hovered = element_state
+            .hover_listener_state
+            .get_or_insert_with(Default::default)
+            .clone();
+        let has_mouse_down = element_state
+            .pending_mouse_down
+            .get_or_insert_with(Default::default)
+            .clone();
+        let hover_can_start = match visibility {
+            Visibility::Visible => true,
+            Visibility::Hidden => false,
+        };
+        let hover_listener = Rc::new(hover_listener);
+        let hover_listener_state = was_hovered.clone();
+        let update_hover = move |is_hovered: bool, window: &mut Window, cx: &mut App| {
+            let mut was_hovered = hover_listener_state.borrow_mut();
+            if is_hovered != *was_hovered && (hover_can_start || !is_hovered) {
+                *was_hovered = is_hovered;
+                drop(was_hovered);
+                hover_listener(&is_hovered, window, cx);
+            }
+        };
+        let hover_listener_mode = self.hover_listener_mode;
+
+        if has_mouse_down.borrow().is_none() {
+            let is_hovered =
+                !cx.has_active_drag() && hover_listener_mode.is_hovered(hitbox, window);
+            if is_hovered != *was_hovered.borrow() {
+                let update_hover = update_hover.clone();
+                window.defer(cx, move |window, cx| {
+                    update_hover(is_hovered, window, cx);
+                });
+            }
+        }
+
+        window.on_mouse_event({
+            let update_hover = update_hover.clone();
+            let hitbox = hitbox.clone();
+            let is_hovered = move |window: &Window, cx: &App| {
+                has_mouse_down.borrow().is_none()
+                    && !cx.has_active_drag()
+                    && hover_listener_mode.is_hovered(&hitbox, window)
+            };
+            move |_: &MouseMoveEvent, phase, window, cx| {
+                let is_hovered_now = is_hovered(window, cx);
+                // Hover ends in the capture phase, because the element that is hovered now
+                // can stop the propagation of the event.
+                if phase == DispatchPhase::Bubble || !is_hovered_now {
+                    update_hover(is_hovered_now, window, cx);
+                } else if !*was_hovered.borrow() {
+                    // A child can stop the event too, so start hover after the dispatch
+                    // unless the bubble phase gets here first.
+                    let update_hover = update_hover.clone();
+                    let is_hovered = is_hovered.clone();
+                    window.defer(cx, move |window, cx| {
+                        if is_hovered(window, cx) {
+                            update_hover(true, window, cx);
+                        }
+                    });
+                }
+            }
+        });
+
+        // The pointer can leave the window without a final MouseMove, so also
+        // clear hover on MouseExited.
+        window.on_mouse_event(move |_: &MouseExitEvent, _phase, window, cx| {
+            update_hover(false, window, cx);
+        });
+    }
+
     fn paint_hover_listener(
         &self,
         hitbox: &Hitbox,
@@ -3335,7 +3367,8 @@ impl Interactivity {
             let state_changed = hover_state.as_ref().is_some_and(|state| {
                 mem::replace(&mut state.borrow_mut().element, hovered) != hovered
             });
-            if state_changed || hovered != painted_hovered {
+            // A drag hides hover styles, and its end redraws them all.
+            if (state_changed || hovered != painted_hovered) && !cx.has_active_drag() {
                 cx.notify(current_view);
             }
         });
@@ -3366,10 +3399,9 @@ impl Interactivity {
         }
 
         {
-            let active_group_hitbox = self
-                .group_active_style
-                .as_ref()
-                .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
+            let active_group_hitbox = self.group_active_style.as_ref().and_then(|group_active| {
+                self.styling_group(&group_active.group, hitbox, window, cx)
+            });
             let hitbox = hitbox.cloned();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
                 if phase == DispatchPhase::Bubble && !window.default_prevented() {
@@ -3427,6 +3459,21 @@ impl Interactivity {
         }
     }
 
+    /// The group whose state styles this element: the innermost one around it or, if there is
+    /// none, the one it declares itself. Call this before the element's own group is pushed.
+    fn styling_group(
+        &self,
+        name: &SharedString,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<GroupHitbox> {
+        GroupHitboxes::get(name, window, cx).or_else(|| {
+            let hitbox = hitbox.filter(|_| self.group.as_ref() == Some(name))?;
+            Some(GroupHitbox::Static(hitbox.id))
+        })
+    }
+
     fn paint_hover_group_handler(
         &self,
         element_state: Option<&InteractiveElementState>,
@@ -3441,7 +3488,7 @@ impl Interactivity {
             let current_view = window.current_view();
             window.on_hover_input(move |window, cx| {
                 let hovered = group_hitbox.is_hovered(window);
-                if hovered != was_hovered {
+                if hovered != was_hovered && !cx.has_active_drag() {
                     cx.notify(current_view);
                 }
             });
@@ -3452,6 +3499,44 @@ impl Interactivity {
             let current_view = window.current_view();
             window.defer(cx, move |_, cx| cx.notify(current_view));
         }
+    }
+
+    /// Draws the view again for each move over a drag-over style, because the callback can read
+    /// the pointer position, and for the move that leaves it.
+    fn paint_drag_over_handler(&self, hitbox: Option<&Hitbox>, window: &mut Window, cx: &mut App) {
+        let Some(((hitbox, drag), dragged)) = hitbox
+            .zip(self.drag_drop.as_ref())
+            .zip(cx.active_drag_value())
+        else {
+            return;
+        };
+        let dragged_type = dragged.as_ref().type_id();
+        let styles_element = drag
+            .drag_over_styles
+            .iter()
+            .any(|(state_type, _)| *state_type == dragged_type);
+        let group_hitboxes: SmallVec<[GroupHitbox; 1]> = drag
+            .group_drag_over_styles
+            .iter()
+            .filter(|(state_type, _)| *state_type == dragged_type)
+            .filter_map(|(_, style)| GroupHitboxes::get(&style.group, window, cx))
+            .collect();
+        if !styles_element && group_hitboxes.is_empty() {
+            return;
+        }
+
+        let hitbox_id = hitbox.id;
+        let is_dragged_over = move |window: &Window| {
+            (styles_element && hitbox_id.is_hovered(window))
+                || group_hitboxes.iter().any(|group| group.is_hovered(window))
+        };
+        let was_dragged_over = is_dragged_over(window);
+        let current_view = window.current_view();
+        window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture && (was_dragged_over || is_dragged_over(window)) {
+                window.invalidator.invalidate_view_locally(current_view, cx);
+            }
+        });
     }
 
     fn paint_scroll_listener(
@@ -5794,6 +5879,10 @@ mod tests {
         other.update(|window, _| window.refresh());
         assert!(other.debug_bounds("preview").is_none());
 
+        other.simulate_event(FileDropEvent::Exited);
+        assert!(source.update(|_, cx| cx.has_active_drag()));
+        assert!(source.debug_bounds("preview").is_some());
+
         // The preview follows the pointer into a window that receives it.
         other.simulate_mouse_move(
             point(px(30.), px(30.)),
@@ -5802,6 +5891,137 @@ mod tests {
         );
         assert!(other.debug_bounds("preview").is_some());
         assert!(source.debug_bounds("preview").is_none());
+
+        source.simulate_event(FileDropEvent::Exited);
+        assert!(other.debug_bounds("preview").is_some());
+    }
+
+    #[gpui::test]
+    fn drag_moves_redraw_only_the_cached_views_they_restyle(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(5.)).bg(crate::white())
+            }
+        }
+
+        struct Source(Rc<Cell<usize>>);
+
+        impl Render for Source {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+                    .id("source")
+                    .size_full()
+                    .hover(|style| style.bg(crate::yellow()))
+                    .on_drag(ExternalPaths(Default::default()), |_, _, _, cx| {
+                        cx.new(|_| Preview)
+                    })
+            }
+        }
+
+        struct Targets;
+
+        impl Render for Targets {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let half = || div().w_full().h(px(20.));
+                div()
+                    .size_full()
+                    .child(half().drag_over::<ExternalPaths>(|style, _, window, _| {
+                        let left = window.mouse_position().x < px(120.);
+                        style.bg(if left { crate::red() } else { crate::blue() })
+                    }))
+                    .child(half().drag_over::<u32>(|style, _, _, _| style.bg(crate::black())))
+                    .child(
+                        half()
+                            .invisible()
+                            .bg(crate::green())
+                            .group_drag_over::<ExternalPaths>("zone", |style| style.visible()),
+                    )
+            }
+        }
+
+        struct Page {
+            source: crate::Entity<Source>,
+            targets: crate::Entity<Targets>,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let full = || StyleRefinement::default().size_full();
+                div()
+                    .flex()
+                    .size(px(300.))
+                    .child(
+                        div()
+                            .size(px(80.))
+                            .child(self.source.clone().cached(full())),
+                    )
+                    .child(
+                        div()
+                            .group("zone")
+                            .size(px(80.))
+                            .child(self.targets.clone().cached(full())),
+                    )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, cx| Page {
+            source: cx.new(|_| Source(renders.clone())),
+            targets: cx.new(|_| Targets),
+        });
+        let painted = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let quads = &window.rendered_frame.scene.quads;
+                quads
+                    .iter()
+                    .map(|quad| (quad.bounds, quad.background))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let start = point(px(10.), px(10.));
+        let path = [
+            (15., 15.),
+            (100., 10.),
+            (140., 10.),
+            (140., 30.),
+            (90., 50.),
+            (90., 75.),
+            (200., 200.),
+            (100., 10.),
+            (15., 15.),
+        ];
+
+        for from_platform in [false, true] {
+            cx.simulate_mouse_move(start, None, Modifiers::none());
+            assert_eq!(painted(cx).len(), 1, "the source is hovered");
+            if from_platform {
+                cx.simulate_event(FileDropEvent::Entered {
+                    position: start,
+                    paths: ExternalPaths(Default::default()),
+                });
+                assert_eq!(painted(cx).len(), 0, "a drag ends the hover style");
+            } else {
+                cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            }
+            for (step, (x, y)) in path.into_iter().enumerate() {
+                let before = renders.get();
+                cx.simulate_mouse_move(point(px(x), px(y)), MouseButton::Left, Modifiers::none());
+                let moved = painted(cx);
+                if step > 0 {
+                    assert_eq!(
+                        renders.get(),
+                        before,
+                        "the source was drawn again at {x}, {y}"
+                    );
+                }
+                cx.update(|window, _| window.refresh());
+                assert_eq!(moved, painted(cx), "{x}, {y}");
+            }
+            cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
+        }
     }
 
     #[gpui::test]
@@ -6285,6 +6505,54 @@ mod tests {
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    #[gpui::test]
+    fn hover_listener_ends_when_the_pointer_leaves_an_invisible_element(cx: &mut TestAppContext) {
+        struct View {
+            invisible: bool,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hover_transitions = self.hover_transitions.clone();
+                div()
+                    .id("target")
+                    .size(px(20.))
+                    .when(self.invisible, |target| target.invisible())
+                    .on_hover(move |hovered, _, _| hover_transitions.borrow_mut().push(*hovered))
+            }
+        }
+
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            invisible: false,
+            hover_transitions: hover_transitions.clone(),
+        });
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(50.), px(50.));
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true]);
+
+        view.update(cx, |view, cx| {
+            view.invisible = true;
+            cx.notify();
+        });
+        cx.simulate_mouse_move(outside, None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+
+        // An invisible element doesn't start to be hovered.
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+
+        view.update(cx, |view, cx| {
+            view.invisible = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(*hover_transitions.borrow(), [true, false, true]);
     }
 
     #[gpui::test]
@@ -7706,6 +7974,46 @@ mod tests {
         assert!(cx.debug_bounds("tooltip").is_none(), "shown over the menu");
     }
 
+    #[gpui::test]
+    fn pending_tooltip_describes_the_element_when_it_is_shown(cx: &mut TestAppContext) {
+        struct Tooltip(&'static str);
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = self.0;
+                div().size(px(10.)).debug_selector(move || text.into())
+            }
+        }
+
+        struct Player {
+            action: &'static str,
+        }
+
+        impl Render for Player {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let action = self.action;
+                div()
+                    .id("toggle")
+                    .size(px(50.))
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(action)).into())
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Player { action: "play" });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
+        view.update(cx, |view, cx| {
+            view.action = "pause";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("play").is_none());
+        assert!(cx.debug_bounds("pause").is_some());
+    }
+
     #[test]
     fn pending_hoverable_tooltip_does_not_show_after_target_moves() {
         let (mut test_app, any_window, captured_active_tooltip) = create_tooltip_owner_test(None);
@@ -7777,6 +8085,92 @@ mod tests {
             .unwrap();
 
         assert!(active_tooltip.borrow().is_none());
+    }
+
+    #[gpui::test]
+    fn hoverable_tooltip_follows_the_pointer_when_its_element_is_not_painted(
+        cx: &mut TestAppContext,
+    ) {
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(200.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div().group("row").w(px(100.)).h(px(50.)).child(
+                        div()
+                            .invisible()
+                            .group_hover("row", |style| style.visible())
+                            .child(
+                                div()
+                                    .id("button")
+                                    .size(px(50.))
+                                    .hoverable_tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                            ),
+                    ),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        let move_to = |cx: &mut VisualTestContext, x, y| {
+            cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.run_until_parked();
+        };
+        let is_shown = |cx: &mut VisualTestContext| cx.debug_bounds("tooltip").is_some();
+        let show = |cx: &mut VisualTestContext| {
+            // The first move paints the button, so only the second one reaches it.
+            move_to(cx, 20., 25.);
+            move_to(cx, 25., 25.);
+            wait(cx);
+            assert!(is_shown(cx));
+        };
+
+        // Outside the row, the button isn't painted and has no mouse listeners.
+        show(cx);
+        move_to(cx, 150., 150.);
+        wait(cx);
+        assert!(is_shown(cx));
+        move_to(cx, 400., 400.);
+        wait(cx);
+        let kept_after_leaving = is_shown(cx);
+
+        // The pointer leaves the row before it enters the tooltip.
+        show(cx);
+        move_to(cx, 10., 60.);
+        move_to(cx, 150., 150.);
+        wait(cx);
+        let hidden_under_pointer = !is_shown(cx);
+
+        // The pointer leaves the window from the tooltip.
+        show(cx);
+        move_to(cx, 150., 150.);
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(150.), px(150.)),
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        });
+        wait(cx);
+        let kept_after_window_exit = is_shown(cx);
+
+        assert_eq!(
+            (
+                kept_after_leaving,
+                hidden_under_pointer,
+                kept_after_window_exit
+            ),
+            (false, false, false)
+        );
     }
 
     #[gpui::test]
@@ -8175,6 +8569,66 @@ mod tests {
                 assert_eq!(node.is_hidden(), hidden, "{label:?}");
             }
         });
+    }
+
+    #[gpui::test]
+    fn hiding_a_focused_button_returns_accessibility_focus_to_the_window(cx: &mut TestAppContext) {
+        struct Toolbar {
+            focus: FocusHandle,
+            hidden: Option<&'static str>,
+        }
+
+        impl Render for Toolbar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("toolbar")
+                    .role(accesskit::Role::Toolbar)
+                    .when(self.hidden == Some("toolbar"), |toolbar| toolbar.hidden())
+                    .child(
+                        div()
+                            .id("save")
+                            .role(accesskit::Role::Button)
+                            .aria_label("Save")
+                            .track_focus(&self.focus)
+                            .when(self.hidden == Some("save"), |button| button.hidden()),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            Toolbar {
+                focus,
+                hidden: None,
+            }
+        });
+        cx.simulate_accessibility_activation();
+        for hidden in [None, Some("save"), None, Some("toolbar")] {
+            view.update(cx, |toolbar, cx| {
+                toolbar.hidden = hidden;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(view.read(cx).focus.is_focused(window));
+                let update = window.last_a11y_tree_update().unwrap();
+                if hidden.is_some() {
+                    assert_eq!(
+                        update.focus,
+                        update.tree.as_ref().unwrap().root,
+                        "{hidden:?}"
+                    );
+                } else {
+                    let (_, focused) = update
+                        .nodes
+                        .iter()
+                        .find(|(id, _)| *id == update.focus)
+                        .unwrap();
+                    assert_eq!(focused.label(), Some("Save"));
+                }
+            });
+        }
     }
 
     #[gpui::test]
@@ -9786,6 +10240,51 @@ mod tests {
         // A press outside of the group changes nothing.
         cx.simulate_mouse_down(point(px(200.), px(200.)), left, Modifiers::none());
         assert_eq!(painted(), [false, true, true]);
+    }
+
+    #[gpui::test]
+    fn a_group_inside_a_group_of_the_same_name_follows_the_outer_one(cx: &mut TestAppContext) {
+        struct Nested([Rc<Cell<Pixels>>; 2]);
+
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [hovered, pressed] = self.0.clone().map(|width| {
+                    canvas(
+                        move |bounds, _, _| width.set(bounds.size.width),
+                        |_, _, _, _| {},
+                    )
+                    .size_full()
+                });
+                let row = |id: &'static str| div().id(id).group("row").size(px(10.));
+                div()
+                    .group("row")
+                    .size(px(50.))
+                    .child(
+                        row("hovered")
+                            .group_hover("row", |style| style.w(px(30.)))
+                            .child(hovered),
+                    )
+                    .child(
+                        row("pressed")
+                            .group_active("row", |style| style.w(px(30.)))
+                            .child(pressed),
+                    )
+            }
+        }
+
+        let widths = [(); 2].map(|_| Rc::new(Cell::new(px(0.))));
+        let (_, cx) = cx.add_window_view(|_, _| Nested(widths.clone()));
+        let widths = || widths.each_ref().map(|width| f32::from(width.get()));
+        // Over the outer group, but not over the rows in it.
+        let position = point(px(45.), px(45.));
+
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        assert_eq!(widths(), [30., 10.]);
+
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        assert_eq!(widths(), [30., 30.]);
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        assert_eq!(widths(), [30., 10.]);
     }
 
     #[gpui::test]

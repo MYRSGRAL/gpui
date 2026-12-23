@@ -57,11 +57,7 @@ impl App {
     /// Dispatch an action to the currently active window or global action handlers.
     /// See [`crate::Action`] for more information on how actions work.
     pub fn dispatch_action(&mut self, action: &dyn Action) {
-        // The platform can report a window as active until it is dropped, after it closed.
-        if let Some(active_window) = self
-            .active_window()
-            .filter(|window| self.windows.contains_key(window.window_id()))
-        {
+        if let Some(active_window) = self.active_window() {
             let action = action.boxed_clone();
             let dispatch = move |cx: &mut App| {
                 if !cx.windows.contains_key(active_window.window_id()) {

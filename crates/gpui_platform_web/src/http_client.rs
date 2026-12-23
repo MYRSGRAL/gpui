@@ -166,9 +166,9 @@ async fn fetch(
         .map_err(|error| anyhow!("failed to create fetch Request: {error:?}"))?;
 
     let request_headers = request.headers();
-    for (name, value) in &parts.headers {
+    for (name, value) in byte_string::request_headers(&parts.headers) {
         request_headers
-            .set(name.as_str(), &byte_string::from_bytes(value.as_bytes()))
+            .set(name.as_str(), &value)
             .map_err(|error| anyhow!("failed to set header {name}: {error:?}"))?;
     }
 

@@ -8,10 +8,10 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    CornerCurve, Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
-    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, Shadow, SharedString, Size, TransformationMatrix, Underline,
-    linear_color_stop, linear_gradient,
+    CornerCurve, Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PaintedPath,
+    PathBuilder, PlatformAtlas, PlatformHeadlessRenderer, Point, PolychromeSprite, Quad,
+    RenderImageParams, RenderSvgParams, ScaledPixels, Scene, Shadow, SharedString, Size,
+    TransformationMatrix, Underline, linear_color_stop, linear_gradient, point, px, size,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -70,6 +70,38 @@ fn colors_match(actual: [u8; 4], expected: [u8; 4]) -> bool {
         .iter()
         .zip(expected)
         .all(|(actual, expected)| actual.abs_diff(expected) <= TOLERANCE)
+}
+
+#[test]
+fn slash_patterns_preserve_wide_gaps_in_quads_and_paths() -> Result<()> {
+    use gpui::{PaintedPath, PathBuilder, Primitive, pattern_slash, px, size};
+
+    let (width, height) = (440, 32);
+    let background = pattern_slash(gpui::white(), 8., 400.);
+    let base = solid_quad(0., 0., width as f32, height as f32, gpui::black());
+    let quad = Quad { background, ..base };
+
+    let bounds = Bounds::new(Point::default(), size(px(width as f32), px(height as f32)));
+    let mut path = PathBuilder::fill();
+    path.move_to(bounds.origin);
+    path.line_to(bounds.top_right());
+    path.line_to(bounds.bottom_right());
+    path.line_to(bounds.bottom_left());
+    path.close();
+    let path = PaintedPath::new(path.build()?, 1., ContentMask { bounds }, background);
+
+    let mut renderer = headless_renderer()?;
+    for primitive in [Primitive::from(quad), Primitive::from(path)] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(base);
+        scene.insert_primitive(primitive);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(width, height))?;
+        // При наклоне 45° сумма координат центра пикселя на следующей полосе равна 408.
+        assert_color(rgba_pixel(&image, 399, 8), WHITE);
+        assert_color(rgba_pixel(&image, 142, 8), BLACK);
+    }
+    Ok(())
 }
 
 #[test]
@@ -495,6 +527,31 @@ fn underlines_apply_their_color_alpha_once() -> Result<()> {
         .min_by_key(|[red, ..]| *red)
         .context("the wavy underline has no pixels")?;
     assert_color(darkest, half_black);
+    Ok(())
+}
+
+/// The tiles of a path that lie wholly inside it have no curves to upload.
+#[test]
+fn a_path_fills_a_clip_that_none_of_its_edges_reach() -> Result<()> {
+    let mut path = PathBuilder::fill();
+    path.add_polygon(
+        &[
+            point(px(-100.), px(-100.)),
+            point(px(200.), px(-100.)),
+            point(px(200.), px(200.)),
+            point(px(-100.), px(200.)),
+        ],
+        true,
+    );
+    let clip = ContentMask {
+        bounds: Bounds::new(point(px(8.), px(8.)), size(px(16.), px(16.))),
+    };
+    let path = PaintedPath::new(path.build()?, 1., clip, gpui::white().into());
+    let image = render_on_black(path, 32)?;
+    for (at, expected) in [(7, BLACK), (8, WHITE), (23, WHITE), (24, BLACK)] {
+        assert_pixel(&image, at, 16, expected);
+        assert_pixel(&image, 16, at, expected);
+    }
     Ok(())
 }
 

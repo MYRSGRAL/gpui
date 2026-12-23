@@ -175,21 +175,30 @@ pub struct ImgLayoutState {
 
 fn request_intrinsic_image_layout(
     image_size: crate::Size<Pixels>,
-    mut style: crate::Style,
+    style: &Style,
     window: &mut Window,
 ) -> LayoutId {
-    use crate::AvailableSpace;
     use crate::taffy::{LayoutRequest, LeafMeasurement};
 
     // Пропорция применяется после flex-shrink, когда известен размер в пикселях.
     let by_width = style.size.height == Length::Auto;
-    style.aspect_ratio = None;
-    if style.min_size.width == Length::Auto {
-        style.min_size.width = px(0.).into();
-    }
-    if style.min_size.height == Length::Auto {
-        style.min_size.height = px(0.).into();
-    }
+    let mut cloned_style = None;
+    let style = if style.aspect_ratio.is_some()
+        || style.min_size.width == Length::Auto
+        || style.min_size.height == Length::Auto
+    {
+        let mut layout_style = style.clone();
+        layout_style.aspect_ratio = None;
+        if layout_style.min_size.width == Length::Auto {
+            layout_style.min_size.width = px(0.).into();
+        }
+        if layout_style.min_size.height == Length::Auto {
+            layout_style.min_size.height = px(0.).into();
+        }
+        cloned_style.insert(layout_style)
+    } else {
+        style
+    };
 
     let scale = window.scale_factor();
     let ratio = image_size.width / image_size.height;
@@ -219,7 +228,7 @@ fn request_intrinsic_image_layout(
     let intrinsic = fallback.map(|d| px(crate::util::round_to_device_pixel(d.0, scale) / scale));
     window.request_keyed_measure(
         LayoutRequest {
-            style: &style,
+            style,
             is_replaced: true,
         },
         (intrinsic, ratio, by_width),
@@ -291,12 +300,12 @@ impl Element for Img {
         window.with_optional_state_mut::<ImgState, _>(global_id, |mut state, window| {
             let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
 
-            let layout_id = self.interactivity.request_layout(
+            let layout_id = self.interactivity.request_layout_keeping_style(
                 global_id,
                 inspector_id,
                 window,
                 cx,
-                |mut style, window, cx| {
+                |style, window, cx| {
                     let mut replacement_id = None;
                     let mut percentage_ratio = None;
 
@@ -372,62 +381,77 @@ impl Element for Img {
                             // Layout limits each side on its own and then grows the height
                             // to fit the ratio, so shrink an automatically sized image into
                             // its pixel limits here.
-                            let image_size = if style.aspect_ratio.is_none()
-                                && style.size.width == Length::Auto
-                                && style.size.height == Length::Auto
-                            {
+                            let both_auto = style.size.width == Length::Auto
+                                && style.size.height == Length::Auto;
+                            let image_size = if style.aspect_ratio.is_none() && both_auto {
                                 fit_within(image_size, &style.max_size, window.rem_size())
                             } else {
                                 image_size
                             };
 
+                            let mut aspect_ratio = style.aspect_ratio;
+                            let mut width = style.size.width;
+                            let mut height = style.size.height;
+                            let mut style_modified = false;
+
                             // With one dimension and an explicit ratio, leave the other
                             // dimension automatic so layout can resolve it against the parent.
-                            let use_intrinsic_size = style.aspect_ratio.is_none()
-                                || (style.size.width == Length::Auto
-                                    && style.size.height == Length::Auto);
-                            if style.aspect_ratio.is_none() && !both_sides_set {
-                                style.aspect_ratio = Some(image_ratio);
+                            let use_intrinsic_size = aspect_ratio.is_none() || both_auto;
+                            if aspect_ratio.is_none() && !both_sides_set {
+                                aspect_ratio = Some(image_ratio);
+                                style_modified = true;
                             }
 
-                            if use_intrinsic_size && style.size.width == Length::Auto {
-                                style.size.width = match style.size.height {
+                            // With both maxima set, layout can constrain the requested side
+                            // independently. Measure its automatic counterpart after that.
+                            let resolve_now = use_intrinsic_size
+                                && (style.max_size.width == Length::Auto
+                                    || style.max_size.height == Length::Auto
+                                    || both_auto);
+                            if resolve_now && width == Length::Auto {
+                                match height {
                                     Length::Definite(DefiniteLength::Absolute(abs_length)) => {
                                         let height_px = abs_length.to_pixels(window.rem_size());
-                                        Length::Definite(
+                                        width = Length::Definite(
                                             px(image_size.width.0 * height_px.0
                                                 / image_size.height.0)
                                             .into(),
-                                        )
+                                        );
+                                        style_modified = true;
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_)) => Length::Auto,
-                                    Length::Auto => Length::Definite(image_size.width.into()),
-                                };
+                                    Length::Definite(DefiniteLength::Fraction(_)) => {}
+                                    Length::Auto => {
+                                        width = Length::Definite(image_size.width.into());
+                                        style_modified = true;
+                                    }
+                                }
                             }
 
-                            if use_intrinsic_size && style.size.height == Length::Auto {
-                                style.size.height = match style.size.width {
+                            if resolve_now && height == Length::Auto {
+                                match width {
                                     Length::Definite(DefiniteLength::Absolute(abs_length)) => {
                                         let width_px = abs_length.to_pixels(window.rem_size());
-                                        Length::Definite(
+                                        height = Length::Definite(
                                             px(image_size.height.0 * width_px.0
                                                 / image_size.width.0)
                                             .into(),
-                                        )
+                                        );
+                                        style_modified = true;
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_)) => Length::Auto,
-                                    Length::Auto => Length::Definite(image_size.height.into()),
-                                };
+                                    Length::Definite(DefiniteLength::Fraction(_)) => {}
+                                    Length::Auto => {
+                                        height = Length::Definite(image_size.height.into());
+                                        style_modified = true;
+                                    }
+                                }
                             }
 
                             if both_sides_set
-                                && [style.size.width, style.size.height]
-                                    .into_iter()
-                                    .any(|side| match side {
-                                        Length::Definite(DefiniteLength::Fraction(_)) => true,
-                                        Length::Definite(DefiniteLength::Absolute(_))
-                                        | Length::Auto => false,
-                                    })
+                                && [width, height].into_iter().any(|side| match side {
+                                    Length::Definite(DefiniteLength::Fraction(_)) => true,
+                                    Length::Definite(DefiniteLength::Absolute(_))
+                                    | Length::Auto => false,
+                                })
                             {
                                 percentage_ratio = Some(image_ratio);
                             }
@@ -445,10 +469,16 @@ impl Element for Img {
                                 }
                             }
                             if use_intrinsic_size
-                                && (style.size.width == Length::Auto
-                                    || style.size.height == Length::Auto)
+                                && (width == Length::Auto || height == Length::Auto)
                             {
                                 return request_intrinsic_image_layout(image_size, style, window);
+                            }
+                            if style_modified {
+                                let mut layout_style = style.clone();
+                                layout_style.aspect_ratio = aspect_ratio;
+                                layout_style.size.width = width;
+                                layout_style.size.height = height;
+                                return window.request_layout_with_style(&layout_style, None, cx);
                             }
                         }
                         Some(_) => {
@@ -492,7 +522,7 @@ impl Element for Img {
 
                     match percentage_ratio {
                         Some(ratio) => request_percentage_layout(style, ratio, window),
-                        None => window.request_layout(style, replacement_id, cx),
+                        None => window.request_layout_with_style(style, replacement_id, cx),
                     }
                 },
             );
@@ -525,15 +555,20 @@ impl Element for Img {
                     request_layout.replacement = None;
                     return hitbox;
                 }
-                match request_layout.next_frame {
-                    NextFrame::Done => {}
-                    NextFrame::Immediate => window.request_animation_frame(),
-                    NextFrame::At(due) => {
-                        window.with_optional_state_mut::<ImgState, _>(global_id, |state, window| {
-                            if let Some(state) = state {
-                                render_at(&mut state.next_frame, due, window, cx);
-                            }
-                        })
+                // A clipped image can't show its next frame. Whatever brings it into
+                // view redraws the window.
+                if bounds.intersects(&window.content_mask().bounds) {
+                    match request_layout.next_frame {
+                        NextFrame::Done => {}
+                        NextFrame::Immediate => window.request_animation_frame(),
+                        NextFrame::At(due) => window.with_optional_state_mut::<ImgState, _>(
+                            global_id,
+                            |state, window| {
+                                if let Some(state) = state {
+                                    render_at(&mut state.next_frame, due, window, cx);
+                                }
+                            },
+                        ),
                     }
                 }
                 if let Some(replacement) = &mut request_layout.replacement {
@@ -555,7 +590,6 @@ impl Element for Img {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let source = self.source.clone();
         self.interactivity.paint(
             global_id,
             inspector_id,
@@ -566,7 +600,7 @@ impl Element for Img {
             |style, window, cx| {
                 let cache = window.resolve_image_cache(self.image_cache.as_ref());
                 // A custom source can return a different image than it did during layout.
-                if let Some(Ok(data)) = source.use_data(cache, window, cx)
+                if let Some(Ok(data)) = self.source.use_data(cache, window, cx)
                     && let Some(last_frame) = data.frame_count().checked_sub(1)
                 {
                     let frame_index = layout_state.frame_index.min(last_frame);
@@ -595,36 +629,55 @@ impl Element for Img {
 
 /// Lays out a loaded image whose sides are both set, at least one as a percentage.
 /// A percentage of an indefinite size behaves as `auto`, which the image's ratio sizes.
-fn request_percentage_layout(mut style: Style, ratio: f32, window: &mut Window) -> LayoutId {
+fn request_percentage_layout(style: &Style, ratio: f32, window: &mut Window) -> LayoutId {
+    use crate::taffy::LeafMeasurement;
+
     // Measuring the image must not keep flex and grid items from shrinking it.
-    if style.min_size.width == Length::Auto {
-        style.min_size.width = px(0.).into();
-    }
-    if style.min_size.height == Length::Auto {
-        style.min_size.height = px(0.).into();
-    }
+    let mut cloned_style = None;
+    let style = if style.min_size.width == Length::Auto || style.min_size.height == Length::Auto {
+        let mut layout_style = style.clone();
+        if layout_style.min_size.width == Length::Auto {
+            layout_style.min_size.width = px(0.).into();
+        }
+        if layout_style.min_size.height == Length::Auto {
+            layout_style.min_size.height = px(0.).into();
+        }
+        cloned_style.insert(layout_style)
+    } else {
+        style
+    };
 
     // Layout only reads the measured length of a side it could not resolve.
-    window.request_keyed_measured_layout(style, ratio, move |_, available_space, _, _| {
-        let definite = |space| match space {
-            AvailableSpace::Definite(length) => length,
-            AvailableSpace::MinContent | AvailableSpace::MaxContent => Pixels::ZERO,
-        };
-        size(
-            definite(available_space.height) * ratio,
-            definite(available_space.width) / ratio,
-        )
-    })
+    window.request_keyed_measure(
+        style,
+        ratio,
+        |key, previous| key == previous,
+        move |&ratio, _, available_space, _, _, _| {
+            let definite = |space| match space {
+                AvailableSpace::Definite(length) => length,
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => Pixels::ZERO,
+            };
+            LeafMeasurement {
+                size: size(
+                    definite(available_space.height) * ratio,
+                    definite(available_space.width) / ratio,
+                ),
+                first_baseline: None,
+            }
+        },
+    )
 }
 
 impl Styled for Img {
     fn style(&mut self) -> &mut StyleRefinement {
+        self.interactivity.discard_resolved_style();
         &mut self.interactivity.base_style
     }
 }
 
 impl InteractiveElement for Img {
     fn interactivity(&mut self) -> &mut Interactivity {
+        self.interactivity.discard_resolved_style();
         &mut self.interactivity
     }
 }
@@ -1457,6 +1510,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn automatic_image_side_uses_the_constrained_length(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        let wide = || img(image.clone()).object_fit(ObjectFit::Fill);
+        for (case, element) in [
+            ("width", wide().w(px(240.)).max_w(px(120.)).max_h(px(100.))),
+            ("height", wide().h(px(120.)).max_h(px(60.)).max_w(px(200.))),
+            (
+                "relative max width",
+                wide().w(px(240.)).max_w(relative(0.5)).max_h(px(100.)),
+            ),
+            (
+                "relative max height",
+                wide().h(px(120.)).max_h(relative(0.5)).max_w(px(200.)),
+            ),
+        ] {
+            let parent = size(px(240.), px(120.));
+            window.draw(point(px(0.), px(0.)), parent, |_, _| {
+                div().w(parent.width).h(parent.height).child(element)
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect(case);
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(px(120.), px(60.)).scale(window.scale_factor()),
+                    "{case}"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let image = test_image_with_size(40, 80);
@@ -2110,5 +2200,149 @@ mod tests {
         assert_eq!(frame_after(84), 2);
         assert_eq!(frame_after(130), 0);
         assert_eq!(frame_after(70), 1, "a late redraw keeps the frame timing");
+    }
+
+    #[gpui::test]
+    fn each_phase_uses_the_current_style(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        type Change = fn(&mut Img, &crate::FocusHandle, &mut Window, &mut App);
+
+        /// Changes what the style of an `img` resolves to between its phases.
+        struct Changing {
+            img: Img,
+            focus: crate::FocusHandle,
+            before_prepaint: Change,
+            before_paint: Change,
+        }
+
+        impl Element for Changing {
+            type RequestLayoutState = <Img as Element>::RequestLayoutState;
+            type PrepaintState = <Img as Element>::PrepaintState;
+
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, Self::RequestLayoutState) {
+                self.img.request_layout(id, inspector_id, window, cx)
+            }
+
+            fn prepaint(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                layout: &mut Self::RequestLayoutState,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> Self::PrepaintState {
+                (self.before_prepaint)(&mut self.img, &self.focus, window, cx);
+                self.img
+                    .prepaint(id, inspector_id, bounds, layout, window, cx)
+            }
+
+            fn paint(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                layout: &mut Self::RequestLayoutState,
+                hitbox: &mut Self::PrepaintState,
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                (self.before_paint)(&mut self.img, &self.focus, window, cx);
+                self.img
+                    .paint(id, inspector_id, bounds, layout, hitbox, window, cx)
+            }
+        }
+
+        let keep: Change = |_, _, _, _| {};
+        let restyle: Change = |img, _, _, _| {
+            img.style().text.color = Some(crate::red());
+            img.style().corner_radii.top_left = Some(px(6.).into());
+        };
+        let restyle_base: Change = |img, _, _, _| {
+            img.interactivity().base_style.text.color = Some(crate::red());
+            img.interactivity().base_style.corner_radii.top_left = Some(px(6.).into());
+        };
+        let focus: Change = |_, handle, window, cx| window.focus(handle, cx);
+        let (black, red, blue) = (crate::black(), crate::red(), crate::blue());
+
+        let cx = cx.add_empty_window();
+        let image = test_image_with_size(16, 16);
+        for (before_prepaint, before_paint, prepainted, painted, radius) in [
+            (keep, keep, black, black, px(2.)),
+            (restyle, keep, red, red, px(6.)),
+            (keep, restyle, black, red, px(6.)),
+            (keep, restyle_base, black, red, px(6.)),
+            (focus, keep, blue, blue, px(10.)),
+            (keep, focus, black, blue, px(10.)),
+            (restyle, focus, red, blue, px(10.)),
+        ] {
+            let colors = Rc::new(RefCell::new(Vec::new()));
+            let element_colors = colors.clone();
+            cx.update(|window, cx| window.blur(cx));
+            cx.draw(point(px(0.), px(0.)), size(px(50.), px(50.)), |_, cx| {
+                let focus = cx.focus_handle();
+                let prepaint_colors = element_colors.clone();
+                Changing {
+                    img: img(test_image(0))
+                        .size_full()
+                        .track_focus(&focus)
+                        .focus(|style| style.text_color(crate::blue()))
+                        .with_fallback(move || {
+                            let prepaint_colors = prepaint_colors.clone();
+                            let paint_colors = element_colors.clone();
+                            canvas(
+                                move |_, window, _| {
+                                    prepaint_colors.borrow_mut().push(window.text_style().color)
+                                },
+                                move |_, _, window, _| {
+                                    paint_colors.borrow_mut().push(window.text_style().color)
+                                },
+                            )
+                            .into_any_element()
+                        }),
+                    focus,
+                    before_prepaint,
+                    before_paint,
+                }
+            });
+            assert_eq!(*colors.borrow(), [prepainted, painted]);
+
+            cx.update(|window, cx| window.blur(cx));
+            cx.draw(point(px(0.), px(0.)), size(px(50.), px(50.)), |_, cx| {
+                let focus = cx.focus_handle();
+                Changing {
+                    img: img(image.clone())
+                        .size(px(32.))
+                        .rounded(px(2.))
+                        .track_focus(&focus)
+                        .focus(|style| style.rounded(px(10.))),
+                    focus,
+                    before_prepaint,
+                    before_paint,
+                }
+            });
+            cx.update(|window, _| {
+                let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+                assert_eq!(
+                    sprite.corner_radii.top_left,
+                    radius.scale(window.scale_factor())
+                );
+            });
+        }
     }
 }

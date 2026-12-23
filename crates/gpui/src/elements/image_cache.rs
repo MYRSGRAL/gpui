@@ -86,11 +86,11 @@ impl Element for ImageCacheElement {
         }
 
         let image_cache = self.image_cache_provider.provide(window, cx);
-        let mask = style.overflow_mask(bounds, window.rem_size());
+        let clip = window.overflow_clip(bounds, &style);
         window.with_image_cache(Some(image_cache), |window| {
             window.with_element_opacity(style.opacity, |window| {
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(mask, |window| {
+                    window.with_content_clip(clip, |window| {
                         for child in &mut self.children {
                             child.prepaint(window, cx);
                         }
@@ -120,9 +120,9 @@ impl Element for ImageCacheElement {
         window.with_image_cache(Some(image_cache), |window| {
             window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
-                    let mask = style.overflow_mask(bounds, window.rem_size());
+                    let clip = window.overflow_clip(bounds, &style);
                     window.with_text_style(style.text_style().cloned(), |window| {
-                        window.with_content_mask(mask, |window| {
+                        window.with_content_clip(clip, |window| {
                             for child in &mut self.children {
                                 child.paint(window, cx);
                             }
@@ -138,9 +138,9 @@ impl Element for ImageCacheElement {
 mod tests {
     use super::ImageCacheElement;
     use crate::{
-        Context, Entity, ImageSource, IntoElement, ListAlignment, ListState, Render,
-        RetainAllImageCache, TestAppContext, Window, black, canvas, image_cache, img, list, point,
-        prelude::*, px, red, size, uniform_list,
+        Bounds, Context, Entity, ImageSource, IntoElement, ListAlignment, ListState, Render,
+        RetainAllImageCache, ScaledPixels, TestAppContext, Window, black, canvas, div, image_cache,
+        img, list, point, prelude::*, px, red, size, uniform_list,
     };
     use http_client::FakeHttpClient;
     use std::{cell::Cell, rc::Rc};
@@ -182,6 +182,39 @@ mod tests {
                 panic!("expected only the background");
             };
             assert_eq!(background.background, black().opacity(0.5).into());
+        });
+    }
+
+    #[gpui::test]
+    fn children_are_clipped_inside_a_border_rounded_to_device_pixels(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let cache = cx.update(|_, cx| RetainAllImageCache::new(cx));
+        cx.update(|window, _| window.set_scale_factor(1.75));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            image_cache(cache)
+                .size(px(100.))
+                .border_1()
+                .border_color(red())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-10.))
+                        .left(px(-10.))
+                        .size(px(200.))
+                        .bg(black()),
+                )
+        });
+        cx.update(|window, _| {
+            let mut quads = window.rendered_frame.scene.quads.iter();
+            let child = quads
+                .find(|quad| quad.background == black().into())
+                .expect("the child should be painted");
+            // The border is 1.75 device pixels wide, painted as 2.
+            assert_eq!(
+                child.content_mask.bounds,
+                Bounds::new(point(2., 2.), size(171., 171.)).map(ScaledPixels)
+            );
         });
     }
 

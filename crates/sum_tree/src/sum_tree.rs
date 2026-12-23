@@ -480,14 +480,15 @@ impl<T: Item> SumTree<T> {
                         child_end.add_summary(item_summary, cx);
 
                         let comparison = target.cmp(&child_end, cx);
-                        let entry_found = if EXACT {
-                            comparison == Ordering::Equal
-                        } else {
-                            comparison == Ordering::Less
-                                || (comparison == Ordering::Equal && bias == Bias::Left)
-                        };
-                        if entry_found {
-                            return Some((item, child_end));
+                        if comparison == Ordering::Less
+                            || (comparison == Ordering::Equal && bias == Bias::Left)
+                        {
+                            let matches = !EXACT
+                                || match bias {
+                                    Bias::Left => comparison == Ordering::Equal,
+                                    Bias::Right => target.cmp(position, cx) == Ordering::Equal,
+                                };
+                            return matches.then_some((item, child_end));
                         }
 
                         *position = child_end;
@@ -1616,6 +1617,27 @@ mod tests {
     use super::*;
     use rand::{distr::StandardUniform, prelude::*};
     use std::cmp;
+
+    #[test]
+    fn find_exact_matches_cursor() {
+        let repeated = (0..24).map(|i| i / 3 * 2).collect();
+        for items in [vec![], vec![2u8, 4, 6], repeated] {
+            let tree = SumTree::from_iter(items, ());
+            for target in 0..=tree.summary().max + 1 {
+                for bias in [Bias::Left, Bias::Right] {
+                    let mut cursor = tree.cursor::<u8>(());
+                    let found = cursor.seek(&target, bias);
+                    let start = *cursor.start();
+                    let expected = if found {
+                        (start, cursor.end(), cursor.item())
+                    } else {
+                        (start, start, None)
+                    };
+                    assert_eq!(tree.find_exact::<u8, _>((), &target, bias), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn iter_reports_only_remaining_items() {

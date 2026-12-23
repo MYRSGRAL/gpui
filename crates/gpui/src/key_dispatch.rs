@@ -2004,6 +2004,13 @@ mod tests {
             cx.simulate_modifiers_change(Modifiers::none());
             assert!(!shift_held.get(), "release hidden by {binding:?}");
         }
+
+        let _interceptor =
+            cx.update(|_, cx| cx.intercept_keystrokes(|_, _, cx| cx.stop_propagation()));
+        cx.simulate_modifiers_change(Modifiers::shift());
+        assert!(shift_held.get());
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!shift_held.get(), "release hidden by an interceptor");
     }
 
     #[crate::test]
@@ -2029,7 +2036,7 @@ mod tests {
             &[ObservedKeystroke {
                 keystroke: Keystroke::parse("shift").expect("valid modifier"),
                 action_name: Some(TestAction.name()),
-                context_stack: Vec::new(),
+                context_stack: vec![terminal_context()],
             }]
         );
 
@@ -2047,6 +2054,35 @@ mod tests {
                 context_stack: vec![terminal_context()],
             }]
         );
+    }
+
+    #[crate::test]
+    fn test_replayed_keystrokes_report_the_context_they_were_pressed_in(cx: &mut TestAppContext) {
+        let (cx, action_count, _) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-b", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-b h", SecondaryTestAction, Some("Terminal")),
+            ],
+        );
+        let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
+        let ctrl_b = || ObservedKeystroke {
+            keystroke: Keystroke::parse("ctrl-b").expect("valid keystroke"),
+            action_name: Some(TestAction.name()),
+            context_stack: vec![terminal_context()],
+        };
+
+        // The chord times out.
+        cx.simulate_keystrokes("ctrl-b");
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(observed_keystrokes.take(), [ctrl_b()]);
+
+        // Another key breaks the chord.
+        cx.simulate_keystrokes("ctrl-b f2");
+        assert_eq!(action_count.get(), 2);
+        assert_eq!(observed_keystrokes.take()[0], ctrl_b());
     }
 
     #[crate::test]
@@ -2096,6 +2132,53 @@ mod tests {
         assert_eq!(*presses.borrow(), [false]);
         cx.simulate_keystrokes("f2");
         assert_eq!(*presses.borrow(), [false, true]);
+    }
+
+    #[crate::test]
+    fn a_replayed_modifier_tap_is_not_a_key_press(cx: &mut TestAppContext) {
+        struct View {
+            focus: FocusHandle,
+            presses: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::InteractiveElement as _;
+                let presses = self.presses.clone();
+                crate::div()
+                    .track_focus(&self.focus)
+                    .on_key_down(move |event, _, _| {
+                        presses.borrow_mut().push(event.keystroke.key.clone());
+                    })
+            }
+        }
+
+        let presses = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            window.activate_window();
+            View {
+                focus,
+                presses: presses.clone(),
+            }
+        });
+        cx.run_until_parked();
+
+        simulate_modifier_tap(cx, Modifiers::shift());
+        assert!(presses.borrow().is_empty());
+
+        cx.update(|_, cx| cx.bind_keys([KeyBinding::new("shift shift", TestAction, None)]));
+        // The chord times out.
+        simulate_modifier_tap(cx, Modifiers::shift());
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert!(presses.borrow().is_empty(), "{presses:?}");
+
+        // Another key breaks the chord.
+        simulate_modifier_tap(cx, Modifiers::shift());
+        cx.simulate_keystrokes("x");
+        assert_eq!(*presses.borrow(), ["x"]);
     }
 
     #[crate::test]
