@@ -1081,13 +1081,25 @@ impl BoundsTree {
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
+        self.insert_with_min_order(new_bounds, kind, max_shared_kind, 1)
+    }
+
+    /// Ограничивает порядок снизу с учётом зависимостей между непересекающимися областями.
+    #[inline(always)]
+    pub(super) fn insert_with_min_order(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+        min_order: u32,
+    ) -> u32 {
         if new_bounds.is_empty() {
-            return 1;
+            return min_order.max(1);
         }
         if self.max_leaf.is_some() {
-            self.insert_indexed(new_bounds, kind, max_shared_kind)
+            self.insert_indexed(new_bounds, kind, max_shared_kind, min_order)
         } else {
-            self.insert_initial(new_bounds, kind, max_shared_kind)
+            self.insert_initial(new_bounds, kind, max_shared_kind, min_order)
         }
     }
 
@@ -1096,15 +1108,16 @@ impl BoundsTree {
         new_bounds: Bounds<ScaledPixels>,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
+        min_order: u32,
     ) -> u32 {
-        if self.defer(new_bounds, kind, max_shared_kind) {
+        if min_order <= 1 && self.defer(new_bounds, kind, max_shared_kind) {
             return 1;
         }
         for index in 0..self.pending.len() {
-            self.insert_indexed(self.pending[index], self.pending_kind, self.pending_kind);
+            self.insert_indexed(self.pending[index], self.pending_kind, self.pending_kind, 1);
         }
         self.clear_pending();
-        self.insert_indexed(new_bounds, kind, max_shared_kind)
+        self.insert_indexed(new_bounds, kind, max_shared_kind, min_order)
     }
 
     fn defer(
@@ -1163,6 +1176,7 @@ impl BoundsTree {
         new_bounds: Bounds<ScaledPixels>,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
+        min_order: u32,
     ) -> u32 {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
         let max_intersecting = self.find_max_key(&new_bounds);
@@ -1172,7 +1186,8 @@ impl BoundsTree {
                 max_key.ordering()
             }
             Some((max_key, _)) => max_key.ordering() + 1,
-        };
+        }
+        .max(min_order);
         let key = Key::new(ordering, kind);
 
         // Any query intersecting the new bounds would also intersect the winner,

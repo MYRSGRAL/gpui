@@ -1305,6 +1305,80 @@ mod backdrop_effects {
         Ok(())
     }
 
+    fn paint_disjoint_kept_effects(scene: &mut Scene) {
+        let kept = test_effects::kept_image([16, 64]);
+        let mut writer =
+            test_effects::image_over(test_effects::green_image(), [0., 0., 16., 64.], SIZE);
+        writer.steps.extend(test_effects::keep(kept.clone()).steps);
+        paint(scene, writer, whole_frame());
+        paint(
+            scene,
+            test_effects::image_over(kept, [32., 0., 16., 64.], SIZE),
+            whole_frame(),
+        );
+    }
+
+    #[test]
+    fn a_disjoint_effect_reads_a_kept_image_from_the_same_frame() -> Result<()> {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
+        paint_disjoint_kept_effects(&mut scene);
+
+        let image = render(&mut scene)?;
+        assert_pixel(&image, 8, 32, GREEN);
+        assert_pixel(&image, 40, 32, [255, 0, 255, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_quad_covers_part_of_a_disjoint_kept_reader() -> Result<()> {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
+        let shadow_bounds = clip(0., 0., 16., 64.).bounds;
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.),
+            bounds: shadow_bounds,
+            corner_radii: Corners::default(),
+            content_mask: whole_frame(),
+            color: gpui::black(),
+            shape_bounds: shadow_bounds,
+            shape_corner_radii: Corners::default(),
+            inset: false.into(),
+            corner_curve: CornerCurve::default(),
+            pad: 0,
+        });
+        paint_disjoint_kept_effects(&mut scene);
+        scene.insert_primitive(solid_quad(40., 0., 8., 64., gpui::white()));
+
+        let image = render(&mut scene)?;
+        assert_pixel(&image, 8, 32, GREEN);
+        assert_pixel(&image, 36, 32, [255, 0, 255, 255]);
+        assert_pixel(&image, 44, 32, WHITE);
+        Ok(())
+    }
+
+    #[test]
+    fn kept_image_accesses_conflict_when_an_effect_writes_a_shared_image() {
+        let kept = test_effects::kept_image([16, 64]);
+        let other_kept = test_effects::kept_image([16, 64]);
+        let writer = test_effects::keep(kept.clone());
+        let reader = test_effects::image_over(kept, [32., 0., 16., 64.], SIZE);
+        let other_writer = test_effects::keep(other_kept.clone());
+        let other_reader = test_effects::image_over(other_kept, [48., 0., 16., 64.], SIZE);
+
+        let conflicts = writer.kept_image_conflicts();
+        assert!(conflicts(&reader));
+        assert!(conflicts(&writer));
+        assert!(!conflicts(&other_reader));
+        assert!(!conflicts(&other_writer));
+
+        let conflicts = reader.kept_image_conflicts();
+        assert!(conflicts(&writer));
+        assert!(!conflicts(&reader));
+        assert!(!conflicts(&other_writer));
+    }
+
     #[test]
     fn an_effect_draws_only_inside_its_clip() -> Result<()> {
         let mut scene = Scene::default();

@@ -167,13 +167,30 @@ impl Run<'_> {
 
 /// Splits items that follow each other into groups in which none reads what an earlier one draws.
 pub(super) fn groups<T>(items: &[T], reads: impl Fn(&T, &T) -> bool) -> impl Iterator<Item = &[T]> {
+    groups_by(items, move |item, earlier| {
+        earlier.iter().any(|other| reads(item, other))
+    })
+}
+
+/// Разбивает последовательность на группы без пересечения областей и конфликтов доступа к Kept.
+fn job_groups<'a, 'effect>(jobs: &'a [Job<'effect>]) -> impl Iterator<Item = &'a [Job<'effect>]> {
+    groups_by(jobs, |job, earlier| {
+        let effect = job.effect;
+        let kept_conflicts = effect.kept_image_conflicts();
+        earlier.iter().any(|other| {
+            effect.bounds.intersects(&other.effect.bounds) || kept_conflicts(other.effect)
+        })
+    })
+}
+
+fn groups_by<T>(items: &[T], conflicts: impl Fn(&T, &[T]) -> bool) -> impl Iterator<Item = &[T]> {
     let mut rest = items;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
         let len = (1..rest.len())
-            .find(|&index| rest[..index].iter().any(|other| reads(&rest[index], other)))
+            .find(|&index| conflicts(&rest[index], &rest[..index]))
             .unwrap_or(rest.len());
         let (group, tail) = rest.split_at(len);
         rest = tail;
@@ -408,9 +425,7 @@ impl Effects {
         self.run += 1;
         self.release_dead_images();
         let mut result = Ok(());
-        for group in groups(jobs, |job, other| {
-            job.effect.bounds.intersects(&other.effect.bounds)
-        }) {
+        for group in job_groups(jobs) {
             result = self.run_group(device, command_buffer, frame, group);
             // Metal keeps the order of accesses to a texture, so the next group can use them again.
             for pooled in &mut self.pool {

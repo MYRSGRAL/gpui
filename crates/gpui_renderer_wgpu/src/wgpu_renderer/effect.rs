@@ -216,7 +216,7 @@ enum Resource {
     Buffer(wgpu::Buffer, u64, u64),
 }
 
-/// Splits effects that follow each other into groups in which no effect reads what another draws.
+/// Разбивает последовательность на группы без пересечения пикселей и конфликтов доступа к Kept.
 pub(super) fn groups<'a>(effects: &[&'a PlacedEffect]) -> Vec<Vec<&'a PlacedEffect>> {
     // Two effects can share a pixel at an edge even if their bounds don't meet.
     let pixels = |placed: &PlacedEffect| {
@@ -229,8 +229,13 @@ pub(super) fn groups<'a>(effects: &[&'a PlacedEffect]) -> Vec<Vec<&'a PlacedEffe
     let mut groups: Vec<Vec<&PlacedEffect>> = Vec::new();
     for &placed in effects {
         let bounds = pixels(placed);
+        let kept_conflicts = placed.effect.kept_image_conflicts();
         match groups.last_mut() {
-            Some(group) if group.iter().all(|other| !pixels(other).intersects(&bounds)) => {
+            Some(group)
+                if group.iter().all(|other| {
+                    !pixels(other).intersects(&bounds) && !kept_conflicts(&other.effect)
+                }) =>
+            {
                 group.push(placed)
             }
             _ => groups.push(vec![placed]),

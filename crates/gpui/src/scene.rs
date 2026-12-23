@@ -18,14 +18,17 @@ pub use damage::{Damage, DamageRegion, FrameDamage, FrameTarget, MAX_DAMAGE_REGI
 pub use painted_frame::PaintedFrame;
 
 use bounds_tree::{BoundsTree, TargetReadIndex};
-use gpui_util::{canonical_float_bits, collections::FxHashSet};
+use gpui_util::{
+    canonical_float_bits,
+    collections::{FxHashMap, FxHashSet},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, BackdropEffect, Background, Bounds, Corners, Edges, Hsla, Path,
-    PathCurve, PathTile, Pixels, PlacedEffect, Point, ScaledPixels, TimedTransformation,
-    TransformationMatrix, path::PathTiles, point, size,
+    AtlasTextureId, AtlasTile, BackdropEffect, Background, Bounds, Corners, Edges, EffectImage,
+    EffectStep, Hsla, Path, PathCurve, PathTile, Pixels, PlacedEffect, Point, ScaledPixels,
+    TimedTransformation, TransformationMatrix, path::PathTiles, point, size,
 };
 use smallvec::SmallVec;
 use std::{
@@ -284,6 +287,7 @@ pub struct Scene {
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
+    kept_image_orders: Option<Box<KeptImageOrderTable>>,
     layer_stack: Vec<usize>,
     layers: VecDeque<Layer>,
     painted_native_views: PaintedNativeViews,
@@ -307,6 +311,27 @@ pub struct Scene {
     frame_peaks: FramePeaks,
     retention: SceneRetention,
     direct_layer: Option<DirectLayer>,
+}
+
+#[derive(Default)]
+struct KeptImageOrderTable {
+    // Идентичность изображения сохраняется, пока эффекты кадра держат Rc.
+    orders: FxHashMap<*const EffectImage, KeptImageOrders>,
+    retention: BufferRetention,
+}
+
+impl KeptImageOrderTable {
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.orders.capacity() * size_of::<(*const EffectImage, KeptImageOrders)>()
+    }
+}
+
+#[derive(Default)]
+struct KeptImageOrders {
+    read: DrawOrder,
+    write: DrawOrder,
 }
 
 #[derive(Default)]
@@ -418,6 +443,14 @@ impl Scene {
             .clear(&mut self.retention.native_view_overflow);
 
         self.primitive_bounds.clear();
+        if let Some(kept) = &mut self.kept_image_orders {
+            let used = kept.orders.len();
+            kept.orders.clear();
+            shrink_map(&mut kept.orders, &mut kept.retention, used);
+            if kept.orders.capacity() == 0 {
+                self.kept_image_orders = None;
+            }
+        }
 
         self.layer_stack.clear();
         shrink_vec(
@@ -497,6 +530,10 @@ impl Scene {
     fn allocated_bytes(&self) -> usize {
         self.layer_primitives.capacity() * size_of::<Primitive>()
             + self.primitive_bounds.allocated_bytes()
+            + self
+                .kept_image_orders
+                .as_deref()
+                .map_or(0, KeptImageOrderTable::allocated_bytes)
             + self.layer_stack.capacity() * size_of::<usize>()
             + self.layers.capacity() * size_of::<Layer>()
             + self.painted_native_views.overflow.capacity() * size_of::<NativeViewId>()
@@ -823,7 +860,10 @@ impl Scene {
             if primitives[i].is_barrier() {
                 self.insert_layer_part(primitives, &part);
                 part.clear();
-                self.insert_layer_part(primitives, &[i]);
+                let primitive = &primitives[i];
+                let order =
+                    self.primitive_order(primitive, primitive.clipped_bounds(), primitive.kind());
+                self.push_staged_primitive(i, primitive, order);
             } else {
                 part.push(i);
             }
@@ -924,10 +964,10 @@ impl Scene {
         } else if !self.layer_stack.is_empty() {
             self.stage_primitive(primitive, bounds_from_edges(left, top, right, bottom), kind);
         } else {
-            let order = self.primitive_bounds.insert(
+            let order = self.primitive_order(
+                &primitive,
                 bounds_from_edges(left, top, right, bottom),
                 kind,
-                kind.max_shared_kind(),
             );
             self.push_primitive_owned(primitive, order);
         }
@@ -970,14 +1010,73 @@ impl Scene {
                 kind,
             );
         } else {
-            let order = self.primitive_bounds.insert(
-                bounds_from_edges(left, top, right, bottom),
-                kind,
-                kind.max_shared_kind(),
-            );
+            let order =
+                self.primitive_order(primitive, bounds_from_edges(left, top, right, bottom), kind);
             self.push_primitive(primitive, order);
         }
         true
+    }
+
+    #[inline]
+    fn primitive_order(
+        &mut self,
+        primitive: &Primitive,
+        bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+    ) -> DrawOrder {
+        if let Primitive::Custom(custom) = primitive
+            && let Some(placed) = custom.effect()
+        {
+            return self.backdrop_effect_order(&placed.effect, bounds);
+        }
+        self.primitive_bounds
+            .insert(bounds, kind, kind.max_shared_kind())
+    }
+
+    fn backdrop_effect_order(
+        &mut self,
+        effect: &BackdropEffect,
+        bounds: Bounds<ScaledPixels>,
+    ) -> DrawOrder {
+        let reads = || effect.steps.iter().flat_map(EffectStep::kept_reads);
+        let writes = || effect.steps.iter().filter_map(EffectStep::kept_image);
+        let min_order = self.kept_image_orders.as_deref().map_or(1, |kept| {
+            reads()
+                .filter_map(|image| kept.orders.get(&Rc::as_ptr(image)))
+                .map(|orders| orders.write)
+                .chain(
+                    writes()
+                        .filter_map(|image| kept.orders.get(&Rc::as_ptr(image)))
+                        .map(|orders| orders.read.max(orders.write)),
+                )
+                .max()
+                .unwrap_or(1)
+        });
+        // Стабильная сортировка Custom сохраняет порядок вставки при равных ключах.
+        // Индекс сразу учитывает поднятый ключ при вставке перекрывающих примитивов.
+        let kind = PrimitiveKind::Custom;
+        let order = self.primitive_bounds.insert_with_min_order(
+            bounds,
+            kind,
+            kind.max_shared_kind(),
+            min_order,
+        );
+        for image in reads() {
+            let orders = self.kept_image_order_mut(image);
+            orders.read = orders.read.max(order);
+        }
+        for image in writes() {
+            self.kept_image_order_mut(image).write = order;
+        }
+        order
+    }
+
+    fn kept_image_order_mut(&mut self, image: &Rc<EffectImage>) -> &mut KeptImageOrders {
+        self.kept_image_orders
+            .get_or_insert_default()
+            .orders
+            .entry(Rc::as_ptr(image))
+            .or_default()
     }
 
     #[cold]
@@ -1074,9 +1173,7 @@ impl Scene {
             self.layer_primitives.push(primitive);
             layer.primitives.end = self.layer_primitives.len();
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
+            let order = self.primitive_order(&primitive, clipped_bounds, kind);
             self.push_primitive(&primitive, order);
         }
         true
@@ -3723,6 +3820,86 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_kept_effects_draw_in_order_below_a_later_quad() {
+        use crate::test_effects;
+
+        let rect = |x, width| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(0.)),
+            size: size(ScaledPixels(width), ScaledPixels(64.)),
+        };
+        let frame = rect(0., 64.);
+        let writer_bounds = rect(0., 16.);
+        let reader_bounds = rect(32., 16.);
+        let clip = ContentMask { bounds: frame };
+        let kept = test_effects::kept_image([16, 64]);
+
+        // Проверяем и прямую вставку, и вставку через разбиение слоя на части.
+        for in_layer in [false, true] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(Quad {
+                bounds: frame,
+                content_mask: clip,
+                background: crate::red().into(),
+                ..Default::default()
+            });
+            scene.insert_primitive(Shadow {
+                order: 0,
+                blur_radius: ScaledPixels(0.),
+                bounds: writer_bounds,
+                corner_radii: Corners::default(),
+                content_mask: clip,
+                color: crate::black(),
+                shape_bounds: writer_bounds,
+                shape_corner_radii: Corners::default(),
+                inset: false.into(),
+                corner_curve: CornerCurve::default(),
+                pad: 0,
+            });
+            if in_layer {
+                scene.push_layer();
+            }
+            scene.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(test_effects::keep(kept.clone())),
+                clip,
+            ));
+            scene.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(test_effects::image_over(
+                    kept.clone(),
+                    [32., 0., 16., 64.],
+                    [64, 64],
+                )),
+                clip,
+            ));
+            if in_layer {
+                scene.pop_layer();
+            }
+            scene.insert_primitive(Quad {
+                bounds: reader_bounds,
+                content_mask: clip,
+                background: crate::white().into(),
+                ..Default::default()
+            });
+            scene.finish();
+
+            let cover = scene
+                .quads
+                .iter()
+                .find(|quad| quad.bounds == reader_bounds)
+                .unwrap();
+            assert_eq!(
+                scene
+                    .customs
+                    .iter()
+                    .map(|custom| custom.bounds)
+                    .collect::<Vec<_>>(),
+                [writer_bounds, reader_bounds],
+                "in_layer={in_layer}, эффект должен сначала записать изображение"
+            );
+            assert!(cover.order > scene.customs[1].order, "in_layer={in_layer}");
+        }
+    }
+
+    #[test]
     fn nested_layers_are_drawn_above_their_parents() {
         // A layer has one draw order, so what it paints after a nested layer
         // still goes below that layer.
@@ -5136,6 +5313,80 @@ mod tests {
             paint_occluded_frame(&mut scene);
         }
         assert_eq!(scene.quads.capacity(), steady_quad_cap);
+    }
+
+    #[test]
+    fn kept_image_orders_shrink_after_sustained_low_usage() {
+        let mut scene = Scene::default();
+        let capacity = |scene: &Scene| {
+            scene
+                .kept_image_orders
+                .as_deref()
+                .map_or(0, |kept| kept.orders.capacity())
+        };
+        let paint_kept = |scene: &mut Scene| {
+            let effect = crate::test_effects::keep(crate::test_effects::kept_image([1, 1]));
+            let clip = ContentMask {
+                bounds: effect.bounds,
+            };
+            scene.insert_primitive(PaintCustom::backdrop_effect(Rc::new(effect), clip));
+        };
+
+        // Даже эффект без доступа к Kept обходится без таблицы зависимостей.
+        let effect = crate::test_effects::inversion([0., 0., 1., 1.], [1, 1]);
+        let clip = ContentMask {
+            bounds: effect.bounds,
+        };
+        scene.insert_primitive(PaintCustom::backdrop_effect(Rc::new(effect), clip));
+        assert!(scene.kept_image_orders.is_none());
+        scene.clear();
+
+        for _ in 0..2048 {
+            paint_kept(&mut scene);
+        }
+        let peak = capacity(&scene);
+        assert!(
+            peak * size_of::<(*const EffectImage, KeptImageOrders)>() > MAX_IDLE_SCENE_BUFFER_BYTES
+        );
+        let allocated = scene.allocated_bytes();
+        let kept = scene.kept_image_orders.take().unwrap();
+        let peak_bytes = kept.allocated_bytes();
+        assert_eq!(allocated - scene.allocated_bytes(), peak_bytes);
+        scene.kept_image_orders = Some(kept);
+
+        scene.clear();
+        for _ in 0..SCENE_BUFFER_SHRINK_FRAMES {
+            scene.clear();
+        }
+        assert_eq!(capacity(&scene), peak);
+
+        for _ in 0..SCENE_BUFFER_SHRINK_FRAMES - 1 {
+            scene.insert_primitive(quad(0.));
+            scene.clear();
+        }
+        assert_eq!(capacity(&scene), peak);
+
+        scene.insert_primitive(quad(0.));
+        scene.clear();
+        assert!(scene.kept_image_orders.is_none());
+
+        paint_kept(&mut scene);
+        let small_capacity = capacity(&scene);
+        assert!(small_capacity > 0);
+        for _ in 0..SCENE_BUFFER_SHRINK_FRAMES {
+            scene.clear();
+            paint_kept(&mut scene);
+        }
+        assert_eq!(capacity(&scene), small_capacity);
+        let small_bytes = scene
+            .kept_image_orders
+            .as_deref()
+            .unwrap()
+            .allocated_bytes();
+        eprintln!(
+            "Таблица Kept: пиковая ёмкость {peak} ({peak_bytes} байт), \
+             после простоя 0 байт, малый кадр {small_capacity} ({small_bytes} байт)"
+        );
     }
 
     #[test]
