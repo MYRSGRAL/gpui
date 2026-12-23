@@ -249,6 +249,21 @@ mod image_tests {
     }
 
     #[test]
+    fn animated_webp_loop_count_includes_the_first_play() {
+        let mut bytes = ANIMATED_WEBP.to_vec();
+        let count = bytes
+            .windows(4)
+            .position(|chunk| chunk == b"ANIM")
+            .expect("ANIM")
+            + 12;
+        for (plays, repeats) in [(0_u16, None), (1, Some(0)), (2, Some(1))] {
+            bytes[count..count + 2].copy_from_slice(&plays.to_le_bytes());
+            let image = decode(&bytes, 0, 4).expect("WebP");
+            assert_eq!(image.repeat_count, repeats);
+        }
+    }
+
+    #[test]
     fn test_animated_webp_over_limit_is_rejected() {
         // The limit applies to one 1x1 frame, not to the two frames together. An animation
         // ignores the limit for still images, whatever its value.

@@ -5,8 +5,8 @@ use crate::{
 use anyhow::{Context as _, Result};
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::error::UnsupportedErrorKind;
-use image::metadata::Orientation;
-use image::{DynamicImage, Frame, Rgba, RgbaImage};
+use image::metadata::{LoopCount, Orientation};
+use image::{AnimationDecoder as _, DynamicImage, Frame, Rgba, RgbaImage};
 use smallvec::SmallVec;
 use std::io::Cursor;
 use std::sync::LazyLock;
@@ -163,7 +163,12 @@ impl ImageDecoder for DefaultImageDecoder {
                 let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
                 if decoder.has_animation() {
                     let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-                    decode_animated_frames(decoder, "WebP", max_frame_bytes)?
+                    // В WebP первый показ входит в счётчик, в GIF он идёт до повторов.
+                    let repeats = match decoder.loop_count() {
+                        LoopCount::Infinite => None,
+                        LoopCount::Finite(count) => Some(count.get() - 1),
+                    };
+                    decode_animated_frames(decoder, "WebP", max_frame_bytes, repeats)?
                 } else {
                     decode_static_image(decoder, max_image_bytes)?
                 }
@@ -233,6 +238,7 @@ fn decode_animated_frames<'a>(
     decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
     format_name: &str,
     max_frame_bytes: u64,
+    repeat_count: Option<u32>,
 ) -> Result<RenderImage> {
     check_decoded_size(&decoder, max_frame_bytes)?;
     let mut frames = SmallVec::new();
@@ -267,7 +273,7 @@ fn decode_animated_frames<'a>(
         anyhow::bail!("{format_name} could not be decoded: all frames failed");
     }
 
-    Ok(RenderImage::from_frame_data(frames))
+    Ok(RenderImage::from_frame_data(frames, repeat_count))
 }
 
 fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
@@ -284,7 +290,11 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
     let mut limits = image::Limits::no_limits();
     limits.max_alloc = Some(decoder_budget);
     decoder.set_limits(limits)?;
-    decode_animated_frames(decoder, "GIF", max_frame_bytes)
+    let repeats = match decoder.loop_count() {
+        LoopCount::Infinite => None,
+        LoopCount::Finite(count) => Some(count.get()),
+    };
+    decode_animated_frames(decoder, "GIF", max_frame_bytes, repeats)
 }
 
 #[cfg(test)]

@@ -238,6 +238,8 @@ pub struct RenderImage {
     /// The parsed SVG this image was rasterized from, if any, so it can be
     /// rasterized again at the size it is painted at.
     pub(crate) svg: Option<Arc<ParsedSvg>>,
+    /// Число возвратов к первому кадру после первого показа. None означает показ без ограничения.
+    pub(crate) repeat_count: Option<u32>,
     data: SmallVec<[ImageFrame; 1]>,
 }
 
@@ -247,6 +249,7 @@ impl PartialEq for RenderImage {
             id,
             scale_factor: _,
             svg: _,
+            repeat_count: _,
             data: _,
         } = self;
         *id == other.id
@@ -271,14 +274,15 @@ impl RenderImage {
 
     /// Create a still image or animation in playback order.
     pub fn from_frames(data: impl IntoIterator<Item = ImageFrame>) -> Self {
-        Self::from_frame_data(data.into_iter().collect())
+        Self::from_frame_data(data.into_iter().collect(), None)
     }
 
-    fn from_frame_data(data: SmallVec<[ImageFrame; 1]>) -> Self {
+    fn from_frame_data(data: SmallVec<[ImageFrame; 1]>, repeat_count: Option<u32>) -> Self {
         Self {
             id: ImageId::next(),
             scale_factor: 1.0,
             svg: None,
+            repeat_count,
             data,
         }
     }

@@ -157,6 +157,7 @@ struct ImgState {
     /// The image that `frame_index` and `last_frame_time` belong to.
     image_id: Option<ImageId>,
     frame_index: usize,
+    remaining_repeats: Option<u32>,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Option<Task<()>>)>,
     /// The re-render that shows the next frame, and when it is due.
@@ -232,7 +233,9 @@ impl Element for Img {
                                 if state.image_id != Some(data.id) {
                                     state.image_id = Some(data.id);
                                     state.frame_index = 0;
+                                    state.remaining_repeats = data.repeat_count;
                                     state.last_frame_time = None;
+                                    state.next_frame = None;
                                 }
                                 if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
@@ -246,6 +249,11 @@ impl Element for Img {
                                             if elapsed >= frame_duration {
                                                 state.frame_index =
                                                     (state.frame_index + 1) % frame_count;
+                                                if state.frame_index == 0
+                                                    && let Some(left) = &mut state.remaining_repeats
+                                                {
+                                                    *left -= 1;
+                                                }
                                                 // Carry a late redraw into the next frame, but
                                                 // don't replay the time lost in a stall.
                                                 let late = elapsed - frame_duration;
@@ -266,6 +274,12 @@ impl Element for Img {
                                     }
                                 } else {
                                     state.last_frame_time = None;
+                                }
+                                if state.remaining_repeats == Some(0)
+                                    && state.frame_index == frame_count - 1
+                                {
+                                    state.last_frame_time = None;
+                                    state.next_frame = None;
                                 }
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
@@ -1470,6 +1484,52 @@ mod tests {
         window.background_executor.advance_clock(delay);
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "image")]
+    #[gpui::test]
+    fn finite_gif_stops_on_the_last_frame(cx: &mut TestAppContext) {
+        use crate::{DefaultImageDecoder, ImageDecodeLimits, ImageDecoder as _};
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            encoder.set_repeat(Repeat::Finite(1)).expect("повтор");
+            let frames = [0, 255].map(|shade| {
+                image::Frame::new(image::RgbaImage::from_pixel(
+                    1,
+                    1,
+                    image::Rgba([shade, 0, 0, 255]),
+                ))
+            });
+            encoder.encode_frames(frames).expect("кадры GIF");
+        }
+        let image = DefaultImageDecoder
+            .decode(&bytes, None, ImageDecodeLimits::default())
+            .expect("декодирование GIF")
+            .expect("формат GIF");
+
+        struct View(Arc<RenderImage>, Arc<AtomicUsize>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(img(self.0.clone()).id(TEST_IMG_ID))
+                    .child(record_frame_index(self.1.clone()))
+            }
+        }
+
+        let delay = image.frame_duration(0);
+        let observed = Arc::new(AtomicUsize::new(usize::MAX));
+        let (_, window) = cx.add_window_view(|_, _| View(Arc::new(image), observed.clone()));
+        window.update(|window, _| window.activate_window());
+        for expected in [0, 1, 0, 1, 1, 1] {
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(observed.load(Ordering::SeqCst), expected);
+            window.background_executor.advance_clock(delay);
+        }
     }
 
     #[gpui::test]
