@@ -277,8 +277,6 @@ struct InstanceBindings {
     quad_range: Range<usize>,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
-    // При нескольких областях геометрия загружается один раз для всех проходов.
-    shared_paths: Option<Vec<bool>>,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
@@ -599,30 +597,31 @@ struct PathScratch {
     paints: Vec<PathPaint>,
     curves: Vec<PathCurve>,
     tiles: Vec<PathTile>,
+    // В отличие от загруженной геометрии, счётчики нужны до последнего прохода.
+    tile_counts: Vec<usize>,
     low_usage_frames: u32,
     peak_low_paints: usize,
     peak_low_curves: usize,
     peak_low_tiles: usize,
+    low_count_frames: u32,
+    peak_low_counts: usize,
 }
 
 impl PathScratch {
-    fn prepare(
-        &mut self,
-        paths: &[PaintedPath],
-        scissors: &[Option<Scissor>],
-    ) -> Option<Vec<bool>> {
+    fn prepare(&mut self, paths: &[PaintedPath], scissors: &[Option<Scissor>]) {
         self.paints.clear();
         self.curves.clear();
         self.tiles.clear();
+        self.tile_counts.clear();
         if paths.is_empty() || scissors.is_empty() {
-            return None;
+            return;
         }
         if matches!(scissors, [None]) {
             self.paints.reserve(paths.len());
             for path in paths {
                 path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
             }
-            return None;
+            return;
         }
 
         let regions = scissors
@@ -631,19 +630,68 @@ impl PathScratch {
             .copied()
             .map(DamageRect::from_scissor)
             .collect::<SmallVec<[_; MAX_DAMAGE_REGIONS]>>();
-        let mut shared = (regions.len() > 1).then(|| Vec::with_capacity(paths.len()));
-        for path in paths {
-            let visible = regions
+        self.tile_counts.resize(paths.len(), 0);
+        for (index, path) in paths.iter().enumerate() {
+            if regions
                 .iter()
-                .any(|rect| rect.intersects_clipped(path.bounds(), path.content_mask()));
-            if let Some(shared) = &mut shared {
-                shared.push(visible);
-            }
-            if visible {
-                path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
+                .any(|rect| rect.intersects_clipped(path.bounds(), path.content_mask()))
+            {
+                self.tile_counts[index] = self.append_damaged_path(path, &regions);
             }
         }
-        shared
+    }
+
+    fn append_damaged_path(&mut self, path: &PaintedPath, regions: &[DamageRect]) -> usize {
+        let tile_count = path.tile_count();
+        if tile_count == 0 {
+            return 0;
+        }
+
+        let tile_start = self.tiles.len();
+        let curve_start = self.curves.len();
+        path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
+        if regions
+            .iter()
+            .any(|rect| rect.contains_bounds(path.bounds()))
+        {
+            return tile_count;
+        }
+
+        let mask = path.content_mask().bounds;
+        let clipped = regions
+            .iter()
+            .filter_map(|rect| rect.clipped_to(mask))
+            .collect::<SmallVec<[_; MAX_DAMAGE_REGIONS]>>();
+        // Списки кривых идут в порядке тайлов, поэтому их можно сдвигать к началу.
+        let mut kept_tiles = tile_start;
+        let mut kept_curves = curve_start;
+        for index in tile_start..self.tiles.len() {
+            let tile = &self.tiles[index];
+            if !clipped.iter().any(|rect| rect.intersects_tile(tile)) {
+                continue;
+            }
+            let count = tile.curve_count as usize;
+            if kept_tiles != index {
+                let start = tile.curve_start as usize;
+                if count > 0 && start != kept_curves {
+                    self.curves.copy_within(start..start + count, kept_curves);
+                }
+                self.tiles[kept_tiles] = PathTile {
+                    curve_start: kept_curves as u32,
+                    ..*tile
+                };
+            }
+            kept_tiles += 1;
+            kept_curves += count;
+        }
+        // Повторная подготовка этого пути потребует места до уплотнения.
+        self.record_frame_usage();
+        self.tiles.truncate(kept_tiles);
+        self.curves.truncate(kept_curves);
+        if kept_tiles == tile_start {
+            self.paints.pop();
+        }
+        kept_tiles - tile_start
     }
 
     fn allocated_bytes(&self) -> usize {
@@ -660,6 +708,7 @@ impl PathScratch {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<PathTile>()),
             )
+            .saturating_add(self.tile_counts.capacity() * size_of::<usize>())
     }
 
     fn used_bytes(&self) -> usize {
@@ -679,8 +728,26 @@ impl PathScratch {
     }
 
     fn finish_frame(&mut self) {
-        let allocated = self.allocated_bytes();
+        // Множество невидимых путей требует счётчиков, но не геометрии.
+        let count_bytes = self.tile_counts.capacity() * size_of::<usize>();
+        let allocated = self.allocated_bytes().saturating_sub(count_bytes);
         let used = self.used_bytes();
+        if count_bytes > MAX_IDLE_SCRATCH_BYTES
+            && self.tile_counts.len()
+                <= self.tile_counts.capacity() / INSTANCE_DATA_SHRINK_DIVISOR as usize
+        {
+            self.peak_low_counts = self.peak_low_counts.max(self.tile_counts.len());
+            self.low_count_frames += 1;
+            if self.low_count_frames >= INSTANCE_DATA_SHRINK_FRAMES {
+                self.tile_counts
+                    .shrink_to(self.peak_low_counts.saturating_mul(2));
+                self.low_count_frames = 0;
+                self.peak_low_counts = 0;
+            }
+        } else {
+            self.low_count_frames = 0;
+            self.peak_low_counts = 0;
+        }
         self.paints.clear();
         self.curves.clear();
         self.tiles.clear();
@@ -708,15 +775,9 @@ impl PathScratch {
     }
 
     fn record_frame_usage(&mut self) {
-        let allocated = self.allocated_bytes();
-        let used = self.used_bytes();
-        if allocated > MAX_IDLE_SCRATCH_BYTES
-            && used <= allocated / (INSTANCE_DATA_SHRINK_DIVISOR as usize)
-        {
-            self.peak_low_paints = self.peak_low_paints.max(self.paints.len());
-            self.peak_low_curves = self.peak_low_curves.max(self.curves.len());
-            self.peak_low_tiles = self.peak_low_tiles.max(self.tiles.len());
-        }
+        self.peak_low_paints = self.peak_low_paints.max(self.paints.len());
+        self.peak_low_curves = self.peak_low_curves.max(self.curves.len());
+        self.peak_low_tiles = self.peak_low_tiles.max(self.tiles.len());
     }
 
     fn release(&mut self) {
@@ -2670,16 +2731,14 @@ impl WgpuRendererCore {
                         );
                     }
                     PrimitiveBatch::Paths(range) => {
-                        let shared = instance_bindings
-                            .shared_paths
-                            .as_ref()
-                            .map(|paths| &paths[range.clone()]);
+                        let uploaded_counts =
+                            scissor.map(|_| &self.path_scratch.tile_counts[range.clone()]);
                         let mut bound = false;
                         path_tile_cursor = for_each_visible_path_tile_run(
                             &scene.paths[range],
                             path_tile_cursor,
-                            damage_rect,
-                            shared,
+                            instance_damage,
+                            uploaded_counts,
                             |run| {
                                 if !bound {
                                     pass.set_pipeline(
@@ -3067,7 +3126,7 @@ impl WgpuRendererCore {
         scissors: &[Option<Scissor>],
     ) -> Result<InstanceBindings> {
         let mut path_scratch = std::mem::take(&mut self.path_scratch);
-        let shared_paths = path_scratch.prepare(&scene.paths, scissors);
+        path_scratch.prepare(&scene.paths, scissors);
         path_scratch.record_frame_usage();
         let partial = scissors.iter().all(Option::is_some);
         let result = if partial {
@@ -3082,7 +3141,6 @@ impl WgpuRendererCore {
             let slices = scratch.slices(scene);
             let result = self.write_instances_with_paths(
                 &path_scratch,
-                shared_paths,
                 instance_offset,
                 slices,
                 scissors.len() == 1,
@@ -3093,7 +3151,6 @@ impl WgpuRendererCore {
             self.instance_scratch.active = false;
             self.write_instances_with_paths(
                 &path_scratch,
-                shared_paths,
                 instance_offset,
                 InstanceSlices::from_scene(scene),
                 false,
@@ -3108,7 +3165,6 @@ impl WgpuRendererCore {
     fn write_instances_with_paths(
         &mut self,
         path_scratch: &PathScratch,
-        shared_paths: Option<Vec<bool>>,
         instance_offset: &mut u64,
         slices: InstanceSlices<'_>,
         single_scissor: bool,
@@ -3129,7 +3185,6 @@ impl WgpuRendererCore {
                 slices.shadows,
             )?,
             path_tiles: self.write_path_tiles(path_scratch, &mut upload)?,
-            shared_paths,
             underlines: self.write_instance_binding(
                 "underlines_bind_group",
                 &mut upload,
@@ -6305,11 +6360,205 @@ mod tests {
         assert_eq!(runs, vec![0..1, 3..5]);
     }
 
+    fn perforated_path() -> anyhow::Result<gpui::Path> {
+        let point = |x, y| Point::new(gpui::px(x), gpui::px(y));
+        let mut builder = gpui::PathBuilder::fill();
+        for (left, top, right, bottom) in [(4., 4., 636., 176.), (238., 104., 402., 160.)] {
+            builder.add_polygon(
+                &[
+                    point(left, top),
+                    point(right, top),
+                    point(right, bottom),
+                    point(left, bottom),
+                ],
+                true,
+            );
+        }
+        for y in [22., 50., 78.] {
+            for column in 0..13 {
+                let x = 26. + column as f32 * 40.;
+                builder.move_to(point(x - 9., y));
+                builder.curve_to(point(x, y - 7.), point(x - 9., y - 7.));
+                builder.curve_to(point(x + 9., y), point(x + 9., y - 7.));
+                builder.curve_to(point(x, y + 7.), point(x + 9., y + 7.));
+                builder.curve_to(point(x - 9., y), point(x - 9., y + 7.));
+                builder.close();
+            }
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn wgpu_damaged_path_scratch_uploads_only_intersecting_tiles_and_curves() -> anyhow::Result<()>
+    {
+        let bounds = |x, y, w, h| {
+            Bounds::new(
+                Point::new(gpui::px(x), gpui::px(y)),
+                gpui::size(gpui::px(w), gpui::px(h)),
+            )
+        };
+        let full_mask = ContentMask {
+            bounds: bounds(0., 0., 640., 192.),
+        };
+        let middle_mask = ContentMask {
+            bounds: bounds(280., 8., 48., 24.),
+        };
+        let path = perforated_path()?;
+        let paths = [
+            PaintedPath::new(path.clone(), 1., full_mask, gpui::blue().into()),
+            PaintedPath::new(path.clone(), 1., middle_mask, gpui::red().into()),
+            PaintedPath::new(path, 1., full_mask, gpui::green().into()),
+        ];
+        let mut full = PathScratch::default();
+        full.prepare(&paths, &[None]);
+        let mut partial = PathScratch::default();
+        let curve = Some((16, 16, 16, 12));
+        let solid = Some((550, 120, 10, 10));
+        let hole = Some((308, 124, 16, 16));
+
+        for (scissors, has_curves, has_solid) in [
+            (&[curve, solid][..], true, true),
+            (&[hole][..], false, false),
+            (&[solid][..], false, true),
+            (&[curve][..], true, false),
+            (&[curve, solid][..], true, true),
+        ] {
+            let regions: Vec<_> = scissors
+                .iter()
+                .flatten()
+                .map(|&(x, y, w, h)| {
+                    // Запас в пиксель учитывает округление границ тайла при растеризации.
+                    scaled_bounds(x as f32 - 1., y as f32 - 1., w as f32 + 2., h as f32 + 2.)
+                })
+                .collect();
+            let mut expected = PathScratch::default();
+            let mut last_paint = None;
+            for &tile in &full.tiles {
+                let paint = full.paints[tile.paint as usize];
+                let tile_bounds = Bounds::from_corners(
+                    tile.top_left.map(ScaledPixels),
+                    tile.bottom_right.map(ScaledPixels),
+                )
+                .intersect(&paint.content_mask.bounds);
+                if !regions.iter().any(|region| region.intersects(&tile_bounds)) {
+                    continue;
+                }
+                if last_paint != Some(tile.paint) {
+                    expected.paints.push(paint);
+                    last_paint = Some(tile.paint);
+                }
+                expected.tiles.push(PathTile {
+                    paint: (expected.paints.len() - 1) as u32,
+                    curve_start: expected.curves.len() as u32,
+                    ..tile
+                });
+                let start = tile.curve_start as usize;
+                expected
+                    .curves
+                    .extend_from_slice(&full.curves[start..start + tile.curve_count as usize]);
+            }
+
+            assert_eq!(
+                expected.paints.len(),
+                if has_curves || has_solid { 2 } else { 0 }
+            );
+            assert_eq!(!expected.curves.is_empty(), has_curves, "{scissors:?}");
+            if has_solid {
+                assert!(expected.tiles.iter().any(|tile| tile.curve_count == 0));
+            }
+
+            partial.prepare(&paths, scissors);
+            assert!(
+                partial.used_bytes() < full.used_bytes() / 4,
+                "{scissors:?}: загружено {} байт из {}",
+                partial.used_bytes(),
+                full.used_bytes(),
+            );
+            assert_eq!(partial.paints, expected.paints, "{scissors:?}");
+            assert_eq!(partial.tiles, expected.tiles, "{scissors:?}");
+            assert_eq!(partial.curves, expected.curves, "{scissors:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_path_clips_each_region_and_keeps_reused_scratch() -> anyhow::Result<()> {
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(540.), gpui::px(192.)),
+            ),
+        };
+        let paths = [PaintedPath::new(
+            perforated_path()?,
+            1.,
+            mask,
+            gpui::red().into(),
+        )];
+        let mut scratch = PathScratch::default();
+        scratch.prepare(&paths, &[None]);
+        let required = (scratch.tiles.len(), scratch.curves.len());
+        scratch.curves.reserve(4096);
+        let left = Some((16, 16, 16, 12));
+        scratch.prepare(&paths, &[left]);
+        let visible = scratch.tiles.clone();
+        for _ in 0..INSTANCE_DATA_SHRINK_FRAMES {
+            scratch.prepare(&paths, &[left, Some((550, 120, 10, 10))]);
+            assert_eq!(scratch.tiles, visible);
+            scratch.record_frame_usage();
+            scratch.finish_frame();
+        }
+        assert!(scratch.tiles.capacity() >= required.0);
+        assert!(scratch.curves.capacity() >= required.1);
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_path_reclaims_idle_counts_and_geometry_independently() -> anyhow::Result<()> {
+        let mut scratch = PathScratch::default();
+        let entries = MAX_IDLE_SCRATCH_BYTES / size_of::<usize>() + 1;
+        scratch
+            .curves
+            .reserve(MAX_IDLE_SCRATCH_BYTES / size_of::<PathCurve>() + 1);
+        scratch.tile_counts.resize(entries, 0);
+        for _ in 0..INSTANCE_DATA_SHRINK_FRAMES {
+            scratch.record_frame_usage();
+            scratch.finish_frame();
+        }
+        assert_eq!(scratch.curves.capacity(), 0);
+        assert_eq!(scratch.tile_counts.len(), entries);
+
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                gpui::point(gpui::px(0.), gpui::px(0.)),
+                gpui::size(gpui::px(540.), gpui::px(192.)),
+            ),
+        };
+        let path = PaintedPath::new(perforated_path()?, 1., mask, gpui::red().into());
+        for _ in 0..INSTANCE_DATA_SHRINK_FRAMES {
+            scratch.prepare(std::slice::from_ref(&path), &[None]);
+            scratch.record_frame_usage();
+            scratch.finish_frame();
+        }
+        assert_eq!(scratch.tile_counts.capacity(), 0);
+        assert_ne!(scratch.curves.capacity(), 0);
+        Ok(())
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn wgpu_partial_redraw_matches_full_redraw_with_culled_paths() -> anyhow::Result<()> {
-        let viewport = device_size(128, 64);
-        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for uses_texture in [false, true] {
+            let renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            check_partial_path_redraw(renderer)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn check_partial_path_redraw(mut renderer: WgpuHeadlessRenderer) -> anyhow::Result<()> {
+        let viewport = device_size(640, 192);
         let path = |x: f32, width: f32, mask, color| -> anyhow::Result<PaintedPath> {
             let mut builder = gpui::PathBuilder::fill();
             builder.move_to(gpui::point(gpui::px(x), gpui::px(12.)));
@@ -6321,27 +6570,40 @@ mod tests {
                 builder.build()?,
                 1.0,
                 ContentMask { bounds: mask },
-                gpui::rgb(color).into(),
+                Hsla::from(gpui::rgb(color)).opacity(0.65).into(),
             ))
         };
-        let full_mask = Bounds::new(Point::default(), gpui::size(gpui::px(128.), gpui::px(64.)));
+        let full_mask = Bounds::new(Point::default(), gpui::size(gpui::px(640.), gpui::px(192.)));
         let middle_mask = Bounds::new(
             gpui::point(gpui::px(64.), gpui::px(8.)),
             gpui::size(gpui::px(16.), gpui::px(32.)),
         );
+        let backdrop = PaintedPath::new(
+            perforated_path()?,
+            1.,
+            ContentMask { bounds: full_mask },
+            linear_gradient(
+                75.,
+                linear_color_stop(gpui::rgb(0x41837b), 0.),
+                linear_color_stop(gpui::rgb(0x655b89), 1.),
+            ),
+        );
         let make_scene = |left, right, quad| -> anyhow::Result<Scene> {
             let mut scene = Scene::default();
-            scene.insert_primitive(test_quad(0., 0., 128., 64., gpui::rgb(0x293548).into()));
+            scene.insert_primitive(test_quad(0., 0., 640., 192., gpui::rgb(0x293548).into()));
+            scene.insert_primitive(test_quad(308., 124., 16., 16., gpui::rgb(quad).into()));
+            scene.insert_primitive(backdrop.clone());
             scene.insert_primitive(path(44., 16., full_mask, 0x3f7850)?);
             // Один путь пересекает обе области. У следующего видимая часть между ними.
-            scene.insert_primitive(path(16., 96., full_mask, 0x488bca)?);
-            scene.insert_primitive(path(8., 112., middle_mask, 0xe7bd62)?);
+            scene.insert_primitive(path(16., 592., full_mask, 0x488bca)?);
+            scene.insert_primitive(path(8., 608., middle_mask, 0xe7bd62)?);
             // Перекрытие с путями по обе стороны от quad разделяет их на два батча.
-            scene.insert_primitive(test_quad(8., 16., 112., 8., gpui::hsla(0.8, 0.6, 0.5, 0.5)));
-            scene.insert_primitive(path(12., 22., full_mask, left)?);
+            scene.insert_primitive(test_quad(8., 16., 608., 8., gpui::hsla(0.8, 0.6, 0.5, 0.5)));
+            if let Some(left) = left {
+                scene.insert_primitive(path(12., 22., full_mask, left)?);
+            }
             scene.insert_primitive(path(48., 24., full_mask, 0xa53b54)?);
-            scene.insert_primitive(path(94., 22., full_mask, right)?);
-            scene.insert_primitive(test_quad(12., 48., 22., 8., gpui::rgb(quad).into()));
+            scene.insert_primitive(path(582., 22., full_mask, right)?);
             scene.finish();
             let path_batches: Vec<_> = scene
                 .batches()
@@ -6350,7 +6612,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(path_batches, [0..3, 3..6]);
+            assert_eq!(path_batches, [0..4, 4..(6 + usize::from(left.is_some()))]);
             Ok(scene)
         };
         let damage = |x, y, width, height| {
@@ -6359,38 +6621,30 @@ mod tests {
                 device_size(width, height),
             )
         };
-        let path_damage = [damage(8, 8, 32, 28), damage(88, 8, 32, 28)];
-        let quad_damage = [damage(8, 44, 32, 16)];
-        let initial = make_scene(0x9e487d, 0x72a224, 0x2488a7)?;
-        let mut scratch = PathScratch::default();
-        for (regions, expected) in [
-            (path_damage.as_slice(), 3),
-            (&path_damage[..1], 2),
-            (quad_damage.as_slice(), 0),
-        ] {
-            let scissors = redraw_scissors(Some(regions), viewport);
-            scratch.prepare(&initial.paths, &scissors);
-            assert_eq!(scratch.paints.len(), expected);
-        }
+        let path_damage = [damage(8, 8, 32, 28), damage(576, 8, 32, 28)];
+        let quad_damage = [damage(308, 124, 16, 16)];
+        let initial = make_scene(Some(0x9e487d), 0x72a224, 0x2488a7)?;
         let mut previous = renderer.render_scene_to_image(&initial, viewport)?;
-        for (scene, rectangles, probes, case) in [
+        for (scene, rectangles, case) in [
             (
-                make_scene(0x8ac232, 0xd78148, 0x2488a7)?,
+                make_scene(Some(0x8ac232), 0xd78148, 0x2488a7)?,
                 path_damage.as_slice(),
-                &[24 * 128 + 20, 24 * 128 + 104][..],
                 "частичное обновление путей в двух областях",
             ),
             (
-                make_scene(0x9e487d, 0xd78148, 0x2488a7)?,
+                make_scene(None, 0xd78148, 0x2488a7)?,
                 &path_damage[..1],
-                &[24 * 128 + 20][..],
-                "обновление пути только в левой области",
+                "удаление пути только в левой области",
             ),
             (
-                make_scene(0x9e487d, 0xd78148, 0xea6666)?,
+                make_scene(None, 0xd78148, 0xea6666)?,
                 quad_damage.as_slice(),
-                &[52 * 128 + 20][..],
-                "обновление quad вне всех путей",
+                "обновление quad в отверстии большого пути",
+            ),
+            (
+                make_scene(Some(0x9e487d), 0x72a224, 0xea6666)?,
+                path_damage.as_slice(),
+                "возврат пути слева и обновление пути справа",
             ),
         ] {
             let target = renderer
@@ -6409,9 +6663,28 @@ mod tests {
             )?;
             let partial = renderer.read_image()?;
             let full = renderer.render_scene_to_image(&scene, viewport)?;
-            for &index in probes {
-                assert_ne!(previous.pixels()[index], full.pixels()[index], "{case}");
+            let mut changed = vec![false; rectangles.len()];
+            let width = viewport.width.0 as usize;
+            for (index, (before, after)) in previous.pixels().iter().zip(full.pixels()).enumerate()
+            {
+                if before != after {
+                    let point = Point::new(
+                        DevicePixels((index % width) as i32),
+                        DevicePixels((index / width) as i32),
+                    );
+                    let region = rectangles
+                        .iter()
+                        .position(|bounds| bounds.contains(&point))
+                        .unwrap_or_else(|| {
+                            panic!("{case}: пиксель {point:?} изменился вне damage")
+                        });
+                    changed[region] = true;
+                }
             }
+            assert!(
+                changed.into_iter().all(|region| region),
+                "{case}: пустое обновление"
+            );
             assert_images_within(&partial, &full, 0, case);
             previous = full;
         }
@@ -8224,7 +8497,6 @@ fn fs_main() -> @location(0) vec4<f32> {
         Ok(())
     }
 
-    #[cfg(not(target_family = "wasm"))]
     fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds {
             origin: Point {
@@ -8907,6 +9179,33 @@ impl DamageRect {
         }
     }
 
+    fn contains_bounds(self, bounds: Bounds<ScaledPixels>) -> bool {
+        bounds.origin.x.0 >= self.left
+            && bounds.origin.y.0 >= self.top
+            && bounds.right().0 <= self.right
+            && bounds.bottom().0 <= self.bottom
+    }
+
+    fn clipped_to(self, mask: Bounds<ScaledPixels>) -> Option<Self> {
+        let left = self.left.max(mask.origin.x.0);
+        let top = self.top.max(mask.origin.y.0);
+        let right = self.right.min(mask.right().0);
+        let bottom = self.bottom.min(mask.bottom().0);
+        (left < right && top < bottom).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    fn intersects_tile(self, tile: &PathTile) -> bool {
+        tile.top_left.x < self.right
+            && tile.top_left.y < self.bottom
+            && tile.bottom_right.x > self.left
+            && tile.bottom_right.y > self.top
+    }
+
     #[inline]
     fn intersects_clipped(
         self,
@@ -8978,11 +9277,14 @@ fn for_each_visible_path_tile_run(
     paths: &[PaintedPath],
     tiles_start: usize,
     damage: Option<DamageRect>,
-    shared: Option<&[bool]>,
+    uploaded_counts: Option<&[usize]>,
     mut draw: impl FnMut(Range<usize>),
 ) -> usize {
-    let Some(rect) = damage else {
-        let total: usize = paths.iter().map(PaintedPath::tile_count).sum();
+    let Some((rect, counts)) = damage.zip(uploaded_counts) else {
+        let total: usize = match uploaded_counts {
+            Some(counts) => counts.iter().sum(),
+            None => paths.iter().map(PaintedPath::tile_count).sum(),
+        };
         if total > 0 {
             draw(tiles_start..tiles_start + total);
         }
@@ -8990,16 +9292,13 @@ fn for_each_visible_path_tile_run(
     };
     let mut cursor = tiles_start;
     let mut run_start: Option<usize> = None;
-    for (index, path) in paths.iter().enumerate() {
-        let count = path.tile_count();
+    debug_assert_eq!(paths.len(), counts.len());
+    for (path, &count) in paths.iter().zip(counts) {
         if count == 0 {
             continue;
         }
         if rect.intersects_clipped(path.bounds(), path.content_mask()) {
             run_start.get_or_insert(cursor);
-        } else if !shared.is_some_and(|uploaded| uploaded[index]) {
-            // Пропущенный при загрузке путь не занимает тайлов и не разрывает диапазон.
-            continue;
         } else if let Some(start) = run_start.take() {
             draw(start..cursor);
         }
