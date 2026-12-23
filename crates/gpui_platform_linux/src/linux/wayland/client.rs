@@ -696,8 +696,12 @@ pub(crate) struct KeyRepeat {
 }
 
 impl KeyRepeat {
-    fn start(&mut self, keycode: Keycode) -> Option<u64> {
+    fn start(&mut self, keycode: Keycode, keymap_state: &xkb::State) -> Option<u64> {
         self.interval?;
+        if !keymap_state.get_keymap().key_repeats(keycode) {
+            self.current_keycode = None;
+            return None;
+        }
         self.current_id += 1;
         self.current_keycode = Some(keycode);
         Some(self.current_id)
@@ -2460,7 +2464,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             state.compose_state = Some(compose);
                         }
-                        if let Some(id) = state.repeat.start(keycode) {
+                        let WaylandClientState {
+                            keymap_state,
+                            repeat,
+                            ..
+                        } = &mut *state;
+                        if let Some(keymap) = keymap_state.as_ref()
+                            && let Some(id) = repeat.start(keycode, keymap)
+                        {
                             let input = PlatformInput::KeyDown(KeyDownEvent {
                                 keystroke: keystroke.clone(),
                                 is_held: true,
@@ -3823,12 +3834,32 @@ mod tests {
             )
         };
 
-        let key = Keycode::new(38);
-        let press = || client.wayland.0.borrow_mut().repeat.start(key);
+        let context = new_xkb_context().expect("контекст XKB");
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            TEST_KEYMAP.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("тестовая раскладка");
+        let repeatable = Keycode::new(38);
+        let non_repeatable = Keycode::new(56);
+        assert!(keymap.key_repeats(repeatable));
+        assert!(!keymap.key_repeats(non_repeatable));
+
+        let keymap_state = xkb::State::new(&keymap);
+        let press = |key| {
+            client
+                .wayland
+                .0
+                .borrow_mut()
+                .repeat
+                .start(key, &keymap_state)
+        };
         let interval = |id| client.state().repeat.interval_for(id);
 
         set_rate(25);
-        let first = press().expect("повтор включён");
+        let first = press(repeatable).expect("повтор включён");
         assert_eq!(interval(first), Some(Duration::from_millis(40)));
         set_rate(20);
         assert_eq!(interval(first), Some(Duration::from_millis(50)));
@@ -3837,11 +3868,18 @@ mod tests {
         set_rate(25);
         assert_eq!(interval(first), None);
 
-        let second = press().expect("повтор снова включён");
+        let second = press(repeatable).expect("повтор снова включён");
         assert_eq!(interval(first), None);
         assert_eq!(interval(second), Some(Duration::from_millis(40)));
+        assert_eq!(press(non_repeatable), None);
+        assert_eq!(interval(second), None);
+
+        let third = press(repeatable).expect("новое нажатие запускает повтор");
+        assert_eq!(interval(second), None);
+        assert_eq!(interval(third), Some(Duration::from_millis(40)));
         set_rate(0);
-        assert_eq!(press(), None);
+        assert_eq!(press(repeatable), None);
+        assert_eq!(press(non_repeatable), None);
     }
 
     #[test]
@@ -4221,10 +4259,13 @@ mod tests {
     }
 
     const TEST_KEYMAP: &str = "xkb_keymap {
-    xkb_keycodes \"gpui\" { <AC01> = 38; };
+    xkb_keycodes \"gpui\" { <AC01> = 38; <AB05> = 56; };
     xkb_types \"gpui\" { };
     xkb_compat \"gpui\" { };
-    xkb_symbols \"gpui\" { key <AC01> { [ a ] }; };
+    xkb_symbols \"gpui\" {
+        key <AC01> { [ a ], repeat = yes };
+        key <AB05> { [ b ], repeat = no };
+    };
 };";
 
     fn keymap_file(contents: &[u8]) -> OwnedFd {
