@@ -2077,7 +2077,12 @@ impl WgpuRendererCore {
         self.use_depth_format(depth_format);
         // Эффект может читать пиксели вне изменённой области. Сначала выбираем
         // области отрисовки, затем по ним же отбираем загружаемые пути.
-        let effects_on = scene.has_effects() && self.effects.usable(frame_texture);
+        let mut effects = scene
+            .customs
+            .iter()
+            .filter_map(gpui::PaintCustom::effect)
+            .peekable();
+        let effects_on = effects.peek().is_some() && self.effects.usable(frame_texture);
         let scissors = redraw_scissors(damage.filter(|_| !effects_on), size);
         let mut instance_offset = 0;
         let instance_bindings = self
@@ -2128,7 +2133,16 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
-        self.effects.begin_frame(effects_on);
+        let reads_frame = effects_on
+            && effects.any(|placed| {
+                placed
+                    .effect
+                    .steps
+                    .iter()
+                    .any(gpui::EffectStep::reads_frame)
+            });
+        self.effects
+            .begin_frame(&self.resources.device, reads_frame.then_some(frame_texture));
         for scissor in scissors {
             self.encode_scene(
                 &mut encoder,

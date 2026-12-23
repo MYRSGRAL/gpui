@@ -165,7 +165,11 @@ impl Effects {
         true
     }
 
-    pub(super) fn begin_frame(&mut self, has_effects: bool) {
+    pub(super) fn begin_frame(
+        &mut self,
+        device: &wgpu::Device,
+        frame_to_read: Option<&wgpu::Texture>,
+    ) {
         self.frame += 1;
         let frame = self.frame;
         self.pool
@@ -179,7 +183,9 @@ impl Effects {
         }
         self.images
             .retain(|_, image| image.owner.strong_count() > 0);
-        if !has_effects {
+        if let Some(frame) = frame_to_read {
+            self.ensure_snapshot(device, frame);
+        } else {
             self.snapshot = None;
         }
     }
@@ -206,7 +212,7 @@ impl Effects {
         group: &[&PlacedEffect],
     ) -> Result<()> {
         self.run += 1;
-        let snapshot = self.snapshot(device, frame.texture);
+        let snapshot = self.snapshot.clone();
         let mut runs = Vec::new();
         for placed in group {
             let effect = &placed.effect;
@@ -234,11 +240,17 @@ impl Effects {
         }
         let mut result = Ok(());
         while runs.iter().any(|run| run.step().is_some()) {
-            copy_stale_areas(encoder, frame.texture, &snapshot, &mut runs);
+            if let Some(snapshot) = &snapshot {
+                copy_stale_areas(encoder, frame.texture, snapshot, &mut runs);
+            }
             if let Err(error) = self
-                .run_computes(device, encoder, &snapshot, &mut runs)
-                .and_then(|()| self.run_offscreen_draws(device, encoder, &snapshot, &mut runs))
-                .and_then(|()| self.run_frame_draws(device, encoder, frame, &snapshot, &mut runs))
+                .run_computes(device, encoder, snapshot.as_ref(), &mut runs)
+                .and_then(|()| {
+                    self.run_offscreen_draws(device, encoder, snapshot.as_ref(), &mut runs)
+                })
+                .and_then(|()| {
+                    self.run_frame_draws(device, encoder, frame, snapshot.as_ref(), &mut runs)
+                })
             {
                 result = Err(error);
                 break;
@@ -272,14 +284,14 @@ impl Effects {
         }
     }
 
-    fn snapshot(&mut self, device: &wgpu::Device, frame: &wgpu::Texture) -> wgpu::Texture {
+    fn ensure_snapshot(&mut self, device: &wgpu::Device, frame: &wgpu::Texture) {
         // Copies may differ in sRGB-ness, and reads must not decode: the shaders work on the stored values.
         let format = frame.format().remove_srgb_suffix();
         if let Some(snapshot) = &self.snapshot
             && snapshot.size() == frame.size()
             && snapshot.format() == format
         {
-            return snapshot.clone();
+            return;
         }
         let snapshot = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("effect_snapshot"),
@@ -292,8 +304,7 @@ impl Effects {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.snapshot = Some(snapshot.clone());
-        snapshot
+        self.snapshot = Some(snapshot);
     }
 
     fn allocate(
@@ -599,7 +610,7 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        snapshot: &wgpu::Texture,
+        snapshot: Option<&wgpu::Texture>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -620,7 +631,7 @@ impl Effects {
                 let sources = Sources {
                     descriptions: &run.placed.effect.textures,
                     textures: &run.textures,
-                    snapshot: Some(snapshot),
+                    snapshot,
                     image: None,
                 };
                 self.encode_compute(device, &mut pass, step, &sources)?;
@@ -664,7 +675,7 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        snapshot: &wgpu::Texture,
+        snapshot: Option<&wgpu::Texture>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         for run in runs {
@@ -676,7 +687,7 @@ impl Effects {
                 let sources = Sources {
                     descriptions: &run.placed.effect.textures,
                     textures: &run.textures,
-                    snapshot: Some(snapshot),
+                    snapshot,
                     image: None,
                 };
                 self.draw_offscreen(device, encoder, step, &sources)?;
@@ -732,7 +743,7 @@ impl Effects {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         frame: &Frame<'_>,
-        snapshot: &wgpu::Texture,
+        snapshot: Option<&wgpu::Texture>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -764,7 +775,7 @@ impl Effects {
                     let sources = Sources {
                         descriptions: &run.placed.effect.textures,
                         textures: &run.textures,
-                        snapshot: Some(snapshot),
+                        snapshot,
                         image: None,
                     };
                     self.encode_draw(
@@ -1331,6 +1342,44 @@ mod tests {
         assert!(renderer.render_scene_to_image(&scene, size()).is_err());
         let rendered = renderer.render_scene_to_image(&scene, size())?;
         assert_eq!(pixel(&rendered, 48, 32), GREEN);
+        Ok(())
+    }
+
+    #[test]
+    fn only_effects_that_read_the_frame_keep_a_snapshot() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut image_only = Scene::default();
+        paint(
+            &mut image_only,
+            test_effects::image_over(test_effects::green_image(), [0., 0., 64., 64.], SIZE),
+            64.,
+        );
+        image_only.finish();
+
+        let mut mixed = Scene::default();
+        paint(
+            &mut mixed,
+            test_effects::image_over(test_effects::green_image(), [0., 0., 64., 64.], SIZE),
+            64.,
+        );
+        paint(
+            &mut mixed,
+            test_effects::inversion([0., 0., 32., 64.], SIZE),
+            64.,
+        );
+        mixed.finish();
+
+        let magenta = [255, 0, 255, 255];
+        for (scene, reads_frame, left) in [
+            (&image_only, false, GREEN),
+            (&mixed, true, magenta),
+            (&image_only, false, GREEN),
+        ] {
+            let image = renderer.render_scene_to_image(scene, size())?;
+            assert_eq!(renderer.core.effects.snapshot.is_some(), reads_frame);
+            assert_eq!(pixel(&image, 48, 32), GREEN);
+            assert_eq!(pixel(&image, 16, 32), left);
+        }
         Ok(())
     }
 
