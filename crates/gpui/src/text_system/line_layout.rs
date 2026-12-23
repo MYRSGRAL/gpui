@@ -1109,10 +1109,19 @@ impl LineLayout {
     fn with_clusters<'a>(&self, clusters: impl IntoIterator<Item = &'a LineCluster>) -> Self {
         let mut runs: Vec<ShapedRun> = Vec::new();
         let mut width = Pixels::ZERO;
-        let mut previous = None;
+        let mut previous: Option<&LineCluster> = None;
         for cluster in clusters {
-            let mut continues =
-                std::mem::replace(&mut previous, cluster.placement) == cluster.placement;
+            let order = match cluster.placement {
+                Some((_, WritingDirection::LeftToRight)) => GlyphIndexOrder::Ascending,
+                Some((_, WritingDirection::RightToLeft)) => GlyphIndexOrder::Descending,
+                None => GlyphIndexOrder::Constant,
+            };
+            // Переход между кластерами не должен сбрасывать назначенное направление серии.
+            let mut continues = previous.replace(cluster).is_some_and(|previous| {
+                previous.placement == cluster.placement
+                    && order.combine(GlyphIndexOrder::between(previous.index, cluster.index))
+                        != GlyphIndexOrder::Unordered
+            });
             let mut start = cluster.start.glyph_ix;
             'cluster: for run in &self.runs[cluster.start.run_ix..] {
                 for original in &run.glyphs[start..] {
@@ -1129,15 +1138,7 @@ impl LineLayout {
                         Some(_) | None => {
                             let mut glyphs = ShapedGlyphs::from_vec(vec![glyph]);
                             // A single cluster has no order of its own to tell the direction by.
-                            glyphs.order = match cluster.placement {
-                                Some((_, WritingDirection::LeftToRight)) => {
-                                    GlyphIndexOrder::Ascending
-                                }
-                                Some((_, WritingDirection::RightToLeft)) => {
-                                    GlyphIndexOrder::Descending
-                                }
-                                None => GlyphIndexOrder::Constant,
-                            };
+                            glyphs.order = order;
                             runs.push(ShapedRun {
                                 font_id: run.font_id,
                                 glyphs,
@@ -6337,6 +6338,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wrapped_mixed_line_keeps_end_caret_on_the_left_of_hebrew() {
+        let text = "!12א(  א";
+        let painted = [8, 7, 6, 5, 3, 1, 2, 0];
+        let line_height = px(16.);
+        let unwrapped = wrap_fixture(text, &painted, 80., None);
+        assert_eq!(unwrapped.row_count(), 1);
+        assert_eq!(
+            unwrapped.position_for_index(text.len(), line_height),
+            Some(point(px(0.), px(0.)))
+        );
+
+        let wrapped = wrap_fixture(text, &painted, 70., None);
+        // Перенос после `!` оставляет оба глифа числа на втором ряду.
+        assert_eq!(wrapped.source_breaks().collect_vec(), [1]);
+        assert_eq!(
+            wrapped.position_for_index(text.len(), line_height),
+            Some(point(px(0.), line_height))
+        );
+        assert_eq!(
+            wrapped.run_direction_for_index(8),
+            Some(WritingDirection::RightToLeft)
+        );
+        let runs = wrapped
+            .rows()
+            .last()
+            .unwrap()
+            .runs()
+            .map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index).collect_vec())
+            .collect_vec();
+        assert_eq!(runs, [vec![8, 7, 6, 5, 3, 1], vec![2]]);
     }
 
     #[test]
