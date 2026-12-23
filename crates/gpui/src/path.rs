@@ -215,6 +215,10 @@ impl PathBuilder {
             x_rotation: Angle::degrees(x_rotation.into()),
             flags: ArcFlags { large_arc, sweep },
         };
+        // В SVG такая дуга пропускается. У нулевого отрезка могут быть видимые концы.
+        if arc.from == arc.to {
+            return;
+        }
         if arc.is_straight_line() {
             self.raw.line_to(arc.to);
             return;
@@ -851,6 +855,45 @@ mod tests {
                     assert!(extent > radius_x * 0.99, "extent {extent}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn coincident_svg_arc_endpoints_produce_no_stroke() {
+        let start = point(px(20.), px(20.));
+        let end = point(px(40.), px(20.));
+        let radii = point(px(12.), px(8.));
+        let zero = point(px(0.), px(0.));
+
+        for line_cap in [LineCap::Round, LineCap::Square] {
+            let stroke = || {
+                let mut builder =
+                    PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: 4.,
+                        line_cap,
+                        ..Default::default()
+                    }));
+                builder.move_to(start);
+                builder
+            };
+
+            let mut absolute = stroke();
+            absolute.arc_to(radii, px(0.), false, true, start);
+            assert!(outline_points(absolute).is_empty(), "{line_cap:?}");
+
+            let mut relative = stroke();
+            relative.relative_arc_to(radii, px(0.), false, true, zero);
+            assert!(outline_points(relative).is_empty(), "{line_cap:?}");
+
+            let mut point_stroke = stroke();
+            point_stroke.line_to(start);
+            assert!(!outline_points(point_stroke).is_empty(), "{line_cap:?}");
+
+            let mut zero_radius = stroke();
+            zero_radius.arc_to(point(px(0.), radii.y), px(0.), false, true, end);
+            let mut line = stroke();
+            line.line_to(end);
+            assert_eq!(outline_points(zero_radius), outline_points(line));
         }
     }
 
