@@ -223,6 +223,8 @@ struct InstanceBindings {
     quads: InstanceBinding,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
+    // При нескольких областях геометрия загружается один раз для всех проходов.
+    shared_paths: Option<Vec<bool>>,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
@@ -285,16 +287,44 @@ struct PathScratch {
 }
 
 impl PathScratch {
-    fn prepare(&mut self, paths: &[PaintedPath]) {
+    fn prepare(
+        &mut self,
+        paths: &[PaintedPath],
+        scissors: &[Option<Scissor>],
+    ) -> Option<Vec<bool>> {
         self.paints.clear();
         self.curves.clear();
         self.tiles.clear();
-        if !paths.is_empty() {
+        if paths.is_empty() || scissors.is_empty() {
+            return None;
+        }
+        if matches!(scissors, [None]) {
             self.paints.reserve(paths.len());
             for path in paths {
                 path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
             }
+            return None;
         }
+
+        let regions = scissors
+            .iter()
+            .flatten()
+            .copied()
+            .map(DamageRect::from_scissor)
+            .collect::<SmallVec<[_; MAX_DAMAGE_REGIONS]>>();
+        let mut shared = (regions.len() > 1).then(|| Vec::with_capacity(paths.len()));
+        for path in paths {
+            let visible = regions
+                .iter()
+                .any(|rect| rect.intersects_clipped(path.bounds(), path.content_mask()));
+            if let Some(shared) = &mut shared {
+                shared.push(visible);
+            }
+            if visible {
+                path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
+            }
+        }
+        shared
     }
 
     fn allocated_bytes(&self) -> usize {
@@ -1974,9 +2004,13 @@ impl WgpuRendererCore {
         let depth_scale = quad_depth_scale(scene.quads.len());
         let depth_format = scene_depth_format(scene, depth_scale);
         self.use_depth_format(depth_format);
+        // Эффект может читать пиксели вне изменённой области. Сначала выбираем
+        // области отрисовки, затем по ним же отбираем загружаемые пути.
+        let effects_on = scene.has_effects() && self.effects.usable(frame_texture);
+        let scissors = redraw_scissors(damage.filter(|_| !effects_on), size);
         let mut instance_offset = 0;
         let instance_bindings = self
-            .write_instances(scene, &mut instance_offset)
+            .write_instances_for_scissors(scene, &mut instance_offset, &scissors)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -2023,12 +2057,8 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
-        // Each backdrop effect reads the frame, so it splits the frame into another render pass, and the whole
-        // frame has to be drawn.
-        let effects_on = scene.has_effects() && self.effects.usable(frame_texture);
         self.effects.begin_frame(effects_on);
-        let damage = damage.filter(|_| !effects_on);
-        for scissor in redraw_scissors(damage, size) {
+        for scissor in scissors {
             self.encode_scene(
                 &mut encoder,
                 scene,
@@ -2228,16 +2258,16 @@ impl WgpuRendererCore {
                         );
                     }
                     PrimitiveBatch::Paths(range) => {
-                        let tiles_start = path_tile_cursor;
-                        path_tile_cursor += scene.paths[range.clone()]
-                            .iter()
-                            .map(PaintedPath::tile_count)
-                            .sum::<usize>();
+                        let shared = instance_bindings
+                            .shared_paths
+                            .as_ref()
+                            .map(|paths| &paths[range.clone()]);
                         let mut bound = false;
-                        for_each_visible_path_tile_run(
+                        path_tile_cursor = for_each_visible_path_tile_run(
                             &scene.paths[range],
-                            tiles_start,
+                            path_tile_cursor,
                             damage_rect,
+                            shared,
                             |run| {
                                 if !bound {
                                     pass.set_pipeline(
@@ -2560,15 +2590,26 @@ impl WgpuRendererCore {
         self.depth_texture = Some(DepthTexture { texture, view });
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
     fn write_instances(
         &mut self,
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
+        self.write_instances_for_scissors(scene, instance_offset, &[None])
+    }
+
+    fn write_instances_for_scissors(
+        &mut self,
+        scene: &Scene,
+        instance_offset: &mut u64,
+        scissors: &[Option<Scissor>],
+    ) -> Result<InstanceBindings> {
         let mut path_scratch = std::mem::take(&mut self.path_scratch);
-        path_scratch.prepare(&scene.paths);
+        let shared_paths = path_scratch.prepare(&scene.paths, scissors);
         path_scratch.record_frame_usage();
-        let result = self.write_instances_with_paths(scene, &path_scratch, instance_offset);
+        let result =
+            self.write_instances_with_paths(scene, &path_scratch, shared_paths, instance_offset);
         path_scratch.finish_frame();
         self.path_scratch = path_scratch;
         result
@@ -2578,6 +2619,7 @@ impl WgpuRendererCore {
         &mut self,
         scene: &Scene,
         path_scratch: &PathScratch,
+        shared_paths: Option<Vec<bool>>,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
         self.prepare_instance_data_for_frame(scene, path_scratch)?;
@@ -2593,6 +2635,7 @@ impl WgpuRendererCore {
                 &scene.shadows,
             )?,
             path_tiles: self.write_path_tiles(path_scratch, instance_offset)?,
+            shared_paths,
             underlines: self.write_instance_binding(
                 "underlines_bind_group",
                 instance_offset,
@@ -5334,6 +5377,119 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn wgpu_partial_redraw_matches_full_redraw_with_culled_paths() -> anyhow::Result<()> {
+        let viewport = device_size(128, 64);
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let path = |x: f32, width: f32, mask, color| -> anyhow::Result<PaintedPath> {
+            let mut builder = gpui::PathBuilder::fill();
+            builder.move_to(gpui::point(gpui::px(x), gpui::px(12.)));
+            builder.line_to(gpui::point(gpui::px(x + width), gpui::px(12.)));
+            builder.line_to(gpui::point(gpui::px(x + width), gpui::px(32.)));
+            builder.line_to(gpui::point(gpui::px(x), gpui::px(28.)));
+            builder.close();
+            Ok(PaintedPath::new(
+                builder.build()?,
+                1.0,
+                ContentMask { bounds: mask },
+                gpui::rgb(color).into(),
+            ))
+        };
+        let full_mask = Bounds::new(Point::default(), gpui::size(gpui::px(128.), gpui::px(64.)));
+        let middle_mask = Bounds::new(
+            gpui::point(gpui::px(64.), gpui::px(8.)),
+            gpui::size(gpui::px(16.), gpui::px(32.)),
+        );
+        let make_scene = |left, right, quad| -> anyhow::Result<Scene> {
+            let mut scene = Scene::default();
+            scene.insert_primitive(test_quad(0., 0., 128., 64., gpui::rgb(0x293548).into()));
+            scene.insert_primitive(path(44., 16., full_mask, 0x3f7850)?);
+            // Один путь пересекает обе области. У следующего видимая часть между ними.
+            scene.insert_primitive(path(16., 96., full_mask, 0x488bca)?);
+            scene.insert_primitive(path(8., 112., middle_mask, 0xe7bd62)?);
+            // Перекрытие с путями по обе стороны от quad разделяет их на два батча.
+            scene.insert_primitive(test_quad(8., 16., 112., 8., gpui::hsla(0.8, 0.6, 0.5, 0.5)));
+            scene.insert_primitive(path(12., 22., full_mask, left)?);
+            scene.insert_primitive(path(48., 24., full_mask, 0xa53b54)?);
+            scene.insert_primitive(path(94., 22., full_mask, right)?);
+            scene.insert_primitive(test_quad(12., 48., 22., 8., gpui::rgb(quad).into()));
+            scene.finish();
+            let path_batches: Vec<_> = scene
+                .batches()
+                .filter_map(|batch| match batch {
+                    PrimitiveBatch::Paths(range) => Some(range),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(path_batches, [0..3, 3..6]);
+            Ok(scene)
+        };
+        let damage = |x, y, width, height| {
+            Bounds::new(
+                gpui::point(DevicePixels(x), DevicePixels(y)),
+                device_size(width, height),
+            )
+        };
+        let path_damage = [damage(8, 8, 32, 28), damage(88, 8, 32, 28)];
+        let quad_damage = [damage(8, 44, 32, 16)];
+        let initial = make_scene(0x9e487d, 0x72a224, 0x2488a7)?;
+        let mut scratch = PathScratch::default();
+        for (regions, expected) in [
+            (path_damage.as_slice(), 3),
+            (&path_damage[..1], 2),
+            (quad_damage.as_slice(), 0),
+        ] {
+            let scissors = redraw_scissors(Some(regions), viewport);
+            scratch.prepare(&initial.paths, &scissors);
+            assert_eq!(scratch.paints.len(), expected);
+        }
+        let mut previous = renderer.render_scene_to_image(&initial, viewport)?;
+        for (scene, rectangles, probes, case) in [
+            (
+                make_scene(0x8ac232, 0xd78148, 0x2488a7)?,
+                path_damage.as_slice(),
+                &[24 * 128 + 20, 24 * 128 + 104][..],
+                "частичное обновление путей в двух областях",
+            ),
+            (
+                make_scene(0x9e487d, 0xd78148, 0x2488a7)?,
+                &path_damage[..1],
+                &[24 * 128 + 20][..],
+                "обновление пути только в левой области",
+            ),
+            (
+                make_scene(0x9e487d, 0xd78148, 0xea6666)?,
+                quad_damage.as_slice(),
+                &[52 * 128 + 20][..],
+                "обновление quad вне всех путей",
+            ),
+        ] {
+            let target = renderer
+                .render_target
+                .as_ref()
+                .context("нет целевой текстуры для отрисовки")?;
+            renderer.core.render_frame_damaged(
+                &scene,
+                &target.texture,
+                &target.view,
+                viewport,
+                wgpu::Color::BLACK,
+                Some(rectangles),
+                None,
+                None,
+            )?;
+            let partial = renderer.read_image()?;
+            let full = renderer.render_scene_to_image(&scene, viewport)?;
+            for &index in probes {
+                assert_ne!(previous.pixels()[index], full.pixels()[index], "{case}");
+            }
+            assert_images_within(&partial, &full, 0, case);
+            previous = full;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn wgpu_partial_redraw_matches_full_redraw_with_mixed_culled_batches() {
         use gpui::PlatformHeadlessRenderer as _;
 
@@ -7095,27 +7251,28 @@ fn for_each_visible_path_tile_run(
     paths: &[PaintedPath],
     tiles_start: usize,
     damage: Option<DamageRect>,
+    shared: Option<&[bool]>,
     mut draw: impl FnMut(Range<usize>),
-) {
-    if paths.is_empty() {
-        return;
-    }
+) -> usize {
     let Some(rect) = damage else {
         let total: usize = paths.iter().map(PaintedPath::tile_count).sum();
         if total > 0 {
             draw(tiles_start..tiles_start + total);
         }
-        return;
+        return tiles_start + total;
     };
     let mut cursor = tiles_start;
     let mut run_start: Option<usize> = None;
-    for path in paths {
+    for (index, path) in paths.iter().enumerate() {
         let count = path.tile_count();
         if count == 0 {
             continue;
         }
         if rect.intersects_clipped(path.bounds(), path.content_mask()) {
             run_start.get_or_insert(cursor);
+        } else if !shared.is_some_and(|uploaded| uploaded[index]) {
+            // Пропущенный при загрузке путь не занимает тайлов и не разрывает диапазон.
+            continue;
         } else if let Some(start) = run_start.take() {
             draw(start..cursor);
         }
@@ -7124,6 +7281,7 @@ fn for_each_visible_path_tile_run(
     if let Some(start) = run_start {
         draw(start..cursor);
     }
+    cursor
 }
 
 /// A rectangle of the render target: its left and top edges, width and height.
