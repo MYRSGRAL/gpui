@@ -4416,6 +4416,9 @@ impl Window {
         #[cfg(feature = "profiler")]
         let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
+        // Корневые примитивы не попадают в записи представлений. Оставим
+        // доступные через Path тайлы в живых на время отрисовки нового кадра.
+        let previous_path_tiles = self.rendered_frame.scene.reusable_path_tiles();
         self.rendered_frame.scene.clear();
         self.rendered_frame.scene.set_viewport(Bounds {
             origin: point(ScaledPixels(0.), ScaledPixels(0.)),
@@ -4442,6 +4445,8 @@ impl Window {
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
+
+        drop(previous_path_tiles);
 
         self.rendered_frame
             .records

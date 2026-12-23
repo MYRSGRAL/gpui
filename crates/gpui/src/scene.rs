@@ -29,6 +29,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -262,6 +263,14 @@ impl SortScratch {
 
 #[expect(missing_docs)]
 impl Scene {
+    pub(crate) fn reusable_path_tiles(&self) -> Vec<Arc<PathTiles>> {
+        self.paths
+            .iter()
+            .filter(|path| Arc::weak_count(&path.tiles) != 0)
+            .map(|path| path.tiles.clone())
+            .collect()
+    }
+
     pub fn clear(&mut self) {
         let has_activity = self.has_activity
             || !self.shadows.is_empty()
@@ -2278,7 +2287,7 @@ pub struct PathPaint {
 pub struct PaintedPath {
     order: DrawOrder,
     bounds: Bounds<ScaledPixels>,
-    tiles: Rc<PathTiles>,
+    tiles: Arc<PathTiles>,
     paint: PathPaint,
 }
 
@@ -2301,8 +2310,7 @@ impl PaintedPath {
         content_mask: ContentMask<ScaledPixels>,
         color: Background,
     ) -> Self {
-        let mut tiles = path.bin(scale_factor);
-        tiles.retain_visible(content_mask.bounds);
+        let tiles = path.visible_tiles(scale_factor, content_mask.bounds);
         let paint = PathPaint {
             bounds: tiles.bounds(),
             content_mask,
@@ -2313,7 +2321,7 @@ impl PaintedPath {
         Self {
             order: 0,
             bounds: tiles.painted_bounds(),
-            tiles: Rc::new(tiles),
+            tiles,
             paint,
         }
     }
@@ -3963,5 +3971,68 @@ mod tests {
         let placed = custom.effect().expect("an effect");
         assert_eq!(placed.clip.bounds, bounds(0., 20.));
         assert_eq!(scene.quads.len(), 2, "what the effect reads was culled");
+    }
+
+    #[test]
+    fn repeated_path_paints_reuse_live_tiles_for_the_same_scale_and_mask() {
+        use crate::{PathBuilder, black, px, white};
+
+        let build_path = || {
+            let mut builder = PathBuilder::fill();
+            builder.move_to(point(px(4.), px(6.)));
+            builder.line_to(point(px(260.), px(6.)));
+            builder.line_to(point(px(260.), px(198.)));
+            builder.line_to(point(px(4.), px(198.)));
+            builder.close();
+            builder.build().expect("прямоугольный контур")
+        };
+        let mask = |x: f32, width: f32| ContentMask {
+            bounds: Bounds {
+                origin: point(px(x), px(0.)),
+                size: size(px(width), px(250.)),
+            },
+        };
+        let left = mask(0., 96.).scale(1.);
+        let right = mask(160., 120.).scale(1.);
+        let path = build_path();
+        let first = PaintedPath::scaled(path.clone(), 1., left, black().into());
+        let expected_first = PaintedPath::scaled(build_path(), 1., left, black().into());
+        assert!(first.tile_count() > 1);
+
+        let recolored = PaintedPath::scaled(path.clone(), 1., left, white().into());
+        assert!(Arc::ptr_eq(&first.tiles, &recolored.tiles));
+        assert_eq!(
+            recolored,
+            PaintedPath::scaled(build_path(), 1., left, white().into())
+        );
+
+        let scaled = PaintedPath::scaled(path.clone(), 1.25, left, black().into());
+        assert_ne!(scaled.tiles, first.tiles);
+        assert_eq!(
+            scaled,
+            PaintedPath::scaled(build_path(), 1.25, left, black().into())
+        );
+        let clipped = PaintedPath::scaled(path.clone(), 1.25, right, black().into());
+        assert_ne!(clipped.tiles, scaled.tiles);
+        let expected = PaintedPath::scaled(build_path(), 1.25, right, black().into());
+        assert_eq!(clipped, expected);
+        assert_eq!(first, expected_first);
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(clipped);
+        scene.insert_primitive(expected.clone());
+        let previous = scene.reusable_path_tiles();
+        assert_eq!(previous.len(), 1);
+        scene.clear();
+        let next = PaintedPath::scaled(path.clone(), 1.25, right, white().into());
+        assert!(Arc::ptr_eq(&previous[0], &next.tiles));
+        let released = Arc::downgrade(&next.tiles);
+        drop(previous);
+        drop(next);
+        assert!(released.upgrade().is_none());
+        assert_eq!(
+            PaintedPath::scaled(path, 1.25, right, black().into()),
+            expected
+        );
     }
 }

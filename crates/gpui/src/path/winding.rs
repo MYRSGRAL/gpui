@@ -741,7 +741,7 @@ mod tests {
     fn single_cell_lists_all_curves_in_shader_order() {
         let path = square(-5., 1., 5., 11.);
         let tiles = path.bin(1.);
-        let mut expected = path.curves.to_vec();
+        let mut expected = path.data.curves.to_vec();
         expected.sort_by(|a, b| a.min_x().total_cmp(&b.min_x()));
         assert_eq!(tiles.tiles().len(), 1);
         assert_eq!(tiles.tiles()[0].backdrop, 0);

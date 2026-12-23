@@ -11,11 +11,11 @@ pub(crate) use winding::PathTiles;
 pub use lyon_path::math::Transform;
 pub use lyon_path::{FillRule, LineCap, LineJoin};
 
-use crate::{Pixels, Point, point, px};
+use crate::{Bounds, Pixels, Point, ScaledPixels, point, px};
 use gpui_util::canonical_float_bits;
 use std::{
     hash::{Hash, Hasher},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
 };
 
 /// Style of the PathBuilder
@@ -481,27 +481,75 @@ fn hash_point<H: Hasher>(point: &Point<f32>, state: &mut H) {
 /// A filled path, ready to paint. Build one with [`PathBuilder`].
 #[derive(Clone, Debug)]
 pub struct Path {
+    data: Arc<PathData>,
+}
+
+#[derive(Debug)]
+struct PathData {
     /// Closed contours of monotone curves, in logical pixels.
-    curves: Arc<[PathCurve]>,
+    curves: Box<[PathCurve]>,
     even_odd: bool,
+    // Буферами владеют только отрисованные кадры. Сам контур их не удерживает.
+    last_tiles: Mutex<Option<PaintedTiles>>,
+}
+
+#[derive(Debug)]
+struct PaintedTiles {
+    scale: f32,
+    mask: Bounds<ScaledPixels>,
+    tiles: Weak<PathTiles>,
 }
 
 impl Path {
     fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
         Self {
-            curves: curves.into(),
-            even_odd: matches!(fill_rule, FillRule::EvenOdd),
+            data: Arc::new(PathData {
+                curves: curves.into_boxed_slice(),
+                even_odd: matches!(fill_rule, FillRule::EvenOdd),
+                last_tiles: Mutex::new(None),
+            }),
         }
     }
 
     pub(crate) fn even_odd(&self) -> bool {
-        self.even_odd
+        self.data.even_odd
     }
 
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
-        winding::bin(&self.curves, self.even_odd, scale)
+        winding::bin(&self.data.curves, self.data.even_odd, scale)
+    }
+
+    pub(crate) fn visible_tiles(&self, scale: f32, mask: Bounds<ScaledPixels>) -> Arc<PathTiles> {
+        // Один контур могут рисовать в разных окнах. При занятом кэше проще
+        // пересчитать тайлы независимо, чем останавливать отрисовку.
+        if let Ok(last) = self.data.last_tiles.try_lock()
+            && let Some(PaintedTiles {
+                scale: cached_scale,
+                mask: cached_mask,
+                tiles,
+            }) = &*last
+            && *cached_scale == scale
+            && *cached_mask == mask
+            && let Some(tiles) = tiles.upgrade()
+        {
+            return tiles;
+        }
+
+        let mut tiles = self.bin(scale);
+        tiles.retain_visible(mask);
+        let tiles = Arc::new(tiles);
+        if Arc::strong_count(&self.data) > 1
+            && let Ok(mut last) = self.data.last_tiles.try_lock()
+        {
+            *last = Some(PaintedTiles {
+                scale,
+                mask,
+                tiles: Arc::downgrade(&tiles),
+            });
+        }
+        tiles
     }
 }
 

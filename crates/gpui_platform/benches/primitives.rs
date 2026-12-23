@@ -637,12 +637,145 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     cx.run_until_idle();
 }
 
+#[derive(Clone, Copy)]
+enum Repaint {
+    Recolor(usize),
+    Reclip,
+    Rebuild,
+}
+
+impl Repaint {
+    fn count(self) -> usize {
+        match self {
+            Self::Recolor(count) => count,
+            Self::Reclip | Self::Rebuild => 2_000,
+        }
+    }
+}
+
+impl fmt::Display for Repaint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Recolor(_) => "recolor",
+            Self::Reclip => "reclip",
+            Self::Rebuild => "rebuild",
+        };
+        write!(f, "{name}-{}", self.count())
+    }
+}
+
+// Как в примере paths_bench, но без наложения всех звёзд на одни и те же пиксели.
+fn star(index: usize) -> Path {
+    let origin = point(px((index % 50 * 20) as f32), px((index / 50 * 20) as f32));
+    let mut path = PathBuilder::fill();
+    path.move_to(origin + point(px(10.), px(2.)));
+    for (x, y) in [
+        (12., 8.),
+        (18., 8.),
+        (13., 12.),
+        (15., 18.),
+        (10., 14.),
+        (5., 18.),
+        (7., 12.),
+        (2., 8.),
+        (8., 8.),
+    ] {
+        path.line_to(origin + point(px(x), px(y)));
+    }
+    path.close();
+    path.build().expect("контур звезды")
+}
+
+struct Stars {
+    case: Repaint,
+    paths: Rc<[Path]>,
+    alternate: bool,
+}
+
+impl Stars {
+    fn color(&self) -> Hsla {
+        hsla(if self.alternate { 0.1 } else { 0.6 }, 1., 0.5, 1.)
+    }
+}
+
+impl Render for Stars {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let paths = self.paths.clone();
+        let case = self.case;
+        let color = self.color();
+        let width = if matches!(case, Repaint::Reclip) && self.alternate {
+            990.
+        } else {
+            1_000.
+        };
+        let mask = ContentMask {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(width), px(800.))),
+        };
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.with_content_mask(Some(mask), |window| {
+                    for index in 0..case.count() {
+                        let path = match case {
+                            Repaint::Rebuild => star(index),
+                            Repaint::Recolor(_) | Repaint::Reclip => paths[index].clone(),
+                        };
+                        window.paint_path(path, color);
+                    }
+                });
+            },
+        )
+        .size_full()
+    }
+}
+
+fn repaints() -> Vec<Repaint> {
+    vec![
+        Repaint::Recolor(32),
+        Repaint::Recolor(256),
+        Repaint::Recolor(2_000),
+        Repaint::Reclip,
+        Repaint::Rebuild,
+    ]
+}
+
+#[gpui::bench(inputs = repaints(), input_name = "case", group = "PathRepaint", fps = 120)]
+fn repaint_paths(case: &Repaint, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(1_000.), px(800.)));
+    let root = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| Stars {
+            case: *case,
+            paths: (0..case.count()).map(star).collect(),
+            alternate: false,
+        })
+    });
+    cx.run_until_idle();
+    cx.bench_renderer(root.clone(), |view, _, cx| {
+        view.alternate = !view.alternate;
+        cx.notify();
+    });
+    window.update(|window, cx| {
+        let paths = &window.rendered_scene().paths;
+        assert_eq!(paths.len(), case.count());
+        let color = Background::from(root.read(cx).color());
+        let (mut paints, mut curves, mut tiles) = (Vec::new(), Vec::new(), Vec::new());
+        for path in paths {
+            assert!(path.tile_count() > 0);
+            path.append_to(&mut paints, &mut curves, &mut tiles);
+        }
+        assert!(paints.iter().all(|paint| paint.color == color));
+    });
+    window.update(|window, _| window.remove_window());
+    cx.run_until_idle();
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines
+    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths
 );
 gpui::bench_main!(benches);
