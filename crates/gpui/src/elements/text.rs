@@ -870,6 +870,7 @@ impl TextMeasure {
                 })
             });
 
+        let mut first_affix_len = truncation_affix.len();
         let (text, runs, cuts) = if text_style.line_clamp == Some(0) {
             (
                 SharedString::default(),
@@ -883,9 +884,14 @@ impl TextMeasure {
         {
             // Shape the first visible row with its affix so kerning counts toward the fit.
             let start = last_hidden_break + 1;
-            let visible = SharedString::from(format!("{truncation_affix}{}", &text[start..]));
+            let prefix = if text[..start].trim().is_empty() {
+                ""
+            } else {
+                truncation_affix
+            };
+            let visible = SharedString::from(format!("{prefix}{}", &text[start..]));
             let visible_runs =
-                crate::text_system::truncate_runs(runs, 0..start, truncation_affix, truncate_from);
+                crate::text_system::truncate_runs(runs, 0..start, prefix, truncate_from);
             let lines = window
                 .text_system()
                 .shape_text(visible.clone(), font_size, &visible_runs, None, None)
@@ -906,13 +912,15 @@ impl TextMeasure {
             // Cuts run from the last row to the first. Merge a cut on the first
             // row with the hidden prefix and map all cuts back to source bytes.
             if cuts.last().is_none_or(|cut| cut.start != 0) {
-                cuts.push(0..truncation_affix.len());
+                // Скрытые пустые строки сдвигают индексы ссылок даже без многоточия.
+                first_affix_len = prefix.len();
+                cuts.push(0..prefix.len());
             }
             for cut in &mut cuts {
                 if cut.start != 0 {
-                    cut.start = start + cut.start.saturating_sub(truncation_affix.len());
+                    cut.start = start + cut.start.saturating_sub(prefix.len());
                 }
-                cut.end = start + cut.end.saturating_sub(truncation_affix.len());
+                cut.end = start + cut.end.saturating_sub(prefix.len());
             }
             (shown, Cow::Owned(runs.into_owned()), cuts)
         } else if let Some(hard_line_end) = hard_line_end {
@@ -1069,7 +1077,12 @@ impl TextMeasure {
         let mut source_end = 0;
         for removed in cuts.into_iter().rev() {
             let shown_start = shown_end + (removed.start - source_end);
-            shown_end = shown_start + truncation_affix.len();
+            let affix_len = if removed.start == 0 {
+                first_affix_len
+            } else {
+                truncation_affix.len()
+            };
+            shown_end = shown_start + affix_len;
             source_end = removed.end;
             let affix_source_index = match truncate_from {
                 TruncateFrom::Start => source.floor_char_boundary(removed.end.saturating_sub(1)),
@@ -2096,6 +2109,11 @@ mod tests {
             (&start, 2..3, "a\nbbbbbbbb\ncccccccc", "…bbb\n…ccc"),
             (&start, 2..3, "abcdefghijkl\nmnop\nqrst", "…mnop\nqrst"),
             (&start, 2..3, "abcdefghijkl\nlmnop\nqrst", "…nop\nqrst"),
+            (&start, 2..3, "\nabcde\nxy", "abcde\nxy"),
+            (&start, 2..3, " \r\n\t\nabc\ndefghij", "abc\n…hij"),
+            (&start, 2..3, "\nabcdef\nxy", "…def\nxy"),
+            (&start, 1..2, "\n", ""),
+            (&start, 1..2, "text\n\nabc", "…abc"),
         ] {
             for max_lines in clamps {
                 let text = StyledText::new(text);
@@ -3013,31 +3031,39 @@ mod tests {
 
     #[crate::test]
     fn interactive_text_keeps_links_on_the_last_nowrap_lines(cx: &mut TestAppContext) {
-        let source = "αβγ\nfirst\nlong line ending in second";
-        let first = source.find("first").unwrap();
-        let second = source.find("second").unwrap();
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
-            source,
-            ranges: vec![first..first + 5, second..source.len()],
-            overflow: Some(TextOverflow::TruncateStart("…".into())),
-            line_clamp: Some(2),
-            ..Default::default()
-        });
-        cx.simulate_resize(size(px(120.), px(100.)));
-        cx.run_until_parked();
-        let links = view.read_with(cx, |links, _| links.clone());
-        let shown = links.layout.text();
-        assert!(
-            shown.starts_with("…first\n…") && shown.ends_with("second"),
-            "{shown}"
-        );
-        for word in ["first", "second"] {
-            let position = links.at(shown.find(word).unwrap());
-            cx.simulate_mouse_move(position, None, Default::default());
-            assert_eq!(links.hovers.borrow().last(), Some(&source.find(word)));
-            cx.simulate_click(position, Default::default());
+        for (source, prefix) in [
+            ("αβγ\nfirst\nlong line ending in second", "…first\n…"),
+            ("\u{2003}\r\nfirst\nlong line ending in second", "first\n…"),
+            (
+                "\nlong line ending in first\nlong line ending in second",
+                "…",
+            ),
+        ] {
+            let first = source.find("first").unwrap();
+            let second = source.find("second").unwrap();
+            let (view, cx) = cx.add_window_view(|_, _| LinkView {
+                source,
+                ranges: vec![first..first + 5, second..source.len()],
+                overflow: Some(TextOverflow::TruncateStart("…".into())),
+                line_clamp: Some(2),
+                ..Default::default()
+            });
+            cx.simulate_resize(size(px(120.), px(100.)));
+            cx.run_until_parked();
+            let links = view.read_with(cx, |links, _| links.clone());
+            let shown = links.layout.text();
+            assert!(
+                shown.starts_with(prefix) && shown.ends_with("second"),
+                "{shown}"
+            );
+            for word in ["first", "second"] {
+                let position = links.at(shown.find(word).unwrap());
+                cx.simulate_mouse_move(position, None, Default::default());
+                assert_eq!(links.hovers.borrow().last(), Some(&source.find(word)));
+                cx.simulate_click(position, Default::default());
+            }
+            assert_eq!(*links.clicks.borrow(), [0, 1]);
         }
-        assert_eq!(*links.clicks.borrow(), [0, 1]);
     }
 
     #[crate::test]
