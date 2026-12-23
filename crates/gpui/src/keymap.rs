@@ -251,8 +251,12 @@ impl Keymap {
         input: &[impl AsKeystroke],
         context_stack: &[KeyContext],
     ) -> (SmallVec<[KeyBinding; 1]>, bool) {
-        let (bindings, pending) =
-            self.resolve_bindings_for_input(input, context_stack, self.input_candidates(input));
+        // На коротких картах не проверяем вариант Either для каждой привязки.
+        let (bindings, pending) = if self.bindings.len() <= LINEAR_KEYMAP_LIMIT {
+            self.resolve_bindings_for_input(input, context_stack, self.bindings().enumerate().rev())
+        } else {
+            self.resolve_bindings_for_input(input, context_stack, self.input_candidates(input))
+        };
         (
             bindings
                 .into_iter()
