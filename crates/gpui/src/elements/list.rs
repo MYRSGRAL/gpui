@@ -994,18 +994,43 @@ impl StateInner {
 
     fn visible_range(
         items: &SumTree<ListItem>,
-        height: Pixels,
+        viewport: Range<Pixels>,
         scroll_top: &ListOffset,
     ) -> Range<usize> {
         let mut cursor = items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
         let start_y = cursor.start().height + scroll_top.offset_in_item;
-        cursor.seek_forward(&Height(start_y + height), Bias::Left);
-        scroll_top.item_ix..(cursor.start().count + 1).min(items.summary().count)
+        let mut first = scroll_top.item_ix;
+        if first > 0 && viewport.start + scroll_top.offset_in_item < px(0.) {
+            // Строки в верхнем отступе видны до самой рамки. Не перескакиваем
+            // через неизмеренные строки, которые пока не добавляют высоты.
+            let limit = if cursor.start().has_unknown_height {
+                cursor.search_backward(|summary| summary.has_unknown_height);
+                cursor.start().count
+            } else {
+                0
+            };
+            cursor.seek(&Height((start_y + viewport.start).max(px(0.))), Bias::Right);
+            first = cursor.start().count.clamp(limit, first);
+        }
+        cursor.seek_forward(&Height(start_y + viewport.end), Bias::Left);
+        let mut last = cursor.start().count;
+        if last > scroll_top.item_ix && cursor.start().has_unknown_height {
+            // За неизвестной строкой может лежать другая уже измеренная страница.
+            cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
+            cursor.search_forward(|summary| summary.has_unknown_height);
+            last = last.min(cursor.start().count);
+        }
+        first..(last + 1).min(items.summary().count)
     }
 
     /// Returns the event for the scroll handler, and whether the list moved or stopped following.
-    fn scroll(&mut self, height: Pixels, delta: Pixels) -> Option<(ListScrollEvent, bool)> {
+    fn scroll(
+        &mut self,
+        height: Pixels,
+        clip: Range<Pixels>,
+        delta: Pixels,
+    ) -> Option<(ListScrollEvent, bool)> {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
         if self.reset || delta == px(0.) {
@@ -1038,7 +1063,7 @@ impl StateInner {
         let mut at_end = new_scroll_top == scroll_max;
         let mut boundary = None;
         let mut visible_end = self.items.summary().count;
-        let mut visible_height = height;
+        let mut viewport = clip.start - padding.top..clip.end - padding.top;
 
         // Rows without a size hint contribute no height. Stop at the first
         // such row instead of clamping to the measured page or jumping across
@@ -1048,7 +1073,7 @@ impl StateInner {
                 cursor.search_backward(|summary| summary.has_unknown_height);
                 if cursor.item().is_some() && target < cursor.start().height {
                     let distance = cursor.start().height - target;
-                    visible_height = (height - distance).max(px(0.));
+                    viewport = px(0.)..(viewport.end - distance).max(px(0.));
                     boundary = Some((cursor.start().count, Some(PendingScroll::FromEnd(distance))));
                 }
             } else if delta < px(0.) {
@@ -1099,7 +1124,11 @@ impl StateInner {
             }
         }
 
-        let mut visible_range = Self::visible_range(&self.items, visible_height, &scroll_top);
+        let mut visible_range = if height > padding.top + padding.bottom {
+            Self::visible_range(&self.items, viewport, &scroll_top)
+        } else {
+            0..0
+        };
         visible_range.end = visible_range.end.min(visible_end);
         let event = ListScrollEvent {
             visible_range,
@@ -2041,11 +2070,19 @@ impl Element for List {
         // div-based scroll containers.
         let list_state = self.state.clone();
         let height = bounds.size.height;
+        let clip = prepaint
+            .content_clip
+            .map_or(bounds, |clip| clip.content_mask().bounds);
+        let visible = clip.top() - bounds.top()..clip.bottom() - bounds.top();
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 let delta = event.delta.pixel_delta(px(20.)).y;
-                let Some((scroll_event, changed)) = list_state.0.borrow_mut().scroll(height, delta)
+                let Some((scroll_event, changed)) =
+                    list_state
+                        .0
+                        .borrow_mut()
+                        .scroll(height, visible.clone(), delta)
                 else {
                     return;
                 };
@@ -2903,6 +2940,97 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    fn track_visible_range(state: &ListState) -> Rc<RefCell<std::ops::Range<usize>>> {
+        let visible = Rc::new(RefCell::new(0..0));
+        state.set_scroll_handler({
+            let visible = visible.clone();
+            move |event, _, _| *visible.borrow_mut() = event.visible_range.clone()
+        });
+        visible
+    }
+
+    #[gpui::test]
+    fn scroll_range_matches_rows_painted_in_the_top_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            let state = ListState::new(30, alignment, px(0.)).measure_all();
+            let visible = track_visible_range(&state);
+            let draw = |cx: &mut VisualTestContext| {
+                draw_painted_list(
+                    &state,
+                    [50., 10.],
+                    |ix| if ix % 2 == 0 { 20. } else { 30. },
+                    cx,
+                )
+            };
+            state.scroll_to(list_offset(0, 0.));
+            draw(cx);
+            for delta in [-45., -55., -20., 1., 69., -1000., 25.] {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(50.), px(65.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                    ..Default::default()
+                });
+                let rows = draw(cx);
+                let painted: Vec<_> = rows.iter().map(|row| row.0).collect();
+                assert_eq!(
+                    visible.take().collect::<Vec<_>>(),
+                    painted,
+                    "{alignment:?}, delta={delta}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_range_includes_measured_rows_above_the_next_unknown_row(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+        let visible = track_visible_range(&state);
+        draw_painted_list(&state, [40., 0.], |_| 20., cx);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(65.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+            ..Default::default()
+        });
+        assert_eq!(visible.take(), 1..4);
+    }
+
+    #[gpui::test]
+    fn scroll_range_does_not_jump_to_a_distant_measured_page(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+        let visible = track_visible_range(&state);
+        draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        state.scroll_to_end();
+        draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        state.scroll_to(list_offset(1, 0.));
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(65.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(1.))),
+            ..Default::default()
+        });
+        assert_eq!(visible.take(), 0..6);
+    }
+
+    #[gpui::test]
+    fn scroll_range_stops_at_the_unmeasured_gap_above_a_padded_page(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+        let visible = track_visible_range(&state);
+        draw_painted_list(&state, [40., 0.], |_| 20., cx);
+        state.scroll_to_end();
+        let last_page = draw_painted_list(&state, [40., 0.], |_| 20., cx);
+        assert_eq!(last_page[0].0, 95);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(65.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(130.))),
+            ..Default::default()
+        });
+        // Пока высоты неизвестны, видна только граница с последней измеренной страницей.
+        assert_eq!(visible.take(), 94..95);
     }
 
     #[gpui::test]
@@ -5604,6 +5732,7 @@ mod test {
 
         for border_color in [gpui::transparent_black(), white()] {
             let state = ListState::new(4, crate::ListAlignment::Top, px(0.));
+            let visible = track_visible_range(&state);
             let clicked_row = Rc::new(Cell::new(None));
             let (_, window) = cx.add_window_view(|_, _| BorderedList {
                 state: state.clone(),
@@ -5664,6 +5793,17 @@ mod test {
                 ..Default::default()
             });
             assert_eq!(state.logical_scroll_top(), list_offset(0, 15.));
+            for (delta, clipped, unclipped) in [(-4., 0..2, 0..3), (-35., 1..3, 0..3)] {
+                window.simulate_event(ScrollEvent {
+                    position: point(px(50.), px(50.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                    ..Default::default()
+                });
+                assert_eq!(
+                    visible.take(),
+                    if transparent { unclipped } else { clipped }
+                );
+            }
         }
     }
 
