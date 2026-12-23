@@ -207,6 +207,15 @@ enum ReadSelNotifyResult {
     EventNotRecognized,
 }
 
+fn is_selection_reply(
+    event: &SelectionNotifyEvent,
+    requestor: u32,
+    selection: Atom,
+    target: Atom,
+) -> bool {
+    event.requestor == requestor && event.selection == selection && event.target == target
+}
+
 impl Inner {
     fn new(display: &str) -> Result<Self> {
         let server = XContext::new(display)?;
@@ -398,11 +407,18 @@ impl Inner {
         target_format: Atom,
         deadline: Instant,
     ) -> Result<ClipboardData> {
+        let selection = self.atom_of(selection);
+        // Запоздалый TARGETS не должен перезаписать данные следующего запроса в том же окне.
+        let property = if target_format == self.atoms.TARGETS {
+            self.atoms.TARGETS
+        } else {
+            self.atoms.ARBOARD_CLIPBOARD
+        };
         // Delete the property so that we can detect (using property notify)
         // when the selection owner receives our request.
         reader
             .conn
-            .delete_property(reader.win_id, self.atoms.ARBOARD_CLIPBOARD)
+            .delete_property(reader.win_id, property)
             .map_err(into_unknown)?;
 
         // request to convert the clipboard selection to our data type(s)
@@ -410,9 +426,9 @@ impl Inner {
             .conn
             .convert_selection(
                 reader.win_id,
-                self.atom_of(selection),
+                selection,
                 target_format,
-                self.atoms.ARBOARD_CLIPBOARD,
+                property,
                 Time::CURRENT_TIME,
             )
             .map_err(into_unknown)?;
@@ -435,11 +451,12 @@ impl Inner {
             };
             match event {
                 // The first response after requesting a selection.
-                Event::SelectionNotify(event) => {
+                Event::SelectionNotify(event)
+                    if is_selection_reply(&event, reader.win_id, selection, target_format) =>
+                {
                     log::trace!("Read SelectionNotify");
                     let result = self.handle_read_selection_notify(
                         reader,
-                        target_format,
                         &mut using_incr,
                         &mut incr_data,
                         event,
@@ -453,8 +470,10 @@ impl Inner {
                 // If the previous SelectionNotify event specified that the data
                 // will be sent in INCR segments, each segment is transferred in
                 // a PropertyNotify event.
-                Event::PropertyNotify(event) => {
-                    let result = self.handle_read_property_notify(
+                Event::PropertyNotify(event)
+                    if event.window == reader.win_id && event.atom == property =>
+                {
+                    let result = Self::handle_read_property_notify(
                         reader,
                         using_incr,
                         &mut incr_data,
@@ -549,24 +568,12 @@ impl Inner {
     fn handle_read_selection_notify(
         &self,
         reader: &XContext,
-        target_format: u32,
         using_incr: &mut bool,
         incr_data: &mut Vec<u8>,
         event: SelectionNotifyEvent,
     ) -> Result<ReadSelNotifyResult> {
-        // The property being set to NONE means that the `convert_selection`
-        // failed.
-
-        // According to: https://tronche.com/gui/x/icccm/sec-2.html#s-2.4
-        // the target must be set to the same as what we requested.
-        if event.property == NONE || event.target != target_format {
+        if event.property == NONE {
             return Err(Error::ContentNotAvailable);
-        }
-        if self.kind_of(event.selection).is_none() {
-            log::info!(
-                "Received a SelectionNotify for a selection other than CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
-            );
-            return Ok(ReadSelNotifyResult::EventNotRecognized);
         }
         if *using_incr {
             log::warn!("Received a SelectionNotify while already expecting INCR segments.");
@@ -632,14 +639,13 @@ impl Inner {
 
     /// Returns Ok(true) when the incr_data is ready
     fn handle_read_property_notify(
-        &self,
         reader: &XContext,
         using_incr: bool,
         incr_data: &mut Vec<u8>,
         incr_type: &mut Atom,
         event: PropertyNotifyEvent,
     ) -> Result<bool> {
-        if event.atom != self.atoms.ARBOARD_CLIPBOARD || event.state != Property::NEW_VALUE {
+        if event.state != Property::NEW_VALUE {
             return Ok(false);
         }
         if !using_incr {
@@ -1446,6 +1452,37 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_targets_reply_does_not_finish_the_text_request() {
+        let window = 1;
+        let selection = 2;
+        let targets = 3;
+        let text = 4;
+        let property = 5;
+        let reply = |target, property| SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            requestor: window,
+            selection,
+            target,
+            property,
+            ..Default::default()
+        };
+        let for_text = |event| is_selection_reply(&event, window, selection, text);
+
+        assert!(!for_text(reply(targets, targets)));
+        assert!(!for_text(reply(targets, NONE)));
+        assert!(for_text(reply(text, property)));
+        assert!(for_text(reply(text, NONE)));
+        assert!(!for_text(SelectionNotifyEvent {
+            requestor: window + 1,
+            ..reply(text, property)
+        }));
+        assert!(!for_text(SelectionNotifyEvent {
+            selection: selection + 1,
+            ..reply(text, NONE)
+        }));
+    }
 
     #[test]
     fn advertised_images_find_known_and_preferred_atoms_past_the_lookup_limit() {
