@@ -1437,6 +1437,45 @@ mod tests {
     }
 
     #[crate::test]
+    fn chord_hint_follows_dispatch_when_unbind_is_suppressed(cx: &mut TestAppContext) {
+        let keys = "ctrl-k p";
+        let (cx, count, other_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new(keys, TestAction, Some("Terminal")),
+                KeyBinding::new(keys, Unbind(TestAction.name().into()), Some("Terminal"))
+                    .with_meta(crate::KeyBindingMetaIndex(2)),
+                KeyBinding::new(keys, NoAction, Some("Terminal"))
+                    .with_meta(crate::KeyBindingMetaIndex(1)),
+            ],
+        );
+        cx.simulate_keystrokes(keys);
+        assert_eq!(count.get(), 1);
+        cx.update(|window, cx| {
+            assert!(
+                window
+                    .highest_precedence_binding_for_action(&TestAction)
+                    .is_some()
+            );
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-k",
+                SecondaryTestAction,
+                Some("Terminal"),
+            )]);
+        });
+
+        cx.simulate_keystrokes("ctrl-k");
+        assert_eq!(other_count.get(), 1);
+        cx.update(|window, _| {
+            assert!(
+                window
+                    .highest_precedence_binding_for_action(&TestAction)
+                    .is_none()
+            );
+        });
+    }
+
+    #[crate::test]
     fn test_chord_overridden_by_its_first_keystroke_is_not_a_binding_for_its_action(
         cx: &mut TestAppContext,
     ) {

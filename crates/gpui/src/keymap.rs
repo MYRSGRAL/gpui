@@ -129,29 +129,32 @@ impl Keymap {
         self.bindings.iter()
     }
 
+    fn action_candidates<'a>(
+        &'a self,
+        action: &'a dyn Action,
+    ) -> impl DoubleEndedIterator<Item = (usize, &'a KeyBinding)> + 'a {
+        self.binding_indices_by_action_id
+            .get(&action.type_id())
+            .map_or(&[] as _, SmallVec::as_slice)
+            .iter()
+            .filter_map(move |&ix| {
+                let binding = &self.bindings[ix];
+                binding.action().partial_eq(action).then_some((ix, binding))
+            })
+    }
+
     /// Iterate over all bindings for the given action, in the order they were added. For display,
     /// the last binding should take precedence.
     pub fn bindings_for_action<'a>(
         &'a self,
         action: &'a dyn Action,
     ) -> impl 'a + DoubleEndedIterator<Item = &'a KeyBinding> {
-        let action_id = action.type_id();
-        let binding_indices = self
-            .binding_indices_by_action_id
-            .get(&action_id)
-            .map_or(&[] as _, SmallVec::as_slice)
-            .iter();
-
-        binding_indices.filter_map(|ix| {
-            let binding = &self.bindings[*ix];
-            if !binding.action().partial_eq(action) {
-                return None;
-            }
+        self.action_candidates(action).filter_map(|(ix, binding)| {
             let source_precedence = binding_source_precedence(binding);
 
-            for disabled_ix in &self.disabled_binding_indices {
+            for &disabled_ix in &self.disabled_binding_indices {
                 if disabled_ix > ix {
-                    let disabled_binding = &self.bindings[*disabled_ix];
+                    let disabled_binding = &self.bindings[disabled_ix];
                     if !typed_keystrokes(disabled_binding).eq(typed_keystrokes(binding)) {
                         continue;
                     }
@@ -182,15 +185,47 @@ impl Keymap {
         action: &'a dyn Action,
         context: &'a [KeyContext],
     ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
-        self.bindings_for_action(action).filter(move |binding| {
-            let keystrokes = binding.keystrokes();
-            self.input_matches(keystrokes, context)
-                .0
-                .first()
-                .is_some_and(|(_, winner)| std::ptr::eq(*winner, *binding))
-                && (1..keystrokes.len())
-                    .all(|len| self.input_matches(&keystrokes[..len], context).1)
-        })
+        // Только в активном контексте известно, не подавляет ли NoAction сам Unbind.
+        // Соседние привязки одного сочетания в разных контекстах имеют одного победителя.
+        let mut previous = None;
+        self.action_candidates(action)
+            .filter_map(move |(ix, binding)| {
+                let keystrokes = binding.keystrokes();
+                let winner = match previous {
+                    Some((keys, winner)) if keys == keystrokes => winner,
+                    _ => {
+                        let winner = self.shortcut_winner(keystrokes, context);
+                        previous = Some((keystrokes, winner));
+                        winner
+                    }
+                };
+                (winner == Some(BindingIndex(ix))
+                    && (1..keystrokes.len())
+                        .all(|len| self.input_matches(&keystrokes[..len], context).1))
+                .then_some(binding)
+            })
+    }
+
+    fn shortcut_winner(
+        &self,
+        keystrokes: &[KeybindingKeystroke],
+        context: &[KeyContext],
+    ) -> Option<BindingIndex> {
+        let mut candidates = self.input_candidates(keystrokes).peekable();
+        // Безусловный пользовательский null в начале списка подавляет все более
+        // старые привязки этого сочетания на любой глубине контекста.
+        if let Some((_, first)) = candidates.peek()
+            && first.context_predicate.is_none()
+            && binding_source_precedence(first) == 0
+            && is_no_action(first.action())
+            && first.match_keystrokes(keystrokes) == Some(false)
+        {
+            return None;
+        }
+        self.resolve_bindings_for_input(keystrokes, context, candidates)
+            .0
+            .first()
+            .map(|(ix, _)| *ix)
     }
 
     fn input_candidates(
@@ -1141,6 +1176,64 @@ mod tests {
             Some(KeyBindingMetaIndex(1))
         );
         assert!(bindings.next().is_none());
+    }
+
+    #[test]
+    fn contextual_shortcut_survives_a_suppressed_unbind() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-p", ActionAlpha, Some("Editor")),
+            KeyBinding::new("ctrl-p", Unbind(ActionAlpha.name().into()), Some("Editor"))
+                .with_meta(KeyBindingMetaIndex(2)),
+            KeyBinding::new("ctrl-p", NoAction, Some("Editor && active"))
+                .with_meta(KeyBindingMetaIndex(1)),
+        ]);
+        let input = [Keystroke::parse("ctrl-p").unwrap()];
+        for (context, expected) in [("Editor", 0), ("Editor active", 1)] {
+            let stack = [KeyContext::parse(context).unwrap()];
+            let (dispatched, pending) = keymap.bindings_for_input(&input, &stack);
+            assert!(!pending);
+            assert_eq!(dispatched.len(), expected);
+            assert!(
+                keymap
+                    .bindings_for_action_in_context(&ActionAlpha, &stack)
+                    .map(KeyBinding::keystrokes)
+                    .eq(dispatched.iter().map(KeyBinding::keystrokes)),
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn contextual_shortcut_checks_the_scope_of_a_leading_no_action() {
+        let stack = ["Workspace", "Editor"].map(|name| KeyContext::parse(name).unwrap());
+        let input = [Keystroke::parse("ctrl-p").unwrap()];
+        for (rule, visible) in [
+            (KeyBinding::new("ctrl-p", NoAction, None), false),
+            (
+                KeyBinding::new("ctrl-p", NoAction, None).with_meta(KeyBindingMetaIndex(1)),
+                true,
+            ),
+            (KeyBinding::new("ctrl-p", NoAction, Some("Workspace")), true),
+            (KeyBinding::new("ctrl-p x", NoAction, None), true),
+            (KeyBinding::new("alt-p", NoAction, None), true),
+            (
+                KeyBinding::new("ctrl-p", Unbind(ActionBeta.name().into()), None),
+                true,
+            ),
+        ] {
+            let keymap = Keymap::new(vec![
+                KeyBinding::new("ctrl-p", ActionAlpha, Some("Editor")),
+                rule,
+            ]);
+            let (dispatched, _) = keymap.bindings_for_input(&input, &stack);
+            assert_eq!(dispatched.len(), usize::from(visible));
+            assert_eq!(
+                keymap
+                    .bindings_for_action_in_context(&ActionAlpha, &stack)
+                    .count(),
+                dispatched.len()
+            );
+        }
     }
 
     #[test]

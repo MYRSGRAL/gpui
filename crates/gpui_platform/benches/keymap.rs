@@ -173,6 +173,54 @@ fn chord_hints(criterion: &mut Criterion<BenchMeasurement>) {
     group.finish();
 }
 
+fn menu_shortcut(criterion: &mut Criterion<BenchMeasurement>) {
+    let editor = ["Workspace", "Pane", "Editor"].map(|context| KeyContext::parse(context).unwrap());
+    let mut group = criterion.benchmark_group("KeymapMenuShortcut");
+    for count in [0, 16, 128, 512] {
+        let mut keymap = keymap_with_bindings(256);
+        keymap.add_bindings((0..count).map(|index| {
+            let view = VIEWS[index / SHORTCUTS.len()];
+            let predicate = format!("{view} && mode == browse");
+            KeyBinding::new(
+                SHORTCUTS[index % SHORTCUTS.len()],
+                gpui::NoAction,
+                Some(&predicate),
+            )
+        }));
+        let lookup = || {
+            keymap
+                .bindings_for_action_in_context(black_box(&SelectSymbol), black_box(&editor))
+                .next_back()
+        };
+        let expected = keymap.bindings().nth(1).unwrap();
+        assert!(lookup().is_some_and(|binding| std::ptr::eq(binding, expected)));
+        let report = MetricReport::new();
+        group.bench_function(BenchmarkId::from_parameter(count), |bencher| {
+            report.iter(bencher, || black_box(lookup()));
+        });
+        report.print("  ");
+    }
+
+    let mut disabled = Keymap::new(
+        VIEWS
+            .map(|view| KeyBinding::new("ctrl-k p", SelectSymbol, Some(view)))
+            .into(),
+    );
+    disabled.add_bindings([KeyBinding::new("ctrl-k p", gpui::NoAction, None)]);
+    let lookup = || {
+        disabled
+            .bindings_for_action_in_context(black_box(&SelectSymbol), black_box(&editor))
+            .next_back()
+    };
+    assert!(lookup().is_none());
+    let report = MetricReport::new();
+    group.bench_function("disabled-chord", |bencher| {
+        report.iter(bencher, || black_box(lookup()));
+    });
+    report.print("  ");
+    group.finish();
+}
+
 gpui::bench_group! {
     name = benches;
     config = Criterion::default()
@@ -180,6 +228,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = keymap_input, chord_hints
+    targets = keymap_input, chord_hints, menu_shortcut
 }
 gpui::bench_main!(benches);
