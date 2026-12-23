@@ -1154,23 +1154,10 @@ impl WindowTextSystem {
         font_runs.clear();
 
         for run in runs.iter() {
-            let decoration_changed = if let Some(last_run) = last_run
-                && last_run.color == run.color
-                && last_run.underline == run.underline
-                && last_run.strikethrough == run.strikethrough
-            // we do not consider differing background color relevant, as it does not affect glyphs
-            // && last_run.background_color == run.background_color
-            {
-                false
-            } else {
-                last_run = Some(run);
-                true
-            };
-
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
-                && !decoration_changed
+                && last_run.is_some_and(|last_run| run.same_shaping_style(last_run))
             {
                 font_run.len += run.len;
             } else {
@@ -1179,6 +1166,7 @@ impl WindowTextSystem {
                     font_id,
                 });
             }
+            last_run = Some(run);
         }
 
         font_runs
@@ -1418,6 +1406,21 @@ pub struct TextRun {
 }
 
 impl TextRun {
+    fn same_shaping_style(&self, other: &Self) -> bool {
+        // Фон влияет только на отрисовку, а шрифт сравнивается по идентификатору после разрешения.
+        let Self {
+            len: _,
+            font: _,
+            color,
+            background_color: _,
+            underline,
+            strikethrough,
+        } = self;
+        *color == other.color
+            && *underline == other.underline
+            && *strikethrough == other.strikethrough
+    }
+
     fn decoration(&self, len: usize) -> DecorationRun {
         DecorationRun {
             len: len as u32,
