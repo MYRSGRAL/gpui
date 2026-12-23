@@ -226,9 +226,78 @@ struct InstanceBindings {
     // При нескольких областях геометрия загружается один раз для всех проходов.
     shared_paths: Option<Vec<bool>>,
     underlines: InstanceBinding,
+    sprite_ranges: SpriteRanges,
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+}
+
+#[derive(Default)]
+struct SpriteRanges {
+    monochrome: Range<usize>,
+    subpixel: Range<usize>,
+    polychrome: Range<usize>,
+}
+
+impl SpriteRanges {
+    fn for_frame(scene: &Scene, scissors: &[Option<Scissor>]) -> Self {
+        let damage = match scissors {
+            [] => return Self::default(),
+            [Some(scissor)] => Some(DamageRect::from_scissor(*scissor)),
+            // Несколько проходов используют общую загрузку для всех областей.
+            _ => None,
+        };
+        Self {
+            monochrome: sprite_range(&scene.monochrome_sprites, damage),
+            subpixel: sprite_range(&scene.subpixel_sprites, damage),
+            polychrome: sprite_range(&scene.polychrome_sprites, damage),
+        }
+    }
+}
+
+trait SpriteVisibility {
+    fn intersects(&self, damage: DamageRect) -> bool;
+}
+
+impl SpriteVisibility for gpui::MonochromeSprite {
+    fn intersects(&self, damage: DamageRect) -> bool {
+        damage.intersects_sprite(
+            self.transformation.transform_bounds(self.bounds),
+            &self.content_mask,
+        )
+    }
+}
+
+impl SpriteVisibility for gpui::SubpixelSprite {
+    fn intersects(&self, damage: DamageRect) -> bool {
+        damage.intersects_sprite(
+            self.transformation.transform_bounds(self.bounds),
+            &self.content_mask,
+        )
+    }
+}
+
+impl SpriteVisibility for gpui::PolychromeSprite {
+    fn intersects(&self, damage: DamageRect) -> bool {
+        damage.intersects_sprite(self.bounds, &self.content_mask)
+    }
+}
+
+fn sprite_range(sprites: &[impl SpriteVisibility], damage: Option<DamageRect>) -> Range<usize> {
+    let Some(rect) = damage else {
+        return 0..sprites.len();
+    };
+    // Ищем края с двух сторон. Внутренние пропуски отсекаются при рисовании,
+    // чтобы не копировать спрайты и не менять порядок групп атласа.
+    let mut visible = sprites
+        .iter()
+        .enumerate()
+        .filter(|(_, sprite)| sprite.intersects(rect))
+        .map(|(index, _)| index);
+    let Some(first) = visible.next() else {
+        return 0..0;
+    };
+    first..visible.next_back().unwrap_or(first) + 1
 }
 
 struct WgpuBindGroupLayouts {
@@ -2335,13 +2404,7 @@ impl WgpuRendererCore {
                             &scene.monochrome_sprites,
                             range,
                             damage_rect,
-                            |sprite| {
-                                damage_intersects_clipped(
-                                    damage_rect,
-                                    sprite.transformation.transform_bounds(sprite.bounds),
-                                    &sprite.content_mask,
-                                )
-                            },
+                            &instance_bindings.sprite_ranges.monochrome,
                             &mut pass,
                         )?;
                     }
@@ -2362,13 +2425,7 @@ impl WgpuRendererCore {
                             &scene.subpixel_sprites,
                             range,
                             damage_rect,
-                            |sprite| {
-                                damage_intersects_clipped(
-                                    damage_rect,
-                                    sprite.transformation.transform_bounds(sprite.bounds),
-                                    &sprite.content_mask,
-                                )
-                            },
+                            &instance_bindings.sprite_ranges.subpixel,
                             &mut pass,
                         )?;
                     }
@@ -2387,13 +2444,7 @@ impl WgpuRendererCore {
                             &scene.polychrome_sprites,
                             range,
                             damage_rect,
-                            |sprite| {
-                                damage_intersects_clipped(
-                                    damage_rect,
-                                    sprite.bounds,
-                                    &sprite.content_mask,
-                                )
-                            },
+                            &instance_bindings.sprite_ranges.polychrome,
                             &mut pass,
                         )?;
                     }
@@ -2610,8 +2661,13 @@ impl WgpuRendererCore {
         let mut path_scratch = std::mem::take(&mut self.path_scratch);
         let shared_paths = path_scratch.prepare(&scene.paths, scissors);
         path_scratch.record_frame_usage();
-        let result =
-            self.write_instances_with_paths(scene, &path_scratch, shared_paths, instance_offset);
+        let result = self.write_instances_with_paths(
+            scene,
+            &path_scratch,
+            shared_paths,
+            SpriteRanges::for_frame(scene, scissors),
+            instance_offset,
+        );
         path_scratch.finish_frame();
         self.path_scratch = path_scratch;
         result
@@ -2622,9 +2678,10 @@ impl WgpuRendererCore {
         scene: &Scene,
         path_scratch: &PathScratch,
         shared_paths: Option<Vec<bool>>,
+        sprite_ranges: SpriteRanges,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
-        self.prepare_instance_data_for_frame(scene, path_scratch)?;
+        self.prepare_instance_data_for_frame(scene, path_scratch, &sprite_ranges)?;
         Ok(InstanceBindings {
             quads: self.write_instance_binding(
                 "quads_bind_group",
@@ -2646,18 +2703,19 @@ impl WgpuRendererCore {
             monochrome_sprites: self.write_instance_binding(
                 "monochrome_sprites_bind_group",
                 instance_offset,
-                &scene.monochrome_sprites,
+                &scene.monochrome_sprites[sprite_ranges.monochrome.clone()],
             )?,
             subpixel_sprites: self.write_instance_binding(
                 "subpixel_sprites_bind_group",
                 instance_offset,
-                &scene.subpixel_sprites,
+                &scene.subpixel_sprites[sprite_ranges.subpixel.clone()],
             )?,
             polychrome_sprites: self.write_instance_binding(
                 "polychrome_sprites_bind_group",
                 instance_offset,
-                &scene.polychrome_sprites,
+                &scene.polychrome_sprites[sprite_ranges.polychrome.clone()],
             )?,
+            sprite_ranges,
         })
     }
 
@@ -2756,7 +2814,7 @@ impl WgpuRendererCore {
         });
     }
 
-    fn draw_sprites_visible<T>(
+    fn draw_sprites_visible<T: SpriteVisibility>(
         &self,
         sprite_instances: &InstanceBinding,
         texture_id: AtlasTextureId,
@@ -2764,9 +2822,13 @@ impl WgpuRendererCore {
         items: &[T],
         range: Range<usize>,
         damage: Option<DamageRect>,
-        is_visible: impl FnMut(&T) -> bool,
+        uploaded: &Range<usize>,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> Result<()> {
+        let range = range.start.max(uploaded.start)..range.end.min(uploaded.end);
+        if range.is_empty() {
+            return Ok(());
+        }
         let resources = self.resources();
         // The atlas has released this texture; the batch belongs to a stale
         // paint that will be replaced once its view re-renders.
@@ -2774,20 +2836,26 @@ impl WgpuRendererCore {
             return Ok(());
         };
         let mut bound = false;
-        for_each_visible_run(items, range, damage, is_visible, |run| {
-            if !bound {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, sprite_instances.bind_group.as_ref(), &[]);
-                pass.set_bind_group(2, &texture.bind_group, &[]);
-                bound = true;
-            }
-            let range = instance_range(run);
-            pass.draw(
-                0..4,
-                sprite_instances.first_instance + range.start
-                    ..sprite_instances.first_instance + range.end,
-            );
-        });
+        for_each_visible_run(
+            items,
+            range,
+            damage,
+            |sprite| damage.is_none_or(|rect| sprite.intersects(rect)),
+            |run| {
+                if !bound {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(1, sprite_instances.bind_group.as_ref(), &[]);
+                    pass.set_bind_group(2, &texture.bind_group, &[]);
+                    bound = true;
+                }
+                let range = instance_range(run.start - uploaded.start..run.end - uploaded.start);
+                pass.draw(
+                    0..4,
+                    sprite_instances.first_instance + range.start
+                        ..sprite_instances.first_instance + range.end,
+                );
+            },
+        );
         Ok(())
     }
 
@@ -2845,22 +2913,36 @@ impl WgpuRendererCore {
         self.advance_instance_offset(offset, &paths.tiles)
     }
 
-    fn frame_instance_data_bytes(&self, scene: &Scene, path_scratch: &PathScratch) -> Option<u64> {
+    fn frame_instance_data_bytes(
+        &self,
+        scene: &Scene,
+        path_scratch: &PathScratch,
+        sprites: &SpriteRanges,
+    ) -> Option<u64> {
         let offset = self.advance_primitive_offset(0, &scene.quads)?;
         let offset = self.advance_primitive_offset(offset, &scene.shadows)?;
         let offset = self.advance_path_offset(offset, path_scratch)?;
         let offset = self.advance_primitive_offset(offset, &scene.underlines)?;
-        let offset = self.advance_primitive_offset(offset, &scene.monochrome_sprites)?;
-        let offset = self.advance_primitive_offset(offset, &scene.subpixel_sprites)?;
-        self.advance_primitive_offset(offset, &scene.polychrome_sprites)
+        let offset = self.advance_primitive_offset(
+            offset,
+            &scene.monochrome_sprites[sprites.monochrome.clone()],
+        )?;
+        let offset = self
+            .advance_primitive_offset(offset, &scene.subpixel_sprites[sprites.subpixel.clone()])?;
+        self.advance_primitive_offset(
+            offset,
+            &scene.polychrome_sprites[sprites.polychrome.clone()],
+        )
     }
 
     fn prepare_instance_data_for_frame(
         &mut self,
         scene: &Scene,
         path_scratch: &PathScratch,
+        sprites: &SpriteRanges,
     ) -> Result<()> {
-        let Some(required_bytes) = self.frame_instance_data_bytes(scene, path_scratch) else {
+        let Some(required_bytes) = self.frame_instance_data_bytes(scene, path_scratch, sprites)
+        else {
             self.low_instance_usage_frames = 0;
             self.peak_low_instance_bytes = 0;
             return Ok(());
@@ -5638,6 +5720,98 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn wgpu_partial_redraw_uploads_only_the_needed_sprite_range() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, PlatformAtlas as _, RenderSvgParams, TransformationMatrix};
+
+        let viewport = device_size(96, 24);
+        let damage = Bounds::new(
+            Point::new(DevicePixels(20), DevicePixels(4)),
+            device_size(32, 16),
+        );
+        for uses_texture in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            let tile = renderer
+                .core
+                .atlas
+                .get_or_insert_with(
+                    AtlasKey::Svg(RenderSvgParams {
+                        path: "sprite-mask".into(),
+                        size: device_size(2, 2),
+                    }),
+                    &mut || Ok(Some((device_size(2, 2), vec![255u8; 4].into()))),
+                )?
+                .context("атлас не вернул тайл глифа")?;
+            let make_scene = |color| {
+                // Видны спрайты с индексами 1 и 3. Последний попадает в область только после сдвига.
+                let sprites = [
+                    (4., 0., gpui::white()),
+                    (24., 0., color),
+                    (56., 0., gpui::white()),
+                    (72., -32., gpui::white()),
+                    (88., 0., gpui::white()),
+                ];
+                let mut scene = Scene::default();
+                // Текстурный транспорт адресует спрайты после данных фона.
+                scene.insert_primitive(test_quad(0., 0., 96., 24., gpui::black()));
+                for (x, dx, color) in sprites {
+                    scene.insert_primitive(MonochromeSprite {
+                        order: 0,
+                        animation: Default::default(),
+                        tile,
+                        bounds: scaled_bounds(x, 8., 8., 8.),
+                        content_mask: ContentMask {
+                            bounds: scaled_bounds(0., 0., 96., 24.),
+                        },
+                        color,
+                        transformation: TransformationMatrix::unit()
+                            .translate(Point::new(ScaledPixels(dx), ScaledPixels(0.))),
+                    });
+                }
+                scene.finish();
+                assert!(
+                    scene
+                        .monochrome_sprites
+                        .iter()
+                        .map(|sprite| sprite.bounds.origin.x.0)
+                        .eq(sprites.map(|(x, _, _)| x))
+                );
+                scene
+            };
+
+            let before = renderer.render_scene_to_image(&make_scene(gpui::red()), viewport)?;
+            let scene = make_scene(gpui::blue());
+            renderer.render_scene_damaged(&scene, viewport, Some(damage))?;
+            let partial = renderer.read_image()?;
+            let full = renderer.render_scene_to_image(&scene, viewport)?;
+            let changed = 12 * 96 + 28;
+            let translated = 12 * 96 + 44;
+            assert_ne!(before.pixels()[changed], before.pixels()[0]);
+            assert_ne!(before.pixels()[translated], before.pixels()[0]);
+            assert_ne!(before.pixels()[changed], full.pixels()[changed]);
+            assert_images_within(
+                &partial,
+                &full,
+                0,
+                &format!("частичная отрисовка спрайтов, текстура={uses_texture}"),
+            );
+
+            let mut full_offset = 0;
+            renderer.core.write_instances(&scene, &mut full_offset)?;
+            let mut partial_offset = 0;
+            renderer.core.write_instances_for_scissors(
+                &scene,
+                &mut partial_offset,
+                &[Some((20, 4, 32, 16))],
+            )?;
+            let stride = std::mem::size_of::<MonochromeSprite>() as u64;
+            assert_eq!(partial_offset + 2 * stride, full_offset);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn wgpu_partial_redraw_matches_full_redraw_with_mixed_culled_batches() {
         use gpui::PlatformHeadlessRenderer as _;
 
@@ -5789,7 +5963,9 @@ mod tests {
         assert!(bindings.polychrome_sprites.bind_group.is_none());
         let scratch = PathScratch::default();
         assert_eq!(
-            renderer.core.frame_instance_data_bytes(&scene, &scratch),
+            renderer
+                .core
+                .frame_instance_data_bytes(&scene, &scratch, &bindings.sprite_ranges),
             Some(0)
         );
 
@@ -5799,7 +5975,9 @@ mod tests {
         renderer.core.write_instances(&scene, &mut offset)?;
         assert_eq!(Some(offset), expected);
         assert_eq!(
-            renderer.core.frame_instance_data_bytes(&scene, &scratch),
+            renderer
+                .core
+                .frame_instance_data_bytes(&scene, &scratch, &bindings.sprite_ranges),
             expected
         );
 
@@ -7333,6 +7511,24 @@ impl DamageRect {
             right: (x.saturating_add(w)) as f32 + 1.0,
             bottom: (y.saturating_add(h)) as f32 + 1.0,
         }
+    }
+
+    #[inline]
+    fn intersects_sprite(
+        self,
+        bounds: Bounds<ScaledPixels>,
+        mask: &gpui::ContentMask<ScaledPixels>,
+    ) -> bool {
+        // У большинства глифов при локальной перерисовке даже строка вне области.
+        // Маска может лишь уменьшить уже преобразованные границы.
+        if bounds.origin.y.0 >= self.bottom
+            || bounds.origin.y.0 + bounds.size.height.0 <= self.top
+            || bounds.origin.x.0 >= self.right
+            || bounds.origin.x.0 + bounds.size.width.0 <= self.left
+        {
+            return false;
+        }
+        self.intersects_clipped(bounds, mask)
     }
 
     #[inline]
