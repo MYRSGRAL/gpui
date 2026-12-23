@@ -5,9 +5,9 @@
 use refineable::Refineable as _;
 
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, Display, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, StyleRefinement, Styled,
-    Visibility, Window, relative,
+    AnyElement, App, AvailableSpace, Bounds, DefiniteLength, Display, Edges, Element, ElementId,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style,
+    StyleRefinement, Styled, Visibility, Window, relative,
 };
 
 /// Construct a container query element with the given render callback.
@@ -98,10 +98,49 @@ impl Element for ContainerQuery {
             .is_some_and(|color| !color.is_transparent())
             && style.border_widths.any(|width| !width.is_zero())
         {
-            // Отдельное округление рамки при отрисовке может сдвинуть её внутренний край.
-            let inside_border = bounds.extend(window.element_border().map(|width| -*width));
-            if !content_bounds.is_contained_within(&inside_border) {
-                content_bounds = window.pixel_snap_bounds(content_bounds.intersect(&inside_border));
+            // Отдельное округление рамки может сдвинуть её внутренний край.
+            let border = window.element_border();
+            let inside = bounds.extend(border.map(|width| -*width));
+            let rem_size = window.rem_size();
+            let correction = |overlap: Pixels, border: Pixels, padding| {
+                let negative_padding = match padding {
+                    DefiniteLength::Absolute(length) => length.to_pixels(rem_size) < Pixels::ZERO,
+                    DefiniteLength::Fraction(fraction) => fraction < 0.,
+                };
+                if border > Pixels::ZERO && !negative_padding {
+                    -overlap.max(Pixels::ZERO)
+                } else {
+                    Pixels::ZERO
+                }
+            };
+            let corrections = Edges {
+                top: correction(
+                    inside.top() - content_bounds.top(),
+                    border.top,
+                    style.padding.top,
+                ),
+                right: correction(
+                    content_bounds.right() - inside.right(),
+                    border.right,
+                    style.padding.right,
+                ),
+                bottom: correction(
+                    content_bounds.bottom() - inside.bottom(),
+                    border.bottom,
+                    style.padding.bottom,
+                ),
+                left: correction(
+                    inside.left() - content_bounds.left(),
+                    border.left,
+                    style.padding.left,
+                ),
+            };
+            if corrections.any(|correction| *correction < Pixels::ZERO) {
+                content_bounds = window.pixel_snap_bounds(
+                    content_bounds
+                        .extend(corrections)
+                        .map_size(|length| length.max(Pixels::ZERO)),
+                );
             }
         }
         let clip = window.overflow_clip(bounds, style);
@@ -352,6 +391,46 @@ mod tests {
                 }
             });
             assert_eq!(queried_size.get(), Some(size(px(45.), px(46.))));
+        }
+    }
+
+    #[gpui::test]
+    fn query_preserves_intentional_negative_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.));
+        for (offset, border_on_padding_side) in [(10., false), (-10., true)] {
+            let queried_size = Rc::new(Cell::new(None));
+            cx.draw(
+                point(px(offset), px(offset - 10.)),
+                size(px(128.), px(128.)),
+                |_, _| {
+                    let queried_size = queried_size.clone();
+                    container_query(move |size, _, _| {
+                        queried_size.set(Some(size));
+                        div().size_full().debug_selector(|| "query content".into())
+                    })
+                    .size(px(50.))
+                    .pl(px(-3.))
+                    .pb(px(-4.))
+                    .border_t(px(2.))
+                    .when(border_on_padding_side, |query| {
+                        query.border_l(px(2.)).border_b(px(2.))
+                    })
+                    .border_color(red())
+                },
+            );
+
+            let (left_border, bottom_border) = if border_on_padding_side {
+                (2., 2.)
+            } else {
+                (0., 0.)
+            };
+            let expected = Bounds::new(
+                point(px(offset + left_border - 3.), px(offset - 8.)),
+                size(px(53. - left_border), px(52. - bottom_border)),
+            );
+            assert_eq!(cx.debug_bounds("query content"), Some(expected));
+            assert_eq!(queried_size.get(), Some(expected.size));
         }
     }
 
