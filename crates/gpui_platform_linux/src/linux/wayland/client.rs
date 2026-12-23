@@ -1241,6 +1241,24 @@ impl WaylandClientState {
         self.cursor_hidden_window = Some(focused_window);
     }
 
+    fn refresh_cursor_after_settings_change(&mut self) {
+        if self.cursor_shape_device.is_some()
+            || self.cursor_hidden_window.is_some()
+            || self.wl_pointer.is_none()
+        {
+            return;
+        }
+        let Some(window) = &self.mouse_focused_window else {
+            return;
+        };
+        let style = if window.is_blocked() {
+            CursorStyle::Arrow
+        } else {
+            self.cursor_style.unwrap_or(CursorStyle::Arrow)
+        };
+        WaylandConnection::apply_cursor_style(self, style);
+    }
+
     fn restore_cursor_after_hide(&mut self) {
         if self.cursor_hidden_window.take().is_none() {
             return;
@@ -1578,12 +1596,14 @@ impl WaylandConnection {
                         if let Some(client) = client.0.upgrade() {
                             let mut client = client.borrow_mut();
                             client.cursor.set_theme(theme);
+                            client.refresh_cursor_after_settings_change();
                         }
                     }
                     XDPEvent::CursorSize(size) => {
                         if let Some(client) = client.0.upgrade() {
                             let mut client = client.borrow_mut();
                             client.cursor.set_size(size);
+                            client.refresh_cursor_after_settings_change();
                         }
                     }
                     XDPEvent::TextRenderingMode(mode) => {
@@ -1772,6 +1792,10 @@ impl WaylandConnection {
             return;
         }
 
+        Self::apply_cursor_style(&mut state, style);
+    }
+
+    fn apply_cursor_style(state: &mut WaylandClientState, style: CursorStyle) {
         state.cursor_style = Some(style);
 
         // Don't clobber the invisible cursor; restore reads back from `cursor_style`.
