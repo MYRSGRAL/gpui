@@ -116,7 +116,7 @@ pub(super) struct WaylandWindowState {
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
-    outputs: FxHashMap<ObjectId, Output>,
+    outputs: FxHashMap<ObjectId, Option<Output>>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
     /// Taken when the window is dropped. Its GPU objects use the Wayland connection, so they
@@ -740,15 +740,19 @@ impl WaylandWindowState {
         }
     }
 
-    pub(super) fn primary_output_scale(&mut self) -> i32 {
+    fn primary_output_scale(&mut self) -> Option<i32> {
+        let mut ready = self
+            .outputs
+            .iter()
+            .filter_map(|(id, output)| output.as_ref().map(|output| (id, output)))
+            .peekable();
+        let has_ready_output = ready.peek().is_some();
+        // Пока новых данных нет, окно помнит последний дисплей.
+        let mut current_output = self.display.take().filter(|(id, _)| {
+            !has_ready_output || self.outputs.get(id).is_some_and(Option::is_some)
+        });
         let mut scale = 1;
-        // Keep the display the surface last left only while it is on no
-        // other output.
-        let mut current_output = self
-            .display
-            .take()
-            .filter(|(id, _)| self.outputs.is_empty() || self.outputs.contains_key(id));
-        for (id, output) in self.outputs.iter() {
+        for (id, output) in ready {
             if let Some((_, output_data)) = &current_output {
                 if output.scale > output_data.scale {
                     current_output = Some((id.clone(), output.clone()));
@@ -759,7 +763,7 @@ impl WaylandWindowState {
             scale = scale.max(output.scale);
         }
         self.display = current_output;
-        scale
+        (has_ready_output || self.outputs.is_empty()).then_some(scale)
     }
 
     pub(super) fn inset(&self) -> Pixels {
@@ -1476,11 +1480,10 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    #[allow(clippy::mutable_key_type)]
     pub(crate) fn handle_surface_event(
         &self,
         event: wl_surface::Event,
-        outputs: FxHashMap<ObjectId, Output>,
+        entered_output: Option<Output>,
     ) {
         let mut state = self.state.borrow_mut();
         let scale_source = SurfaceScaleSource::for_surface(
@@ -1490,13 +1493,7 @@ impl WaylandWindowStatePtr {
 
         match event {
             wl_surface::Event::Enter { output } => {
-                let id = output.id();
-
-                let Some(output) = outputs.get(&id) else {
-                    return;
-                };
-
-                state.outputs.insert(id, output.clone());
+                state.outputs.insert(output.id(), entered_output);
             }
             wl_surface::Event::Leave { output } => {
                 state.outputs.remove(&output.id());
@@ -1538,12 +1535,13 @@ impl WaylandWindowStatePtr {
         let display_changed = state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
         state.update_subpixel_layout();
 
-        if scale_source == SurfaceScaleSource::Output {
+        let new_buffer_scale = scale.filter(|_| scale_source == SurfaceScaleSource::Output);
+        if let Some(scale) = new_buffer_scale {
             state.surface.set_buffer_scale(scale);
-            drop(state);
+        }
+        drop(state);
+        if let Some(scale) = new_buffer_scale {
             self.rescale(scale as f32);
-        } else {
-            drop(state);
         }
         if display_changed {
             self.report_display_changed();
@@ -1743,7 +1741,7 @@ impl WaylandWindowStatePtr {
         let Some(entered) = state.outputs.get_mut(id) else {
             return;
         };
-        *entered = output.clone();
+        *entered = Some(output.clone());
         if let Some((display_id, display)) = &mut state.display
             && display_id == id
         {
@@ -1780,7 +1778,13 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn primary_output_scale(&self) -> i32 {
-        self.state.borrow_mut().primary_output_scale()
+        let mut state = self.state.borrow_mut();
+        state.primary_output_scale().unwrap_or_else(|| {
+            state
+                .display
+                .as_ref()
+                .map_or(1, |(_, output)| output.scale.max(1))
+        })
     }
 }
 

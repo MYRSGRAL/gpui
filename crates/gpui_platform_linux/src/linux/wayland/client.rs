@@ -2041,12 +2041,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 {
                     output.release();
                 }
+                let windows = state.windows.values().cloned().collect::<Vec<_>>();
+                drop(state);
+                for window in windows {
+                    window.outputs_changed(Some(&id));
+                }
                 if was_complete {
-                    let windows = state.windows.values().cloned().collect::<Vec<_>>();
-                    drop(state);
-                    for window in windows {
-                        window.outputs_changed(Some(&id));
-                    }
                     this.report_displays_changed();
                 }
             }
@@ -2124,11 +2124,18 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
         let Some(window) = get_window(&mut state, &surface.id()) else {
             return;
         };
-        #[allow(clippy::mutable_key_type)]
-        let outputs = state.outputs.clone();
+        let entered_output = if let wl_surface::Event::Enter { output } = &event {
+            let id = output.id();
+            if !state.wl_outputs.contains_key(&id) {
+                return;
+            }
+            state.outputs.get(&id).cloned()
+        } else {
+            None
+        };
         drop(state);
 
-        window.handle_surface_event(event, outputs);
+        window.handle_surface_event(event, entered_output);
     }
 }
 
@@ -4018,6 +4025,138 @@ mod tests {
             assert_eq!(window.display().unwrap().id(), remaining[0].id());
         }
         assert_eq!(changes.get(), windows.len());
+    }
+
+    #[test]
+    fn windows_remember_entering_an_output_before_done() {
+        const EXTERNAL: u32 = 100;
+        const DISCONNECTED: u32 = 101;
+        let client = TestClient::connect_with(
+            &[
+                RegistryEvent::Global(EXTERNAL, "wl_output", 4),
+                RegistryEvent::Global(DISCONNECTED, "wl_output", 4),
+            ],
+            &[],
+        );
+        let (internal, external, disconnected) = {
+            let mut state = client.wayland.0.borrow_mut();
+            for output in state.in_progress_outputs.values_mut() {
+                output.position = Some(Point::default());
+                output.size = Some(size(DevicePixels(1920), DevicePixels(1080)));
+            }
+            let external_id = &state.output_globals[&EXTERNAL];
+            let disconnected_id = &state.output_globals[&DISCONNECTED];
+            let internal = state
+                .wl_outputs
+                .iter()
+                .find(|(id, _)| *id != external_id && *id != disconnected_id)
+                .expect("внутренний дисплей")
+                .1;
+            (
+                internal.clone(),
+                state.wl_outputs[external_id].clone(),
+                state.wl_outputs[disconnected_id].clone(),
+            )
+        };
+        client.send(&internal, wl_output::Event::Scale { factor: 2 });
+        client.send(&internal, wl_output::Event::Done);
+        let internal_id = client.wayland.displays()[0].id();
+        let windows = [client.open_window(), client.open_window()];
+        let changes = [Rc::new(Cell::new(0)), Rc::new(Cell::new(0))];
+        for (window, changes) in windows.iter().zip(&changes) {
+            let surface = window.0.surface();
+            client.send(
+                &surface,
+                wl_surface::Event::Enter {
+                    output: internal.clone(),
+                },
+            );
+            let changes = changes.clone();
+            window.on_display_changed(Box::new(move || changes.set(changes.get() + 1)));
+            client.send(
+                &surface,
+                wl_surface::Event::Enter {
+                    output: external.clone(),
+                },
+            );
+        }
+        client.send(
+            &windows[0].0.surface(),
+            wl_surface::Event::Leave {
+                output: internal.clone(),
+            },
+        );
+        client.send(
+            &windows[1].0.surface(),
+            wl_surface::Event::Leave {
+                output: external.clone(),
+            },
+        );
+        let display_ids = || {
+            windows
+                .each_ref()
+                .map(|window| window.display().map(|display| display.id()))
+        };
+        let change_counts = || changes.each_ref().map(|changes| changes.get());
+        assert_eq!(display_ids(), [Some(internal_id), Some(internal_id)]);
+        assert_eq!(change_counts(), [0, 0]);
+
+        let cancelled = client.open_window();
+        let surface = cancelled.0.surface();
+        client.send(
+            &windows[0].0.surface(),
+            wl_surface::Event::Enter {
+                output: disconnected.clone(),
+            },
+        );
+        for output in [&internal, &disconnected] {
+            client.send(
+                &surface,
+                wl_surface::Event::Enter {
+                    output: output.clone(),
+                },
+            );
+        }
+        client.send(&surface, wl_surface::Event::Leave { output: internal });
+        assert_eq!(cancelled.0.primary_output_scale(), 2);
+
+        let topology_changes = Rc::new(Cell::new(0));
+        client
+            .state()
+            .common
+            .borrow_mut()
+            .callbacks
+            .displays_changed = Some(Box::new({
+            let topology_changes = topology_changes.clone();
+            move || topology_changes.set(topology_changes.get() + 1)
+        }));
+        let connection = client.connection();
+        let (globals, queue) = registry_queue_init::<WaylandClientStatePtr>(&connection).unwrap();
+        WaylandClientStatePtr::event(
+            &mut WaylandClientStatePtr(Rc::downgrade(&client.wayland.0)),
+            globals.registry(),
+            wl_registry::Event::GlobalRemove { name: DISCONNECTED },
+            globals.contents(),
+            &connection,
+            &queue.handle(),
+        );
+        assert_eq!(cancelled.0.primary_output_scale(), 1);
+        assert_eq!(topology_changes.get(), 0);
+
+        client.send(&external, wl_output::Event::Done);
+
+        let external_id = client
+            .wayland
+            .displays()
+            .into_iter()
+            .find(|display| display.id() != internal_id)
+            .expect("внешний дисплей")
+            .id();
+        assert_eq!(display_ids(), [Some(external_id), Some(internal_id)]);
+        assert_eq!(change_counts(), [1, 0]);
+        assert_eq!(topology_changes.get(), 1);
+        client.send(&external, wl_output::Event::Done);
+        assert_eq!(change_counts(), [1, 0]);
     }
 
     #[test]
