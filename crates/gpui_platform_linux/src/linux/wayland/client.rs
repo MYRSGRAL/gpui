@@ -2513,13 +2513,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
+                        let mut compose_status = xkb::Status::Nothing;
                         // Keys with other modifiers insert no text, so they don't compose it
                         // either.
                         if state.modifiers.is_subset_of(&Modifiers::shift())
                             && let Some(mut compose) = state.compose_state.take()
                         {
                             compose.feed(keysym);
-                            match compose.status() {
+                            compose_status = compose.status();
+                            match compose_status {
                                 xkb::Status::Composing => {
                                     keystroke.key_char = None;
                                     state.pre_edit_text =
@@ -2563,11 +2565,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         if let Some(keymap) = keymap_state.as_ref()
                             && let Some(id) = repeat.start(keycode, keymap)
                         {
-                            let input = PlatformInput::KeyDown(KeyDownEvent {
-                                keystroke: keystroke.clone(),
-                                is_held: true,
-                                prefer_character_input: false,
-                            });
+                            // Из одного кода клавиши нельзя восстановить составной символ
+                            // или незавершённую последовательность Compose.
+                            let compose_key = matches!(
+                                compose_status,
+                                xkb::Status::Composing | xkb::Status::Composed
+                            )
+                            .then(|| keystroke.clone());
                             let this = this.clone();
                             state
                                 .loop_handle
@@ -2587,8 +2591,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         else {
                                             return TimeoutAction::Drop;
                                         };
+                                        let Some(keymap) = state.keymap_state.as_ref() else {
+                                            return TimeoutAction::Drop;
+                                        };
+                                        let keystroke = compose_key.clone().unwrap_or_else(|| {
+                                            keystroke_from_xkb(keymap, state.modifiers, keycode)
+                                        });
                                         drop(state);
-                                        focused_window.handle_input(input.clone());
+                                        focused_window.handle_input(PlatformInput::KeyDown(
+                                            KeyDownEvent {
+                                                keystroke,
+                                                is_held: true,
+                                                prefer_character_input: false,
+                                            },
+                                        ));
 
                                         // If the new scheduled time is in the past the event will repeat as soon as possible
                                         TimeoutAction::ToInstant(event_timestamp + repeat_interval)
@@ -4053,6 +4069,182 @@ mod tests {
         // An input method took the press and passes on the repeats, for example of Backspace
         // after it deleted the text being composed.
         assert_eq!(send_key(56, Repeated), [("b".to_owned(), true)]);
+    }
+
+    #[test]
+    fn client_key_repeat_uses_modifiers_after_shift_release() {
+        const DIGIT: u32 = 10;
+        const E: u32 = 26;
+        const DEAD_ACUTE: u32 = 48;
+        const SHIFT: u32 = 50;
+        const RIGHT: u32 = 114;
+        const SHIFT_MASK: u32 = 1;
+        const KEYMAP: &str = r#"xkb_keymap {
+            xkb_keycodes "gpui" {
+                <AE01> = 10; <AD03> = 26; <AC11> = 48; <LFSH> = 50; <RGHT> = 114;
+            };
+            xkb_types "gpui" {
+                type "ONE_LEVEL" { modifiers = None; };
+                type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; };
+            };
+            xkb_compat "gpui" { };
+            xkb_symbols "gpui" {
+                key <AE01> { type = "TWO_LEVEL", [ 1, exclam ], repeat = yes };
+                key <AD03> { [ e ], repeat = yes };
+                key <AC11> { type = "TWO_LEVEL", [ dead_acute, quotedbl ], repeat = yes };
+                key <LFSH> { [ Shift_L ], repeat = no };
+                key <RGHT> { type = "ONE_LEVEL", [ Right ], repeat = yes };
+                modifier_map Shift { <LFSH> };
+            };
+        };"#;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let keys = keys.clone();
+            move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    keys.borrow_mut().push((
+                        event.keystroke.key,
+                        event.keystroke.key_char,
+                        event.is_held,
+                        event.keystroke.modifiers.shift,
+                    ));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Keyboard),
+            },
+        );
+        let keyboard = client.state().wl_keyboard.clone().expect("клавиатура");
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(KEYMAP.as_bytes()),
+                size: KEYMAP.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::RepeatInfo { rate: 25, delay: 0 },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        let context = new_xkb_context().expect("контекст XKB");
+        let compose = xkb::compose::Table::new_from_buffer(
+            &context,
+            "<dead_acute> <e> : \"é\" eacute\n",
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("таблица составного ввода");
+        client.wayland.0.borrow_mut().compose_state = Some(xkb::compose::State::new(
+            &compose,
+            xkb::compose::STATE_NO_FLAGS,
+        ));
+        let send_modifiers = |mods_depressed| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Modifiers {
+                    serial: 2,
+                    mods_depressed,
+                    mods_latched: 0,
+                    mods_locked: 0,
+                    group: 0,
+                },
+            );
+        };
+        let send_key = |keycode, key_state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key: keycode - MIN_KEYCODE,
+                    state: WEnum::Value(key_state),
+                },
+            );
+        };
+
+        use wl_keyboard::KeyState::{Pressed, Released};
+        let mut timer_loop = calloop::EventLoop::try_new().expect("цикл событий таймера");
+        let original_loop = mem::replace(
+            &mut client.wayland.0.borrow_mut().loop_handle,
+            timer_loop.handle(),
+        );
+        let mut tick = || {
+            timer_loop
+                .dispatch(Duration::ZERO, &mut ())
+                .expect("обработка таймера повтора");
+            keys.take()
+        };
+        send_modifiers(0);
+        let [arrow, digit] = [RIGHT, DIGIT].map(|keycode| {
+            send_key(SHIFT, Pressed);
+            send_modifiers(SHIFT_MASK);
+            send_key(keycode, Pressed);
+            send_key(SHIFT, Released);
+            send_modifiers(0);
+            let events = tick();
+            send_key(keycode, Released);
+            events
+        });
+        send_key(DEAD_ACUTE, Pressed);
+        send_key(SHIFT, Pressed);
+        send_modifiers(SHIFT_MASK);
+        let preedit = tick();
+        send_key(SHIFT, Released);
+        send_modifiers(0);
+        send_key(DEAD_ACUTE, Released);
+        send_key(E, Pressed);
+        send_key(SHIFT, Pressed);
+        send_modifiers(SHIFT_MASK);
+        let composed = tick();
+        send_key(SHIFT, Released);
+        send_modifiers(0);
+        send_key(E, Released);
+        client.wayland.0.borrow_mut().loop_handle = original_loop;
+
+        assert_eq!(
+            arrow,
+            [
+                ("right".to_owned(), None, false, true),
+                ("right".to_owned(), None, true, false),
+            ]
+        );
+        assert_eq!(
+            digit,
+            [
+                ("!".to_owned(), Some("!".to_owned()), false, false),
+                ("1".to_owned(), Some("1".to_owned()), true, false),
+            ]
+        );
+        assert_eq!(preedit.len(), 2);
+        assert_eq!(preedit[0].0, preedit[1].0);
+        assert_eq!(preedit[1].1, None);
+        assert!(preedit[1].2);
+        assert_eq!(
+            composed,
+            [
+                ("é".to_owned(), Some("é".to_owned()), false, false),
+                ("é".to_owned(), Some("é".to_owned()), true, false),
+            ],
+        );
     }
 
     #[test]
