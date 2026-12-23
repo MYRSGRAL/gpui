@@ -2133,17 +2133,23 @@ impl Interactivity {
             |mut element_state, window| {
                 if let Some(element_state) = element_state.as_ref() {
                     let has_active_drag = cx.has_active_drag();
-                    // The listeners that end a press aren't painted while the element is hidden or
-                    // disabled, so they can miss the release.
+                    // Отключённый элемент может пропустить отпускание между кадрами.
                     if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
-                        pending_mouse_down.borrow_mut().take_if(|mouse_down| {
-                            has_active_drag || !window.pressed_buttons.contains(&mouse_down.button)
+                        pending_mouse_down.borrow_mut().take_if(|press| {
+                            has_active_drag
+                                || press.generation.is_none()
+                                || !press.is_current(window)
                         });
                     }
-                    if let Some(clicked_state) = element_state.clicked_state.as_ref()
-                        && (has_active_drag || window.pressed_buttons.is_empty())
+                    if let Some(active_press) = element_state.active_press.as_ref()
+                        && active_press.get().is_some_and(|press| {
+                            has_active_drag
+                                || press.generation != window.mouse_press_generation
+                                || press.button_generation
+                                    != window.button_press_generation(press.button)
+                        })
                     {
-                        *clicked_state.borrow_mut() = ElementClickedState::default();
+                        active_press.set(None);
                     }
                 }
 
@@ -2267,13 +2273,13 @@ impl Interactivity {
                 }
 
                 if let Some(element_state) = element_state.as_mut() {
-                    // Identified elements are inactive until a press, even before
-                    // paint installs the handlers that allocate clicked_state.
+                    // До первого нажатия элемент с идентификатором считается неактивным.
                     self.active = Some(
                         element_state
-                            .clicked_state
+                            .active_press
                             .as_ref()
-                            .is_some_and(|state| state.borrow().element),
+                            .and_then(|press| press.get())
+                            .is_some_and(|press| press.clicked.element),
                     );
                     if self.hover_style.is_some() || self.group_hover_style.is_some() {
                         element_state
@@ -2930,12 +2936,17 @@ impl Interactivity {
                             && hitbox.is_hovered(window)
                         {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            let left_is_pending = pending_mouse_down
-                                .as_ref()
-                                .is_some_and(|mouse_down| mouse_down.button == MouseButton::Left)
-                                && window.pressed_buttons.contains(&MouseButton::Left);
+                            let left_is_pending =
+                                pending_mouse_down.as_ref().is_some_and(|press| {
+                                    press.event.button == MouseButton::Left
+                                        && press.generation.is_some()
+                                        && press.is_current(window)
+                                });
                             if event.button == MouseButton::Left || !left_is_pending {
-                                *pending_mouse_down = Some(event.clone());
+                                *pending_mouse_down = Some(PendingMouseDown {
+                                    event: event.clone(),
+                                    generation: window.button_press_generation(event.button),
+                                });
                                 window.refresh();
                             }
                         }
@@ -2943,8 +2954,8 @@ impl Interactivity {
                 });
 
                 if drag_listener.is_some() {
-                    let clicked_state = element_state
-                        .clicked_state
+                    let active_press = element_state
+                        .active_press
                         .get_or_insert_with(Default::default)
                         .clone();
                     let drag_cursor_style = self.base_style.mouse_cursor;
@@ -2956,7 +2967,7 @@ impl Interactivity {
                             if event.pressed_button.is_none()
                                 && pending_mouse_down.borrow_mut().take().is_some()
                             {
-                                *clicked_state.borrow_mut() = ElementClickedState::default();
+                                active_press.set(None);
                                 window.refresh();
                             }
                             return;
@@ -2964,13 +2975,15 @@ impl Interactivity {
 
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                         if event.dragging()
-                            && let Some(mouse_down) = pending_mouse_down.clone()
-                            && mouse_down.button == MouseButton::Left
+                            && let Some(press) = pending_mouse_down.as_ref()
+                            && press.event.button == MouseButton::Left
+                            && press.is_current(window)
                             && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
+                            && (event.position - press.event.position).magnitude() > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
                         {
-                            *clicked_state.borrow_mut() = ElementClickedState::default();
+                            let mouse_down = &press.event;
+                            active_press.set(None);
                             let cursor_offset = mouse_down.position - origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
@@ -3091,24 +3104,23 @@ impl Interactivity {
                             // A stopped release never reaches the bubble phase to take this.
                             captured_mouse_down = None;
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            if pending_mouse_down.as_ref().is_some_and(|mouse_down| {
-                                mouse_down.button != event.button
-                                    && window.pressed_buttons.contains(&event.button)
-                            }) {
+                            let Some(press) = pending_mouse_down.as_ref() else {
+                                return;
+                            };
+                            let is_current = press.is_current(window);
+                            if is_current
+                                && press.event.button != event.button
+                                && window.is_mouse_button_pressed(event.button)
+                            {
                                 return;
                             }
-                            if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
-                                captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
-                            } else if pending_mouse_down.is_some() {
-                                // Clear the pending mouse down event (without firing click handlers)
-                                // if the hitbox is not being hovered.
-                                // This avoids dragging elements that changed their position
-                                // immediately after being clicked.
-                                // See https://github.com/zed-industries/zed/issues/24600 for more details
-                                pending_mouse_down.take();
-                                window.refresh();
+                            let press = pending_mouse_down.take();
+                            // Сбрасываем нажатие и вне hitbox, чтобы переместившийся элемент не начал drag.
+                            // См. https://github.com/zed-industries/zed/issues/24600
+                            if is_current && hitbox.is_hovered(window) {
+                                captured_mouse_down = press.map(|press| press.event);
                             }
+                            window.refresh();
                         }
                         // Fire click handlers during the bubble phase.
                         DispatchPhase::Bubble => {
@@ -3261,16 +3273,15 @@ impl Interactivity {
     ) {
         // We unconditionally bind both the mouse up and mouse down active state handlers
         // Because we might not get a chance to render a frame before the mouse up event arrives.
-        let active_state = element_state
-            .clicked_state
+        let active_press = element_state
+            .active_press
             .get_or_insert_with(Default::default)
             .clone();
 
         {
-            let active_state = active_state.clone();
+            let active_press = active_press.clone();
             window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
-                    *active_state.borrow_mut() = ElementClickedState::default();
+                if phase == DispatchPhase::Capture && active_press.take().is_some() {
                     window.refresh();
                 }
             });
@@ -3282,7 +3293,7 @@ impl Interactivity {
                 .as_ref()
                 .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
             let hitbox = hitbox.cloned();
-            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
                 if phase == DispatchPhase::Bubble && !window.default_prevented() {
                     let group_hovered = active_group_hitbox
                         .as_ref()
@@ -3291,10 +3302,15 @@ impl Interactivity {
                         .as_ref()
                         .is_some_and(|hitbox| hitbox.is_hovered(window));
                     if group_hovered || element_hovered {
-                        *active_state.borrow_mut() = ElementClickedState {
-                            group: group_hovered,
-                            element: element_hovered,
-                        };
+                        active_press.set(Some(ActivePress {
+                            generation: window.mouse_press_generation,
+                            button: event.button,
+                            button_generation: window.button_press_generation(event.button),
+                            clicked: ElementClickedState {
+                                group: group_hovered,
+                                element: element_hovered,
+                            },
+                        }));
                         window.refresh();
                     }
                 }
@@ -3541,10 +3557,9 @@ impl Interactivity {
             }
         }
 
-        if let Some(clicked_state) = element_state.and_then(|state| state.clicked_state.as_ref()) {
-            let clicked_state = clicked_state.borrow();
-            conditions.group_active = self.group_active_style.is_some() && clicked_state.group;
-            conditions.active = self.active_style.is_some() && clicked_state.element;
+        if let Some(press) = element_state.and_then(|state| state.active_press.as_ref()?.get()) {
+            conditions.group_active = self.group_active_style.is_some() && press.clicked.group;
+            conditions.active = self.active_style.is_some() && press.clicked.element;
         }
 
         conditions
@@ -3729,12 +3744,12 @@ impl AriaProperties {
 #[derive(Default)]
 pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
-    pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
+    active_press: Option<Rc<Cell<Option<ActivePress>>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
     /// How many frames in a row painted a different hover than they laid out.
     hover_corrections: u8,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
-    pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
+    pending_mouse_down: Option<Rc<RefCell<Option<PendingMouseDown>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
     /// when an Enter/Space keydown is received while this element is focused,
     /// recording that we are waiting for the matching keyup to fire a keyboard
@@ -3762,9 +3777,23 @@ pub struct ElementClickedState {
     pub element: bool,
 }
 
-impl ElementClickedState {
-    fn is_clicked(&self) -> bool {
-        self.group || self.element
+#[derive(Clone, Copy)]
+struct ActivePress {
+    generation: u64,
+    button: MouseButton,
+    button_generation: Option<u64>,
+    clicked: ElementClickedState,
+}
+
+struct PendingMouseDown {
+    event: MouseDownEvent,
+    /// У синтетического тапа нет поколения физической кнопки.
+    generation: Option<u64>,
+}
+
+impl PendingMouseDown {
+    fn is_current(&self, window: &Window) -> bool {
+        self.generation == window.button_press_generation(self.event.button)
     }
 }
 
@@ -4608,7 +4637,7 @@ mod tests {
                                         |state, _| {
                                             let state = state.unwrap();
                                             assert_eq!(
-                                                state.clicked_state.is_some(),
+                                                state.active_press.is_some(),
                                                 id == "button"
                                             );
                                             assert!(state.pending_keyboard_down.is_none());
@@ -4918,6 +4947,229 @@ mod tests {
             cx.simulate_mouse_up(inside, left, Modifiers::none());
             assert_eq!(row.clicks.get(), 0, "{release:?}");
         }
+    }
+
+    struct ActiveStyleButton {
+        enabled: bool,
+        painted: Rc<Cell<(bool, bool)>>,
+    }
+
+    impl Render for ActiveStyleButton {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let painted = self.painted.clone();
+            div().group("row").size(px(50.)).child(
+                div()
+                    .id("button")
+                    .size_full()
+                    .when(self.enabled, |button| {
+                        button
+                            .active(|style| style.text_color(crate::red()))
+                            .group_active("row", |style| style.font_weight(crate::FontWeight::BOLD))
+                            .on_drag((), |_, _, _, cx| cx.new(|_| crate::Empty))
+                    })
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let style = window.text_style();
+                            painted.set((
+                                style.color == crate::red(),
+                                style.font_weight == crate::FontWeight::BOLD,
+                            ));
+                        },
+                    )),
+            )
+        }
+    }
+
+    fn press_active_style_button(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<ActiveStyleButton>,
+        &mut VisualTestContext,
+        Rc<Cell<(bool, bool)>>,
+    ) {
+        let painted = Rc::new(Cell::new((false, false)));
+        let (button, cx) = cx.add_window_view(|_, _| ActiveStyleButton {
+            enabled: true,
+            painted: painted.clone(),
+        });
+        cx.platform_window().simulate_active_status_change(true);
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(painted.get(), (true, true));
+        (button, cx, painted)
+    }
+
+    fn set_active_style_button_enabled(
+        button: &Entity<ActiveStyleButton>,
+        enabled: bool,
+        cx: &mut VisualTestContext,
+    ) {
+        button.update(cx, |button, cx| {
+            button.enabled = enabled;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn disabled_active_styles_end_when_another_button_remains_pressed(cx: &mut TestAppContext) {
+        let (button, cx, painted) = press_active_style_button(cx);
+        let outside = point(px(200.), px(200.));
+        set_active_style_button_enabled(&button, false, cx);
+        cx.simulate_mouse_down(outside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        set_active_style_button_enabled(&button, true, cx);
+
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(outside, MouseButton::Right, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_active_styles_end_when_the_button_is_pressed_again_between_frames(
+        cx: &mut TestAppContext,
+    ) {
+        let (button, cx, painted) = press_active_style_button(cx);
+        let outside = point(px(200.), px(200.));
+        set_active_style_button_enabled(&button, false, cx);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: outside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: outside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        set_active_style_button_enabled(&button, true, cx);
+
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_active_styles_end_when_the_window_deactivates(cx: &mut TestAppContext) {
+        let (button, cx, painted) = press_active_style_button(cx);
+        set_active_style_button_enabled(&button, false, cx);
+        cx.platform_window().simulate_active_status_change(false);
+        set_active_style_button_enabled(&button, true, cx);
+
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(
+            point(px(200.), px(200.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+    }
+
+    #[gpui::test]
+    fn disabled_active_styles_end_when_a_later_press_starts_a_drag(cx: &mut TestAppContext) {
+        let (button, cx, painted) = press_active_style_button(cx);
+        set_active_style_button_enabled(&button, false, cx);
+        cx.simulate_mouse_up(
+            point(px(200.), px(200.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        set_active_style_button_enabled(&button, true, cx);
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(painted.get(), (true, true));
+
+        let drag_position = point(px(30.), px(30.));
+        cx.simulate_mouse_move(drag_position, MouseButton::Left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(drag_position, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_pending_drag_ends_when_the_button_is_pressed_again_between_frames(
+        cx: &mut TestAppContext,
+    ) {
+        let (button, cx, _) = press_active_style_button(cx);
+        let outside = point(px(200.), px(200.));
+        set_active_style_button_enabled(&button, false, cx);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: outside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: outside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        set_active_style_button_enabled(&button, true, cx);
+
+        let inside = point(px(30.), px(30.));
+        cx.simulate_mouse_move(inside, MouseButton::Left, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_pending_drag_ends_after_deactivation_and_a_new_press(cx: &mut TestAppContext) {
+        let (button, cx, _) = press_active_style_button(cx);
+        set_active_style_button_enabled(&button, false, cx);
+        cx.platform_window().simulate_active_status_change(false);
+        cx.platform_window().simulate_active_status_change(true);
+        let outside = point(px(200.), px(200.));
+        cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+        set_active_style_button_enabled(&button, true, cx);
+
+        let inside = point(px(30.), px(30.));
+        cx.simulate_mouse_move(inside, MouseButton::Left, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_pending_drag_survives_the_release_of_another_button(cx: &mut TestAppContext) {
+        let (button, cx, _) = press_active_style_button(cx);
+        let outside = point(px(200.), px(200.));
+        set_active_style_button_enabled(&button, false, cx);
+        cx.simulate_mouse_down(outside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(outside, MouseButton::Right, Modifiers::none());
+        set_active_style_button_enabled(&button, true, cx);
+
+        let inside = point(px(30.), px(30.));
+        cx.simulate_mouse_move(inside, MouseButton::Left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
     }
 
     #[gpui::test]
@@ -9344,6 +9596,88 @@ mod tests {
         cx.simulate_event(exit);
         cx.simulate_mouse_move(point(px(-20.), px(10.)), Some(left), Modifiers::none());
         assert!(cx.update(|_, cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
+    fn a_missed_release_is_replaced_by_a_new_press_on_reentry(cx: &mut TestAppContext) {
+        let (_, cx, painted) = press_active_style_button(cx);
+        let left = MouseButton::Left;
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-1.), px(10.)),
+            pressed_button: Some(left),
+            ..Default::default()
+        });
+
+        // Окно не получило отпускания. Следующее нажатие начинается вне элемента,
+        // прежде чем окно получит движение без зажатой кнопки.
+        cx.simulate_mouse_down(point(px(100.), px(100.)), left, Modifiers::none());
+        let inside = point(px(30.), px(30.));
+        cx.simulate_mouse_move(inside, left, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(inside, left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn a_missed_release_of_another_button_keeps_the_active_styles(cx: &mut TestAppContext) {
+        let (_, cx, painted) = press_active_style_button(cx);
+        let left = MouseButton::Left;
+        let right = MouseButton::Right;
+        let outside = point(px(100.), px(100.));
+        cx.simulate_mouse_down(outside, right, Modifiers::none());
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-1.), px(10.)),
+            pressed_button: Some(left),
+            ..Default::default()
+        });
+        cx.simulate_mouse_down(outside, right, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(painted.get(), (true, true));
+        cx.simulate_mouse_up(outside, right, Modifiers::none());
+        cx.simulate_mouse_up(outside, left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn a_missed_release_redraws_active_styles_after_a_held_button_reentry(cx: &mut TestAppContext) {
+        let (_, cx, painted) = press_active_style_button(cx);
+        // В тестовом режиме окно рисуется при завершении обработки события.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let left = MouseButton::Left;
+        let right = MouseButton::Right;
+        let outside = point(px(100.), px(100.));
+        cx.simulate_mouse_down(outside, right, Modifiers::none());
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-1.), px(10.)),
+            pressed_button: Some(left),
+            ..Default::default()
+        });
+        cx.simulate_mouse_move(outside, right, Modifiers::none());
+
+        let mut platform = cx.platform_window();
+        platform.simulate_frame_request(Default::default());
+        cx.update(|window, _| {
+            assert!(!window.pointer_left);
+            assert!(!window.invalidator.is_dirty());
+        });
+        assert_eq!(painted.get(), (true, true));
+
+        platform.simulate_input(
+            MouseDownEvent {
+                position: outside,
+                button: left,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        let dirty = cx.update(|window, _| window.invalidator.is_dirty());
+        platform.simulate_frame_request(Default::default());
+        assert_eq!((dirty, painted.get()), (true, (false, false)));
+
+        cx.simulate_mouse_up(outside, right, Modifiers::none());
+        cx.simulate_mouse_up(outside, left, Modifiers::none());
     }
 
     #[gpui::test]

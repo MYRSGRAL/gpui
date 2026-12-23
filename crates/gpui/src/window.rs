@@ -1411,8 +1411,11 @@ pub struct Window {
     mouse_hit_test: HitTest,
     /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
     pub(crate) pointer_left: bool,
-    /// Buttons whose press this window has received and whose release it has not.
-    pub(crate) pressed_buttons: FxHashSet<MouseButton>,
+    /// Поколения кнопок, нажатие которых окно получило и ещё не получило отпускания.
+    pressed_buttons: FxHashMap<MouseButton, u64>,
+    button_press_sequence: u64,
+    /// Меняется при отпускании кнопки или деактивации окна и завершает активные стили.
+    pub(crate) mouse_press_generation: u64,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2433,6 +2436,13 @@ impl Window {
                         if !active {
                             // The release of a key that is down goes to another window.
                             window.focus_generation.advance();
+                            window.mouse_press_generation =
+                                window.mouse_press_generation.wrapping_add(1);
+                            window.button_press_sequence =
+                                window.button_press_sequence.wrapping_add(1);
+                            for generation in window.pressed_buttons.values_mut() {
+                                *generation = window.button_press_sequence;
+                            }
                         }
                         #[cfg(target_os = "macos")]
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
@@ -2628,7 +2638,9 @@ impl Window {
             mouse_position,
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
-            pressed_buttons: FxHashSet::default(),
+            pressed_buttons: FxHashMap::default(),
+            button_press_sequence: 0,
+            mouse_press_generation: 0,
             modifiers,
             capslock,
             scale_factor,
@@ -4030,11 +4042,19 @@ impl Window {
         self.captured_hitbox
     }
 
+    pub(crate) fn button_press_generation(&self, button: MouseButton) -> Option<u64> {
+        self.pressed_buttons.get(&button).copied()
+    }
+
+    pub(crate) fn is_mouse_button_pressed(&self, button: MouseButton) -> bool {
+        self.pressed_buttons.contains_key(&button)
+    }
+
     pub(crate) fn track_preheld_drag_buttons(&mut self, drag_button: MouseButton) {
         self.secondary_drag_buttons.clear();
         self.secondary_drag_buttons.extend(
             self.pressed_buttons
-                .iter()
+                .keys()
                 .copied()
                 .filter(|&button| button != drag_button),
         );
@@ -7040,7 +7060,15 @@ impl Window {
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
-                self.pressed_buttons.insert(mouse_down.button);
+                // Новое нажатие заменяет предыдущее, даже если его отпускание не дошло.
+                self.button_press_sequence = self.button_press_sequence.wrapping_add(1);
+                if self
+                    .pressed_buttons
+                    .insert(mouse_down.button, self.button_press_sequence)
+                    .is_some()
+                {
+                    self.refresh();
+                }
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
@@ -7156,6 +7184,9 @@ impl Window {
             | PlatformInput::ModifiersChanged(_) => false,
         };
 
+        if matches!(&event, PlatformInput::MouseUp(_)) {
+            self.mouse_press_generation = self.mouse_press_generation.wrapping_add(1);
+        }
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -7171,7 +7202,7 @@ impl Window {
         // A release of a button that was never pressed is a held button's release under another
         // name, so no press can still be held afterwards.
         if let PlatformInput::MouseUp(mouse_up) = &event
-            && !self.pressed_buttons.remove(&mouse_up.button)
+            && self.pressed_buttons.remove(&mouse_up.button).is_none()
         {
             self.pressed_buttons.clear();
             self.secondary_drag_buttons.clear();
@@ -7440,8 +7471,8 @@ impl Window {
         if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>()
             && !self.capture_button.is_some_and(|button| {
                 button != mouse_up.button
-                    && self.pressed_buttons.contains(&button)
-                    && self.pressed_buttons.contains(&mouse_up.button)
+                    && self.is_mouse_button_pressed(button)
+                    && self.is_mouse_button_pressed(mouse_up.button)
             })
         {
             self.captured_hitbox = None;
