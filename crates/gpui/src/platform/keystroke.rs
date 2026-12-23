@@ -191,15 +191,17 @@ impl Keystroke {
 
             if let Some(next) = components.peek() {
                 if next.len() > 1 && next.starts_with('>') {
-                    key = Some(key_str);
                     key_char = Some(String::from(&next[1..]));
                     components.next();
+                    if components.peek().is_some() {
+                        key = Some(key_str);
+                        continue;
+                    }
                 } else {
                     return Err(InvalidKeystrokeError {
                         keystroke: source.to_owned(),
                     });
                 }
-                continue;
             }
 
             if component.len() == 1 && component.as_bytes()[0].is_ascii_uppercase() {
@@ -850,6 +852,24 @@ mod tests {
             [OperatingSystem::Mac, OperatingSystem::Linux].map(label),
             ["fn^F", "fn-ctrl-F"]
         );
+    }
+
+    #[test]
+    fn test_key_char_suffix_preserves_binding_normalization() {
+        for (source, shortcut, character) in [
+            ("A->A", "shift-a", "A"),
+            ("alt-S->ß", "alt-shift-s", "ß"),
+            ("ENTER->\n", "enter", "\n"),
+        ] {
+            let typed = Keystroke::parse(source).unwrap();
+            let binding = KeyBinding::new(shortcut, NoAction, None);
+            assert_eq!(typed.key_char.as_deref(), Some(character), "{source:?}");
+            assert_eq!(
+                binding.match_keystrokes(&[typed]),
+                Some(false),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]
