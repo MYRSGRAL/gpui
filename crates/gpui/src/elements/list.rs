@@ -7,11 +7,12 @@
 //!
 //! If all of your elements are the same height, see [`crate::UniformList`] for a simpler API
 
+use crate::window::ClipBounds;
 use crate::{
-    Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Display,
-    Edges, Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Visibility, Window,
-    point, px, size,
+    Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, DispatchPhase, Display, Edges,
+    Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, Overflow,
+    Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Visibility, Window, point,
+    px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -226,6 +227,12 @@ struct ListLayout {
     item_layouts: VecDeque<ItemLayout>,
 }
 
+struct ListViewport {
+    bounds: Bounds<Pixels>,
+    padding: Edges<Pixels>,
+    content_clip: Option<ClipBounds>,
+}
+
 struct ItemLayout {
     index: usize,
     element: AnyElement,
@@ -238,6 +245,7 @@ struct ItemLayout {
 pub struct ListPrepaintState {
     hitbox: Hitbox,
     layout: ListLayout,
+    content_clip: Option<ClipBounds>,
 }
 
 #[derive(Clone)]
@@ -1465,13 +1473,17 @@ impl StateInner {
 
     fn prepaint_items(
         &mut self,
-        bounds: Bounds<Pixels>,
-        padding: Edges<Pixels>,
+        viewport: &ListViewport,
         autoscroll: bool,
         render_item: &mut RenderItemFn,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<ListLayout, ListOffset> {
+        let ListViewport {
+            bounds,
+            padding,
+            content_clip,
+        } = *viewport;
         let item_width = bounds.size.width - padding.along(Axis::Horizontal);
         window.transact(|window| {
             match self.measuring_behavior {
@@ -1512,7 +1524,7 @@ impl StateInner {
                         // The last visible row can end above the bottom padding.
                         item_origin.y = item_origin.y.max(bounds.bottom());
                     }
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.with_content_clip(content_clip, |window| {
                         item.element.prepaint_at(item_origin, window, cx);
                     });
 
@@ -1758,7 +1770,15 @@ impl Element for List {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
+        // Список всегда ограничивает область отрисовки строк, в том числе при overflow: visible.
+        style.overflow.y = Overflow::Scroll;
+        let content_clip = window.overflow_clip(bounds, &style);
         let padding = window.element_padding() + style.border_widths.to_pixels(window.rem_size());
+        let viewport = ListViewport {
+            bounds,
+            padding,
+            content_clip,
+        };
 
         // If the width of the list or the list content insets have changed,
         // invalidate all cached item heights
@@ -1796,8 +1816,7 @@ impl Element for List {
             window.with_text_style(style.text_style().cloned(), |window| {
                 loop {
                     match state.prepaint_items(
-                        bounds,
-                        padding,
+                        &viewport,
                         autoscroll,
                         &mut self.render_item,
                         window,
@@ -1815,7 +1834,11 @@ impl Element for List {
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
-        ListPrepaintState { hitbox, layout }
+        ListPrepaintState {
+            hitbox,
+            layout,
+            content_clip,
+        }
     }
 
     fn paint(
@@ -1873,7 +1896,7 @@ impl Element for List {
         window.with_element_opacity(style.opacity, |window| {
             style.paint(bounds, window, cx, |window, cx| {
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.with_content_clip(prepaint.content_clip, |window| {
                         for item in &mut prepaint.layout.item_layouts {
                             item.element.paint(window, cx);
                         }
@@ -5017,6 +5040,337 @@ mod test {
         for &(index, top, bottom) in painted.iter() {
             let bounds = state.bounds_for_item(index).unwrap();
             assert_eq!((bounds.top(), bounds.bottom()), (top, bottom));
+        }
+    }
+
+    #[gpui::test]
+    fn test_list_clips_rows_inside_visible_borders(cx: &mut TestAppContext) {
+        struct BorderedList {
+            state: ListState,
+            border_color: gpui::Hsla,
+            clicked_row: Rc<Cell<Option<usize>>>,
+        }
+
+        impl Render for BorderedList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicked_row = self.clicked_row.clone();
+                list(self.state.clone(), move |index, _, _| {
+                    let clicked_row = clicked_row.clone();
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(50.))
+                        .child(
+                            div()
+                                .id(index)
+                                .absolute()
+                                .top(px(0.))
+                                .bottom(px(0.))
+                                .left(px(-8.))
+                                .right(px(-12.))
+                                .bg(black())
+                                .on_click(move |_, _, _| clicked_row.set(Some(index))),
+                        )
+                        .into_any()
+                })
+                .size(px(100.))
+                .border_t(px(10.))
+                .border_b(px(7.))
+                .border_l(px(8.))
+                .border_r(px(12.))
+                .border_color(self.border_color)
+                .pt(px(4.))
+                .pb(px(3.))
+            }
+        }
+
+        for border_color in [gpui::transparent_black(), white()] {
+            let state = ListState::new(4, crate::ListAlignment::Top, px(0.));
+            let clicked_row = Rc::new(Cell::new(None));
+            let (_, window) = cx.add_window_view(|_, _| BorderedList {
+                state: state.clone(),
+                border_color,
+                clicked_row: clicked_row.clone(),
+            });
+            window.update(|window, cx| window.draw(cx).clear(cx));
+
+            window.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-10.))),
+                ..Default::default()
+            });
+            assert_eq!(state.logical_scroll_top(), list_offset(0, 10.));
+            window.update(|window, cx| window.draw(cx).clear(cx));
+
+            let transparent = border_color.is_transparent();
+            for (x, y, expected) in [
+                (50., 12., Some(0)),
+                (50., 55., Some(1)),
+                (50., 7., transparent.then_some(0)),
+                (50., 10., Some(0)),
+                (50., 92., Some(1)),
+                (50., 93., transparent.then_some(1)),
+                (7., 30., transparent.then_some(0)),
+                (8., 30., Some(0)),
+                (87., 30., Some(0)),
+                (88., 30., transparent.then_some(0)),
+                (100., 30., None),
+            ] {
+                window.simulate_click(point(px(x), px(y)), Default::default());
+                assert_eq!(clicked_row.take(), expected, "{x}, {y}, {border_color:?}");
+            }
+
+            window.update(|window, _| {
+                let expected_mask = if transparent {
+                    Bounds::from_corners(point(px(0.), px(0.)), point(px(100.), px(100.)))
+                } else {
+                    Bounds::from_corners(point(px(8.), px(10.)), point(px(88.), px(93.)))
+                }
+                .scale(window.scale_factor());
+                let row_quads = window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .filter(|quad| quad.background.solid == black())
+                    .collect::<Vec<_>>();
+                assert_eq!(row_quads.len(), 2);
+                for quad in row_quads {
+                    assert_eq!(quad.content_mask.bounds, expected_mask);
+                }
+            });
+
+            window.simulate_event(ScrollEvent {
+                position: point(px(50.), px(7.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-5.))),
+                ..Default::default()
+            });
+            assert_eq!(state.logical_scroll_top(), list_offset(0, 15.));
+        }
+    }
+
+    #[gpui::test]
+    fn test_list_clips_rows_at_snapped_border_edges(cx: &mut TestAppContext) {
+        struct FractionalBorders {
+            state: ListState,
+            clicked: Rc<Cell<bool>>,
+        }
+
+        impl Render for FractionalBorders {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicked = self.clicked.clone();
+                list(self.state.clone(), move |index, _, _| {
+                    let clicked = clicked.clone();
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(50.))
+                        .child(
+                            div()
+                                .id(index)
+                                .absolute()
+                                .top(px(0.))
+                                .bottom(px(0.))
+                                .left(px(-3.))
+                                .right(px(-3.))
+                                .bg(black())
+                                .on_click(move |_, _, _| clicked.set(true)),
+                        )
+                        .into_any()
+                })
+                .size(px(100.))
+                .border_t(px(1.4))
+                .border_r(px(1.6))
+                .border_l(px(0.2))
+                .border_color(white())
+            }
+        }
+
+        for (scale, top_edge, right_edge, outer_edge) in
+            [(1., 1., 98., 100.), (1.5, 2., 148., 150.)]
+        {
+            let clicked = Rc::new(Cell::new(false));
+            let state = ListState::new(4, crate::ListAlignment::Top, px(0.));
+            state.scroll_to(list_offset(0, 5.));
+            let (_, window) = cx.add_window_view(|_, _| FractionalBorders {
+                state,
+                clicked: clicked.clone(),
+            });
+            window.update(|window, cx| {
+                window.set_scale_factor(scale);
+                window.draw(cx).clear(cx);
+            });
+
+            let clicks = [
+                (50., top_edge - 0.25),
+                (50., top_edge),
+                (right_edge - 0.25, 30.),
+                (right_edge, 30.),
+                (0.5, 30.),
+                (1., 30.),
+                (outer_edge, 30.),
+            ]
+            .map(|(x, y)| {
+                window.simulate_click(point(px(x / scale), px(y / scale)), Default::default());
+                clicked.replace(false)
+            });
+            assert_eq!(
+                clicks,
+                [false, true, true, false, false, true, false],
+                "{scale}"
+            );
+
+            window.update(|window, _| {
+                let expected_mask = Bounds::from_corners(
+                    point(gpui::ScaledPixels(1.), gpui::ScaledPixels(top_edge)),
+                    point(
+                        gpui::ScaledPixels(right_edge),
+                        gpui::ScaledPixels(outer_edge),
+                    ),
+                );
+                let mut row_quads = window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .filter(|quad| quad.background.solid == black())
+                    .peekable();
+                assert!(row_quads.peek().is_some());
+                for quad in row_quads {
+                    assert_eq!(quad.content_mask.bounds, expected_mask, "{scale}");
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn test_click_at_device_pixel_border_edge(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Container {
+            List,
+            Div,
+            UniformList,
+        }
+
+        struct BorderedView {
+            container: Container,
+            state: ListState,
+            clicked: Rc<Cell<bool>>,
+            left: Pixels,
+            width: Pixels,
+            border: Pixels,
+        }
+
+        fn overflowing_row(index: usize, clicked: Rc<Cell<bool>>) -> AnyElement {
+            div()
+                .relative()
+                .w_full()
+                .h(px(50.))
+                .child(
+                    div()
+                        .id(index)
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .w(px(100.))
+                        .h_full()
+                        .bg(black())
+                        .on_click(move |_, _, _| clicked.set(true)),
+                )
+                .into_any()
+        }
+
+        impl Render for BorderedView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicked = self.clicked.clone();
+                let container = match self.container {
+                    Container::List => list(self.state.clone(), move |index, _, _| {
+                        overflowing_row(index, clicked.clone())
+                    })
+                    .w(self.width)
+                    .h(px(100.))
+                    .border_r(self.border)
+                    .border_color(white())
+                    .into_any_element(),
+                    Container::Div => div()
+                        .w(self.width)
+                        .h(px(100.))
+                        .border_r(self.border)
+                        .border_color(white())
+                        .overflow_hidden()
+                        .child(overflowing_row(0, clicked))
+                        .into_any_element(),
+                    Container::UniformList => gpui::uniform_list("rows", 1, move |range, _, _| {
+                        range
+                            .map(|index| overflowing_row(index, clicked.clone()))
+                            .collect()
+                    })
+                    .w(self.width)
+                    .h(px(100.))
+                    .border_r(self.border)
+                    .border_color(white())
+                    .into_any_element(),
+                };
+                div().pl(self.left).child(container)
+            }
+        }
+
+        for (scale, left, edge) in [(1.25, 0., 52.), (1.25, 7., 19.), (1.3, 0., 27.)] {
+            let clicks =
+                [Container::List, Container::Div, Container::UniformList].map(|container| {
+                    let clicked = Rc::new(Cell::new(false));
+                    let (_, window) = cx.add_window_view(|_, _| BorderedView {
+                        container,
+                        state: ListState::new(1, crate::ListAlignment::Top, px(0.)),
+                        clicked: clicked.clone(),
+                        left: px(left / scale),
+                        width: px((edge + 1. - left) / scale),
+                        border: px(1. / scale),
+                    });
+                    window.update(|window, cx| {
+                        window.set_scale_factor(scale);
+                        window.draw(cx).clear(cx);
+
+                        let quads = &window.rendered_frame.scene.quads;
+                        let row = quads
+                            .iter()
+                            .find(|quad| quad.background.solid == black())
+                            .unwrap();
+                        let border = quads
+                            .iter()
+                            .find(|quad| quad.background.solid == white())
+                            .unwrap();
+                        assert_eq!(
+                            row.content_mask.bounds.right(),
+                            gpui::ScaledPixels(edge),
+                            "{container:?}"
+                        );
+                        assert_eq!(
+                            border.content_mask.bounds.left(),
+                            gpui::ScaledPixels(edge),
+                            "{container:?}"
+                        );
+                        assert_eq!(
+                            border.content_mask.bounds.right(),
+                            gpui::ScaledPixels(edge + 1.),
+                            "{container:?}"
+                        );
+                    });
+                    let clicks = [edge - 0.25, edge, edge + 0.25, edge + 1.].map(|x| {
+                        window.simulate_click(point(px(x / scale), px(20.)), Default::default());
+                        clicked.replace(false)
+                    });
+                    (container, clicks)
+                });
+            assert_eq!(
+                clicks,
+                [
+                    (Container::List, [true, false, false, false]),
+                    (Container::Div, [true, false, false, false]),
+                    (Container::UniformList, [true, false, false, false]),
+                ],
+                "{scale}, {left}, {edge}"
+            );
         }
     }
 

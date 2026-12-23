@@ -8,9 +8,11 @@
 //! `native_view_hitboxes`, `debug_bounds`) live in [`SparseSecondaryMap`]s so empty views
 //! pay zero bytes and absent lanes skip in O(1).
 
+#[cfg(any(test, feature = "inspector", debug_assertions))]
+use super::Hitbox;
 use super::{
-    AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, ImageTileKey, PlatformInputHandler,
-    TooltipRequest,
+    AnyMouseListener, CursorStyleRequest, HitboxId, ImageTileKey, PlatformInputHandler,
+    RecordedHitbox, TooltipRequest,
     tab_stop::{TabStopMap, TabStopOperation},
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -251,7 +253,7 @@ struct RecordedLineLayouts {
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
 #[derive(Default)]
 pub(crate) struct FrameRecord {
-    pub(crate) hitboxes: Vec<Hitbox>,
+    pub(crate) hitboxes: Vec<RecordedHitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
@@ -1418,14 +1420,17 @@ impl FrameRecords {
     }
 
     /// Visits every hitbox under `self.root` from last inserted (topmost) to first.
-    pub(crate) fn hitboxes_rev<'a>(&'a self, mut visit: impl FnMut(&'a Hitbox) -> ControlFlow<()>) {
+    pub(crate) fn hitboxes_rev<'a>(
+        &'a self,
+        mut visit: impl FnMut(&'a RecordedHitbox) -> ControlFlow<()>,
+    ) {
         let _ = self.walk_hitboxes_rev(self.root, &mut visit);
     }
 
     fn walk_hitboxes_rev<'a>(
         &'a self,
         id: FrameRecordId,
-        visit: &mut impl FnMut(&'a Hitbox) -> ControlFlow<()>,
+        visit: &mut impl FnMut(&'a RecordedHitbox) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let Some(record) = self.records.get(id) else {
             return ControlFlow::Continue(());
@@ -1648,7 +1653,7 @@ impl FrameRecords {
         let mut found = None;
         self.hitboxes_rev(|hitbox| {
             if hitbox.id == id {
-                found = Some(hitbox.clone());
+                found = Some(hitbox.public_hitbox());
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -1782,7 +1787,7 @@ impl FrameRecords {
     pub(crate) fn hitboxes(&self) -> Vec<Hitbox> {
         let mut hitboxes = Vec::new();
         self.hitboxes_rev(|hitbox| {
-            hitboxes.push(hitbox.clone());
+            hitboxes.push(hitbox.public_hitbox());
             ControlFlow::Continue(())
         });
         hitboxes.reverse();
@@ -2044,10 +2049,10 @@ mod tests {
                 let root = records.current();
                 for index in 0..count {
                     root.layout_scopes.push(PathHash::EMPTY.mix_depth(index));
-                    root.hitboxes.push(Hitbox {
+                    root.hitboxes.push(RecordedHitbox {
                         id: HitboxId::placeholder(),
                         bounds: crate::Bounds::default(),
-                        content_mask: crate::ContentMask::default(),
+                        clip: crate::Bounds::default().into(),
                         behavior: crate::HitboxBehavior::Normal,
                     });
                 }

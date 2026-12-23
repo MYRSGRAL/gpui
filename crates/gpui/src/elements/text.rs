@@ -1,6 +1,7 @@
 use crate::elements::interactivity::tooltip::{
     ActiveTooltip, rebuild_visible_tooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
+use crate::window::ClipBounds;
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
     Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
@@ -1338,7 +1339,7 @@ pub struct InteractiveTextState {
     long_press_tooltip_active: Rc<Cell<bool>>,
     /// The text and its visible bounds from the latest prepaint. A tooltip is checked
     /// and built after the frame that scheduled it, when the text may have moved.
-    tooltip_source: Rc<RefCell<Option<(TextLayout, Bounds<Pixels>)>>>,
+    tooltip_source: Rc<RefCell<Option<(TextLayout, ClipBounds)>>>,
 }
 
 /// InteractiveTest is a wrapper around StyledText that adds mouse interactions.
@@ -1457,7 +1458,7 @@ impl Element for InteractiveText {
                 {
                     *interactive_state.tooltip_source.borrow_mut() = Some((
                         self.text.layout().clone(),
-                        hitbox.bounds.intersect(&hitbox.content_mask.bounds),
+                        window.content_clip().intersect(bounds.into()),
                     ));
                 }
                 hitbox
@@ -1620,9 +1621,9 @@ impl Element for InteractiveText {
                         move |window: &Window| {
                             let position = window.mouse_position();
                             tooltip_source.borrow().as_ref().is_some_and(
-                                |(text_layout, visible_bounds)| {
-                                    text_layout.index_for_position(position).is_ok()
-                                        && visible_bounds.contains(&position)
+                                |(text_layout, visible_clip)| {
+                                    visible_clip.contains(position)
+                                        && text_layout.index_for_position(position).is_ok()
                                 },
                             ) && pending_mouse_down.get().is_none()
                         }
@@ -2374,6 +2375,86 @@ mod tests {
         assert!(cx.debug_bounds("tooltip").is_some());
         move_text(&view, cx, px(200.));
         assert!(cx.debug_bounds("tooltip").is_none());
+    }
+
+    #[crate::test]
+    fn interactive_text_tooltip_stops_at_the_snapped_border(cx: &mut TestAppContext) {
+        use crate::{AppContext as _, InteractiveElement as _};
+        use std::time::Duration;
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View {
+            width: Pixels,
+            layout: TextLayout,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("some text that continues past the border");
+                self.layout = text.layout().clone();
+                div().pl(px(21. / 1.25)).child(
+                    div()
+                        .relative()
+                        .w(self.width)
+                        .h(px(50.))
+                        .overflow_hidden()
+                        .border_r(px(1. / 1.25))
+                        .border_color(crate::white())
+                        .child(
+                            div().absolute().top_0().left_0().w(px(200.)).child(
+                                InteractiveText::new("text", text)
+                                    .tooltip(|_, _, cx| Some(cx.new(|_| Tooltip).into())),
+                            ),
+                        ),
+                )
+            }
+        }
+
+        let wait = |cx: &mut crate::VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        let visible = [false, true].map(|show_before_resize| {
+            let (view, cx) = cx.add_window_view(|_, _| View {
+                width: px((104. - 21.) / 1.25),
+                layout: TextLayout::default(),
+            });
+            cx.update(|window, cx| {
+                window.set_scale_factor(1.25);
+                window.draw(cx).clear(cx);
+            });
+            let position = view.read_with(cx, |view, _| {
+                let bounds = view.layout.bounds();
+                assert_eq!(bounds.left(), px(21. / 1.25));
+                let position = point(px(102. / 1.25), bounds.top() + px(1.));
+                assert!(view.layout.source_index_for_position(position).is_some());
+                position
+            });
+            cx.simulate_mouse_move(position, None, Default::default());
+            if show_before_resize {
+                wait(cx);
+                assert!(cx.debug_bounds("tooltip").is_some());
+            }
+
+            view.update(cx, |view, cx| {
+                view.width = px((103. - 21.) / 1.25);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            if !show_before_resize {
+                wait(cx);
+            }
+
+            cx.debug_bounds("tooltip").is_some()
+        });
+        assert_eq!(visible, [false, false]);
     }
 
     #[crate::test]

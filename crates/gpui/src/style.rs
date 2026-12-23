@@ -5,6 +5,7 @@ use std::{
     ops::Range,
 };
 
+use crate::window::ClipBounds;
 use crate::{
     AbsoluteLength, Background, BorderStyle, Bounds, ContentMask, Corners, CornersRefinement,
     CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
@@ -640,40 +641,33 @@ impl Style {
         bounds: Bounds<Pixels>,
         rem_size: Pixels,
     ) -> Option<ContentMask<Pixels>> {
-        self.overflow_mask_within_border(bounds, || self.border_widths.to_pixels(rem_size))
+        self.overflow_clip(bounds, || {
+            let widths = self.border_widths.to_pixels(rem_size);
+            ClipBounds::new(
+                bounds.origin + point(widths.left, widths.top),
+                bounds.bottom_right() - point(widths.right, widths.bottom),
+            )
+        })
+        .map(ClipBounds::content_mask)
     }
 
-    /// Like [`Self::overflow_mask`], but with the border widths as they are painted, which
-    /// are rounded to device pixels.
-    pub(crate) fn overflow_mask_within_border(
+    pub(crate) fn overflow_clip(
         &self,
         bounds: Bounds<Pixels>,
-        border_widths: impl FnOnce() -> Edges<Pixels>,
-    ) -> Option<ContentMask<Pixels>> {
+        inside_border: impl FnOnce() -> ClipBounds,
+    ) -> Option<ClipBounds> {
         match self.overflow {
             Point {
                 x: Overflow::Visible,
                 y: Overflow::Visible,
             } => None,
-            _ => {
-                let mut min = bounds.origin;
-                let mut max = bounds.bottom_right();
-
-                if self
-                    .border_color
-                    .is_some_and(|color| !color.is_transparent())
-                {
-                    let border_widths = border_widths();
-                    min.x += border_widths.left;
-                    max.x -= border_widths.right;
-                    min.y += border_widths.top;
-                    max.y -= border_widths.bottom;
-                }
-
-                Some(ContentMask {
-                    bounds: Bounds::from_corners(min, max),
-                })
+            _ if self
+                .border_color
+                .is_some_and(|color| !color.is_transparent()) =>
+            {
+                Some(inside_border())
             }
+            _ => Some(ClipBounds::from(bounds)),
         }
     }
 }

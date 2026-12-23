@@ -1952,6 +1952,7 @@ pub struct Interactivity {
     pub(crate) scroll_max: Point<PrecisePixels>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) group: Option<SharedString>,
+    prepaint_group_contains_mouse: bool,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
     pub base_style: StyleRefinement,
@@ -2194,66 +2195,61 @@ impl Interactivity {
                 }
 
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(
-                        style.overflow_mask_within_border(bounds, || {
-                            window.snapped_border_widths(&style.border_widths)
-                        }),
-                        |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                let hitbox = window.insert_hitbox(bounds, self.hitbox_behavior);
-                                if window.a11y.is_active()
-                                    && let Some(global_id) = global_id
-                                {
-                                    window.a11y.set_hitbox_if_current(
-                                        global_id.accesskit_node_id(),
-                                        hitbox.id,
-                                    );
-                                }
-                                Some(hitbox)
-                            } else {
-                                None
-                            };
-
-                            // Window prepaint checks whether the active tooltip is still hovered
-                            // after this, so it needs the hitbox from this frame rather than the
-                            // one from when the tooltip was scheduled.
-                            if self.tooltip_builder.is_some()
-                                && let Some(hitbox) = hitbox.as_ref()
-                                && let Some(element_state) = element_state.as_mut()
+                    window.with_content_clip(window.overflow_clip(bounds, &style), |window| {
+                        let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                            let hitbox = window.insert_hitbox(bounds, self.hitbox_behavior);
+                            if window.a11y.is_active()
+                                && let Some(global_id) = global_id
                             {
-                                element_state
-                                    .tooltip_source_hitbox
-                                    .get_or_insert_with(Default::default)
-                                    .set(Some(hitbox.id));
+                                window.a11y.set_hitbox_if_current(
+                                    global_id.accesskit_node_id(),
+                                    hitbox.id,
+                                );
                             }
+                            Some(hitbox)
+                        } else {
+                            None
+                        };
 
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, content_size, &style, window);
-                            let pushed_group =
-                                if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
-                                    let contains_mouse = hitbox
-                                        .bounds
-                                        .intersect(&hitbox.content_mask.bounds)
-                                        .contains(&window.mouse_position());
-                                    let depth = window.rendered_frame.records.depth() as u32;
-                                    window.prepaint_group_hover.push((
-                                        group.clone(),
-                                        depth,
-                                        contains_mouse,
-                                    ));
-                                    true
-                                } else {
-                                    false
-                                };
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
-                            });
-                            if pushed_group {
-                                window.prepaint_group_hover.pop();
-                            }
-                            result
-                        },
-                    )
+                        // Window prepaint checks whether the active tooltip is still hovered
+                        // after this, so it needs the hitbox from this frame rather than the
+                        // one from when the tooltip was scheduled.
+                        if self.tooltip_builder.is_some()
+                            && let Some(hitbox) = hitbox.as_ref()
+                            && let Some(element_state) = element_state.as_mut()
+                        {
+                            element_state
+                                .tooltip_source_hitbox
+                                .get_or_insert_with(Default::default)
+                                .set(Some(hitbox.id));
+                        }
+
+                        let scroll_offset =
+                            self.clamp_scroll_position(bounds, content_size, &style, window);
+                        let pushed_group =
+                            if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
+                                let position = window.mouse_position();
+                                let contains_mouse = hitbox.bounds.contains(&position)
+                                    && window.content_clip().contains(position);
+                                self.prepaint_group_contains_mouse = contains_mouse;
+                                let depth = window.rendered_frame.records.depth() as u32;
+                                window.prepaint_group_hover.push((
+                                    group.clone(),
+                                    depth,
+                                    contains_mouse,
+                                ));
+                                true
+                            } else {
+                                false
+                            };
+                        let result = window.with_element_opacity(style.opacity, |window| {
+                            f(&style, scroll_offset, hitbox, window, cx)
+                        });
+                        if pushed_group {
+                            window.prepaint_group_hover.pop();
+                        }
+                        result
+                    })
                 })
             },
         )
@@ -2430,10 +2426,8 @@ impl Interactivity {
                 window.with_element_opacity(style.opacity, |window| {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
-                            window.with_content_mask(
-                                style.overflow_mask_within_border(bounds, || {
-                                    window.snapped_border_widths(&style.border_widths)
-                                }),
+                            window.with_content_clip(
+                                window.overflow_clip(bounds, &style),
                                 |window| {
                                     let focus_handle = self
                                         .tracked_focus_handle
@@ -2459,7 +2453,13 @@ impl Interactivity {
                                             }
 
                                             if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox, window, cx);
+                                                GroupHitboxes::push(
+                                                    group,
+                                                    hitbox.id,
+                                                    self.prepaint_group_contains_mouse,
+                                                    window,
+                                                    cx,
+                                                );
                                             }
 
                                             if let Some(area) = self.window_control {
@@ -3613,17 +3613,19 @@ impl GroupHitboxes {
             .map(|(id, _, _)| *id)
     }
 
-    fn push(name: SharedString, hitbox: &Hitbox, window: &Window, cx: &mut App) {
+    fn push(
+        name: SharedString,
+        hitbox: HitboxId,
+        contains_mouse: bool,
+        window: &Window,
+        cx: &mut App,
+    ) {
         let depth = window.rendered_frame.records.depth();
-        let contains_mouse = hitbox
-            .bounds
-            .intersect(&hitbox.content_mask.bounds)
-            .contains(&window.mouse_position());
         cx.default_global::<Self>()
             .0
             .entry(name)
             .or_default()
-            .push((hitbox.id, depth, contains_mouse));
+            .push((hitbox, depth, contains_mouse));
     }
 
     fn pop(name: &SharedString, cx: &mut App) {
@@ -4800,6 +4802,66 @@ mod tests {
                             )),
                     ),
             )
+        }
+    }
+
+    #[gpui::test]
+    fn cached_group_hover_stops_at_the_painted_border(cx: &mut TestAppContext) {
+        struct CachedTile(Rc<Cell<usize>>);
+
+        impl Render for CachedTile {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+                    .size_full()
+                    .bg(crate::blue())
+                    .group_hover("border", |style| style.bg(crate::red()))
+            }
+        }
+
+        struct BorderedView(crate::Entity<CachedTile>);
+
+        impl Render for BorderedView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .group("border")
+                    .overflow_hidden()
+                    .w(px(42.4))
+                    .h(px(50.))
+                    .border_r(px(0.8))
+                    .border_color(crate::white())
+                    .child(
+                        self.0
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (_, window) =
+            cx.add_window_view(|_, cx| BorderedView(cx.new(|_| CachedTile(renders.clone()))));
+        window.update(|window, cx| {
+            window.set_scale_factor(1.25);
+            window.draw(cx).clear(cx);
+        });
+        for (x, expected) in [(51.75, crate::red()), (52., crate::blue())] {
+            window.simulate_mouse_move(point(px(x / 1.25), px(20.)), None, Modifiers::none());
+            window.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let count = renders.get();
+                window.draw(cx).clear(cx);
+                assert_eq!(renders.get(), count);
+                assert!(
+                    window
+                        .rendered_frame
+                        .scene
+                        .quads
+                        .iter()
+                        .any(|quad| quad.background.solid == expected),
+                    "{x}"
+                );
+            });
         }
     }
 
