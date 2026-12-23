@@ -689,10 +689,24 @@ struct ClickState {
 }
 
 pub(crate) struct KeyRepeat {
-    characters_per_second: u32,
+    interval: Option<Duration>,
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+}
+
+impl KeyRepeat {
+    fn start(&mut self, keycode: Keycode) -> Option<u64> {
+        self.interval?;
+        self.current_id += 1;
+        self.current_keycode = Some(keycode);
+        Some(self.current_id)
+    }
+
+    fn interval_for(&self, id: u64) -> Option<Duration> {
+        self.interval
+            .filter(|_| id == self.current_id && self.current_keycode.is_some())
+    }
 }
 
 pub(crate) enum PendingActivation {
@@ -1300,7 +1314,7 @@ impl WaylandConnection {
                 current_count: 0,
             },
             repeat: KeyRepeat {
-                characters_per_second: 16,
+                interval: Some(Duration::from_secs(1) / 16),
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
@@ -2268,8 +2282,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat.characters_per_second = rate as u32;
-                state.repeat.delay = Duration::from_millis(delay as u64);
+                state.repeat.interval = Duration::from_secs(1)
+                    .checked_div(rate.max(0) as u32)
+                    .filter(|interval| !interval.is_zero());
+                state.repeat.delay = Duration::from_millis(delay.max(0) as u64);
+                if state.repeat.interval.is_none() {
+                    // Повтор могут включить снова ещё до срабатывания старого таймера.
+                    state.repeat.current_keycode = None;
+                }
             }
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(format),
@@ -2440,54 +2460,47 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             state.compose_state = Some(compose);
                         }
-                        let input = PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: keystroke.clone(),
-                            is_held: false,
-                            prefer_character_input: false,
-                        });
+                        if let Some(id) = state.repeat.start(keycode) {
+                            let input = PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke: keystroke.clone(),
+                                is_held: true,
+                                prefer_character_input: false,
+                            });
+                            let this = this.clone();
+                            state
+                                .loop_handle
+                                .insert_source(
+                                    Timer::from_duration(state.repeat.delay),
+                                    move |event_timestamp, _metadata, _| {
+                                        let Some(client) = this.try_get_client() else {
+                                            return TimeoutAction::Drop;
+                                        };
+                                        let state = client.borrow();
+                                        let Some(repeat_interval) = state.repeat.interval_for(id)
+                                        else {
+                                            return TimeoutAction::Drop;
+                                        };
+                                        let Some(focused_window) =
+                                            state.keyboard_focused_window.clone()
+                                        else {
+                                            return TimeoutAction::Drop;
+                                        };
+                                        drop(state);
+                                        focused_window.handle_input(input.clone());
 
-                        state.repeat.current_id += 1;
-                        state.repeat.current_keycode = Some(keycode);
-
-                        let rate = state.repeat.characters_per_second;
-                        let repeat_interval = Duration::from_secs(1) / rate.max(1);
-                        let id = state.repeat.current_id;
-                        state
-                            .loop_handle
-                            .insert_source(Timer::from_duration(state.repeat.delay), {
-                                let input = PlatformInput::KeyDown(KeyDownEvent {
-                                    keystroke,
-                                    is_held: true,
-                                    prefer_character_input: false,
-                                });
-                                let this = this.clone();
-                                move |event_timestamp, _metadata, _| {
-                                    let Some(client) = this.0.upgrade() else {
-                                        return TimeoutAction::Drop;
-                                    };
-                                    let state = client.borrow();
-                                    let is_repeating = id == state.repeat.current_id
-                                        && state.repeat.current_keycode.is_some()
-                                        && state.keyboard_focused_window.is_some();
-
-                                    if !is_repeating || rate == 0 {
-                                        return TimeoutAction::Drop;
-                                    }
-
-                                    let focused_window =
-                                        state.keyboard_focused_window.as_ref().unwrap().clone();
-
-                                    drop(state);
-                                    focused_window.handle_input(input.clone());
-
-                                    // If the new scheduled time is in the past the event will repeat as soon as possible
-                                    TimeoutAction::ToInstant(event_timestamp + repeat_interval)
-                                }
-                            })
-                            .unwrap();
+                                        // If the new scheduled time is in the past the event will repeat as soon as possible
+                                        TimeoutAction::ToInstant(event_timestamp + repeat_interval)
+                                    },
+                                )
+                                .log_err();
+                        }
 
                         drop(state);
-                        focused_window.handle_input(input);
+                        focused_window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        }));
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
@@ -3797,6 +3810,38 @@ mod tests {
                 "{focused}"
             );
         }
+    }
+
+    #[test]
+    fn held_key_uses_the_current_repeat_rate_until_disabled() {
+        let client = TestClient::connect();
+        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let set_rate = |rate| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::RepeatInfo { rate, delay: 300 },
+            )
+        };
+
+        let key = Keycode::new(38);
+        let press = || client.wayland.0.borrow_mut().repeat.start(key);
+        let interval = |id| client.state().repeat.interval_for(id);
+
+        set_rate(25);
+        let first = press().expect("повтор включён");
+        assert_eq!(interval(first), Some(Duration::from_millis(40)));
+        set_rate(20);
+        assert_eq!(interval(first), Some(Duration::from_millis(50)));
+        set_rate(0);
+        assert_eq!(interval(first), None);
+        set_rate(25);
+        assert_eq!(interval(first), None);
+
+        let second = press().expect("повтор снова включён");
+        assert_eq!(interval(first), None);
+        assert_eq!(interval(second), Some(Duration::from_millis(40)));
+        set_rate(0);
+        assert_eq!(press(), None);
     }
 
     #[test]
