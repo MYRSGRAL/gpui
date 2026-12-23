@@ -166,30 +166,51 @@ pub struct ImgLayoutState {
     replacement: Option<AnyElement>,
 }
 
-// Taffy прибавляет к измеренному содержимому отступы и границы, округляя
-// каждую сторону отдельно. У изображения исходный размер уже включает их.
-fn intrinsic_content_size(
+fn request_intrinsic_image_layout(
     image_size: crate::Size<Pixels>,
-    style: &crate::Style,
-    window: &Window,
-) -> crate::Size<Pixels> {
-    use crate::util::{round_stroke_to_device_pixel, round_to_device_pixel};
+    mut style: crate::Style,
+    window: &mut Window,
+) -> LayoutId {
+    use crate::AvailableSpace;
+    use crate::taffy::{LayoutRequest, LeafMeasurement};
 
-    let rem = window.rem_size();
+    // Пропорция применяется после flex-shrink, когда известен размер в пикселях.
+    let by_width = style.size.height == Length::Auto;
+    style.aspect_ratio = None;
+    if style.min_size.width == Length::Auto {
+        style.min_size.width = px(0.).into();
+    }
+    if style.min_size.height == Length::Auto {
+        style.min_size.height = px(0.).into();
+    }
+
     let scale = window.scale_factor();
-    let padding = style
-        .padding
-        .to_pixels(Default::default(), rem)
-        .map(|p| round_to_device_pixel(p.0, scale));
-    let border = style
-        .border_widths
-        .to_pixels(rem)
-        .map(|b| round_stroke_to_device_pixel(b.0, scale));
-    let inset = padding + border;
-    let outer = image_size.map(|d| round_to_device_pixel(d.0, scale));
-    crate::size(
-        px((outer.width - inset.left - inset.right).max(0.) / scale),
-        px((outer.height - inset.top - inset.bottom).max(0.) / scale),
+    let ratio = image_size.width / image_size.height;
+    let ratio = (ratio.is_finite() && ratio > 0.).then_some(ratio);
+    let intrinsic = image_size.map(|d| px(crate::util::round_to_device_pixel(d.0, scale) / scale));
+    window.request_keyed_measure(
+        LayoutRequest {
+            style: &style,
+            is_replaced: true,
+        },
+        (intrinsic, ratio, by_width),
+        |key, previous| key == previous,
+        |&(intrinsic, ratio, by_width), _, available, _, _, _| {
+            let mut size = intrinsic;
+            if let Some(ratio) = ratio {
+                if by_width {
+                    if let AvailableSpace::Definite(width) = available.width {
+                        size.height = width / ratio;
+                    }
+                } else if let AvailableSpace::Definite(height) = available.height {
+                    size.width = height * ratio;
+                }
+            }
+            LeafMeasurement {
+                size,
+                first_baseline: None,
+            }
+        },
     )
 }
 
@@ -342,18 +363,11 @@ impl Element for Img {
                             {
                                 window.request_animation_frame();
                             }
-                            // Если родитель ещё не измерен, процент пока нельзя вычислить.
                             if use_intrinsic_size
                                 && (style.size.width == Length::Auto
                                     || style.size.height == Length::Auto)
                             {
-                                let content_size =
-                                    intrinsic_content_size(image_size, &style, window);
-                                return window.request_keyed_measured_layout(
-                                    style,
-                                    content_size,
-                                    move |_, _, _, _| content_size,
-                                );
+                                return request_intrinsic_image_layout(image_size, style, window);
                             }
                         }
                         Some(_err) => {
@@ -928,6 +942,76 @@ mod tests {
                 )
             );
         });
+    }
+
+    #[gpui::test]
+    fn percentage_image_in_block_and_flex_parents(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        let wide = || img(test_image_with_size(200, 100)).object_fit(ObjectFit::Fill);
+        for (case, parent, expected) in [
+            (
+                "процент от неопределённой высоты",
+                div().w(px(400.)).child(
+                    img(image.clone())
+                        .h(relative(0.5))
+                        .object_fit(ObjectFit::Fill),
+                ),
+                size(px(40.), px(30.)),
+            ),
+            (
+                "сжатие рядом с фиксированным элементом",
+                div()
+                    .flex()
+                    .w(px(100.))
+                    .child(wide().w_full())
+                    .child(div().w(px(60.)).flex_none()),
+                size(px(40.), px(20.)),
+            ),
+            (
+                "автоматическая высота во flex-строке",
+                div()
+                    .flex()
+                    .w(px(240.))
+                    .h(px(180.))
+                    .child(img(image).w(relative(0.5)).object_fit(ObjectFit::Fill)),
+                size(px(120.), px(90.)),
+            ),
+            (
+                "отступы в процентах от ширины родителя",
+                div()
+                    .w(px(200.))
+                    .child(wide().w(relative(0.5)).pl(relative(0.1))),
+                size(px(100.), px(50.)),
+            ),
+            (
+                "сжатие по высоте с явным минимумом",
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(100.))
+                    .child(wide().h_full().min_h(px(60.)))
+                    .child(div().h(px(60.)).flex_none()),
+                size(px(120.), px(60.)),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(500.), px(500.)), |_, _| {
+                parent.into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect(case);
+                assert_eq!(
+                    sprite.bounds.size,
+                    expected.scale(window.scale_factor()),
+                    "{case}"
+                );
+            });
+        }
     }
 
     #[gpui::test]

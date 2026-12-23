@@ -6201,9 +6201,9 @@ impl Window {
     /// the same as the previous one, and `measure` is given the key and whether this is
     /// the node's final measurement rather than a sizing probe, and can report the first
     /// baseline of the content along with its size.
-    pub(crate) fn request_keyed_measure<K, F>(
+    pub(crate) fn request_keyed_measure<'a, K, F>(
         &mut self,
-        style: &Style,
+        style: impl Into<crate::taffy::LayoutRequest<'a>>,
         key: K,
         reuse: fn(&mut K, &mut K) -> bool,
         measure: F,
@@ -6232,7 +6232,7 @@ impl Window {
         let scopes_before = layout_engine.requested_scope_count();
         let id = layout_engine.request_keyed_measure(
             scope,
-            style,
+            style.into(),
             rem_size,
             scale_factor,
             key,
