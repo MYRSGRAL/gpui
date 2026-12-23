@@ -507,16 +507,18 @@ impl Element for UniformList {
                         scroll_offset.x = PrecisePixels::ZERO;
                     }
 
-                    if let Some(DeferredScrollToItem {
+                    if shared_scroll_to_item
+                        .is_some_and(|request| request.item_index == SCROLL_TO_BOTTOM)
+                    {
+                        scroll_offset.y = -max_scroll_offset;
+                    } else if let Some(DeferredScrollToItem {
                         mut item_index,
                         strategy,
                         offset,
                         scroll_strict,
                     }) = shared_scroll_to_item
                     {
-                        if item_index == SCROLL_TO_BOTTOM {
-                            item_index = self.item_count - 1;
-                        } else if y_flipped {
+                        if y_flipped {
                             item_index = (self.item_count - 1).saturating_sub(item_index);
                         }
                         let item_top = item_height * item_index;
@@ -536,25 +538,36 @@ impl Element for UniformList {
                             | ScrollStrategy::Center
                             | ScrollStrategy::Nearest => (offset_pixels, list_height),
                         };
-                        let is_above = item_top < scroll_top + top;
-                        let is_below = item_bottom > scroll_top + bottom;
+                        // Строки видны и в отступах, пока не выйдут за внутренний край рамки.
+                        let (visible_top, visible_bottom) = if scroll_strict || offset != 0 {
+                            (top, bottom)
+                        } else {
+                            (
+                                -PrecisePixels::from(padding.top),
+                                list_height + PrecisePixels::from(padding.bottom),
+                            )
+                        };
+                        let is_above = item_top < scroll_top + visible_top;
+                        let is_below = item_bottom > scroll_top + visible_bottom;
 
                         if scroll_strict || is_above || is_below {
-                            let top_aligned = item_top - top;
-                            let bottom_aligned = item_bottom - bottom;
                             let target = match strategy {
-                                ScrollStrategy::Top => top_aligned,
+                                ScrollStrategy::Top => item_top - top,
                                 ScrollStrategy::Center => {
                                     let item_center = item_top + item_height / 2.0;
                                     let viewport_center = top + (bottom - top) / 2.0;
                                     item_center - viewport_center
                                 }
-                                ScrollStrategy::Bottom => bottom_aligned,
-                                ScrollStrategy::Nearest if bottom_aligned > item_top => {
-                                    scroll_top.clamp(item_top, bottom_aligned)
+                                ScrollStrategy::Bottom => item_bottom - bottom,
+                                ScrollStrategy::Nearest => {
+                                    let top_aligned = item_top - visible_top;
+                                    let bottom_aligned = item_bottom - visible_bottom;
+                                    if top_aligned > bottom_aligned {
+                                        scroll_top.clamp(bottom_aligned, top_aligned)
+                                    } else {
+                                        scroll_top.clamp(top_aligned, bottom_aligned)
+                                    }
                                 }
-                                ScrollStrategy::Nearest => scroll_top
-                                    .clamp(bottom_aligned, top_aligned.max(bottom_aligned)),
                             };
                             scroll_offset.y = -target.clamp(PrecisePixels::ZERO, max_scroll_offset);
                         }
@@ -997,6 +1010,76 @@ mod test {
             });
             let rows: Vec<_> = rows.take().into_iter().map(|(index, _)| index).collect();
             assert_eq!(rows, visible.collect::<Vec<_>>());
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_respects_rows_visible_in_padding(cx: &mut TestAppContext) {
+        use ScrollStrategy::{Bottom, Center, Nearest, Top};
+
+        let cx = cx.add_empty_window();
+        for flipped in [false, true] {
+            let handle = UniformListScrollHandle::new();
+            let base = handle.0.borrow().base_handle.clone();
+            let index_at = |row| if flipped { 9 - row } else { row };
+            let draw = |cx: &mut VisualTestContext, row, padding| {
+                let rows = Rc::new(RefCell::new(Vec::new()));
+                cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                    cx.new(|_| TestList {
+                        handle: handle.clone(),
+                        count: 10,
+                        row: px(row),
+                        padding: px(padding),
+                        flipped,
+                        rows: rows.clone(),
+                    })
+                    .into_any_element()
+                });
+                rows.take()
+            };
+            draw(cx, 20., 20.);
+
+            for (row, offset, y) in [(0, -15., 5.), (4, -25., 75.)] {
+                for strategy in [Top, Center, Bottom, Nearest] {
+                    base.set_offset(point(px(0.), px(offset)));
+                    handle.scroll_to_item(index_at(row), strategy);
+                    assert!(draw(cx, 20., 20.).contains(&(index_at(row), px(y))));
+                    assert_eq!(
+                        base.offset().y,
+                        px(offset),
+                        "{strategy:?}, flipped={flipped}"
+                    );
+                }
+            }
+
+            for (row, offset, y) in [(0, -25., 0.), (4, -15., 80.)] {
+                base.set_offset(point(px(0.), px(offset)));
+                handle.scroll_to_item(index_at(row), Nearest);
+                assert!(draw(cx, 20., 20.).contains(&(index_at(row), px(y))));
+                assert_eq!(base.offset().y, px(-20.));
+            }
+
+            for (strategy, y) in [(Top, 20.), (Center, 40.), (Bottom, 60.)] {
+                base.set_offset(point(px(0.), px(-45.)));
+                handle.scroll_to_item_strict(index_at(4), strategy);
+                assert!(draw(cx, 20., 20.).contains(&(index_at(4), px(y))));
+            }
+            base.set_offset(point(px(0.), px(-45.)));
+            handle.scroll_to_item_with_offset(index_at(2), Nearest, 1);
+            assert!(draw(cx, 20., 20.).contains(&(index_at(2), px(40.))));
+
+            base.set_offset(point(px(0.), px(-130.)));
+            handle.scroll_to_bottom();
+            assert_eq!(draw(cx, 20., 20.).last(), Some(&(index_at(9), px(60.))));
+            assert_eq!(handle.is_scrolled_to_end(), Some(true));
+
+            base.set_offset(point(px(0.), px(-145.)));
+            handle.scroll_to_item(index_at(1), Nearest);
+            assert!(draw(cx, 120., 20.).contains(&(index_at(1), px(-5.))));
+
+            base.set_offset(point(px(0.), px(-25.)));
+            handle.scroll_to_item(index_at(2), Nearest);
+            assert!(draw(cx, 20., -20.).contains(&(index_at(2), px(0.))));
         }
     }
 
