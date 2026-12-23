@@ -25,6 +25,10 @@ const PREFERRED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
+type SourceId = wayland_client::backend::ObjectId;
+
+pub(super) struct RetiredSource(pub(super) SourceId);
+
 pub(crate) struct Clipboard {
     connection: Connection,
     loop_handle: LoopHandle<'static, ()>,
@@ -32,6 +36,10 @@ pub(crate) struct Clipboard {
 
     // Internal clipboard
     contents: Option<ClipboardItem>,
+    source: Option<SourceId>,
+    generation: u64,
+    confirmed_source: Option<SourceId>,
+    superseded_sources: gpui_util::collections::FxHashMap<u32, (SourceId, u64, ClipboardItem)>,
     primary_contents: Option<ClipboardItem>,
     /// Whether `contents` is newer than `current_offer`: the compositor has not yet
     /// announced a selection since it was written.
@@ -180,6 +188,10 @@ impl Clipboard {
             self_mime: format!("application/x-gpui-clipboard-{}", Uuid::new_v4()),
 
             contents: None,
+            source: None,
+            generation: 0,
+            confirmed_source: None,
+            superseded_sources: Default::default(),
             primary_contents: None,
             contents_unannounced: false,
             primary_contents_unannounced: false,
@@ -192,6 +204,17 @@ impl Clipboard {
     }
 
     pub(super) fn set(&mut self, item: ClipboardItem) {
+        // Запрос к прежнему источнику может прийти до его отмены композитором.
+        if let Some(source) = self.source.as_ref()
+            && let Some(previous) = self.contents.take()
+        {
+            self.superseded_sources
+                .entry(source.protocol_id())
+                .or_insert_with(|| (source.clone(), self.generation, previous));
+        }
+        // Номер объекта Wayland может повториться раньше, чем менеджер
+        // буфера забудет сохранённую MIME-метку.
+        self.generation = self.generation.wrapping_add(1);
         self.contents = Some(item);
         self.contents_unannounced = true;
     }
@@ -202,6 +225,13 @@ impl Clipboard {
     }
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
+        // При потере фокуса offer исчезает, но источник всё ещё обслуживает вставку.
+        if let Some(id) = data_offer
+            .as_ref()
+            .and_then(|offer| self.offered_source(offer))
+        {
+            self.confirmed_source = Some(id.clone());
+        }
         self.cached_read = None;
         self.contents_unannounced = false;
         self.current_offer = data_offer;
@@ -232,8 +262,91 @@ impl Clipboard {
         types
     }
 
-    pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
-        let Some(contents) = self.contents.as_ref() else {
+    pub(super) fn source_mime(&self, source: &SourceId) -> String {
+        format!(
+            "{}-{}-{}",
+            self.self_mime,
+            source.protocol_id(),
+            self.generation
+        )
+    }
+
+    fn offered_source(&self, offer: &DataOffer<WlDataOffer>) -> Option<&SourceId> {
+        // Менеджер буфера может повторить старую метку. Без живого источника
+        // текст и изображения нужно запросить у самого менеджера.
+        offer.mime_types.iter().find_map(|mime| {
+            let (id, generation) = mime
+                .strip_prefix(&self.self_mime)?
+                .strip_prefix('-')?
+                .split_once('-')?;
+            let id = id.parse::<u32>().ok()?;
+            let generation = generation.parse::<u64>().ok()?;
+            self.source
+                .as_ref()
+                .filter(|source| source.protocol_id() == id && self.generation == generation)
+                .or_else(|| {
+                    let (source, saved, _) = self.superseded_sources.get(&id)?;
+                    (*saved == generation).then_some(source)
+                })
+        })
+    }
+
+    pub(super) fn bind_source(
+        &mut self,
+        source: SourceId,
+        queue: &wayland_client::QueueHandle<super::WaylandClientStatePtr>,
+    ) {
+        if let Some(previous) = self.source.replace(source) {
+            // Композитор может отклонить set_selection без cancelled. К моменту
+            // ответа на sync уже обработаны все запросы до смены источника.
+            self.connection
+                .display()
+                .sync(queue, RetiredSource(previous));
+        }
+    }
+
+    pub(super) fn retire_source(&mut self, source: &SourceId) {
+        // sync не подтверждает смену владельца. Подтверждённый источник
+        // оставляем до cancelled, даже если следующий запрос отклонён.
+        if self.confirmed_source.as_ref() != Some(source) {
+            self.remove_snapshot(source);
+        }
+    }
+
+    pub(super) fn cancel_source(&mut self, source: &SourceId) {
+        if self.confirmed_source.as_ref() == Some(source) {
+            self.confirmed_source = None;
+        }
+        self.remove_snapshot(source);
+        if self.source.as_ref() == Some(source) {
+            self.source = None;
+        }
+    }
+
+    fn remove_snapshot(&mut self, source: &SourceId) {
+        let id = source.protocol_id();
+        if self
+            .superseded_sources
+            .get(&id)
+            .is_some_and(|(key, _, _)| key == source)
+        {
+            self.superseded_sources.remove(&id);
+        }
+    }
+
+    fn source_contents(&self, source: &SourceId) -> Option<&ClipboardItem> {
+        if let Some((id, _, item)) = self.superseded_sources.get(&source.protocol_id())
+            && id == source
+        {
+            return Some(item);
+        }
+        self.contents
+            .as_ref()
+            .filter(|_| self.source.as_ref() == Some(source))
+    }
+
+    pub(super) fn send(&self, source: &SourceId, mime_type: String, fd: OwnedFd) {
+        let Some(contents) = self.source_contents(source) else {
             return;
         };
         if let Some(image) = clipboard_image(contents)
@@ -273,8 +386,10 @@ impl Clipboard {
             return Some(cached);
         }
 
-        if offer.has_mime_type(&self.self_mime) {
-            return self.contents.clone();
+        if let Some(source) = self.offered_source(offer)
+            && let Some(item) = self.source_contents(source)
+        {
+            return Some(item.clone());
         }
 
         let item = offer
@@ -583,5 +698,65 @@ mod tests {
             offer.read_image(&connection, &preferences),
             Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into())
         );
+    }
+
+    #[test]
+    fn clipboard_contents_follow_the_source_that_offered_them() {
+        use wayland_client::Proxy as _;
+
+        let (client, _server) = UnixStream::pair().expect("сокеты Wayland");
+        let connection = Connection::from_socket(client).expect("соединение Wayland");
+        let queue = connection.new_event_queue::<super::super::WaylandClientStatePtr>();
+        let first_source = connection.display().id();
+        let second_source = SourceId::null();
+        let offer = WlDataOffer::inert(connection.backend().downgrade());
+        let mut event_loop = calloop::EventLoop::try_new().expect("цикл событий");
+        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        clipboard.set(ClipboardItem::new_string("one".into()));
+        clipboard.bind_source(first_source.clone(), &queue.handle());
+        let mut accepted = DataOffer::new(offer);
+        accepted.add_mime_type(clipboard.source_mime(&first_source));
+        clipboard.set_offer(Some(accepted.clone()));
+        clipboard.set_offer(None);
+        let second_item = ClipboardItem::new_string("two".into());
+        clipboard.set(second_item.clone());
+        clipboard.bind_source(second_source.clone(), &queue.handle());
+        clipboard.retire_source(&first_source);
+
+        let mut receive = |id| {
+            let (writer, mut reader) = UnixStream::pair().expect("канал вставки");
+            reader.set_nonblocking(true).expect("неблокирующее чтение");
+            clipboard.send(id, "UTF8_STRING".into(), writer.into());
+            event_loop
+                .dispatch(std::time::Duration::ZERO, &mut ())
+                .expect("запись");
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut reader, &mut text).expect("текст");
+            text
+        };
+        assert_eq!(receive(&first_source), "one");
+        assert_eq!(receive(&second_source), "two");
+        clipboard.cancel_source(&first_source);
+        assert_eq!(clipboard.source_contents(&first_source), None);
+        accepted.add_mime_type("text/plain".into());
+        assert_eq!(clipboard.offered_source(&accepted), None);
+        clipboard.set_offer(Some(accepted.clone()));
+        assert_eq!(clipboard.confirmed_source, None);
+        assert_eq!(
+            clipboard.source_contents(&second_source),
+            Some(&second_item)
+        );
+
+        clipboard.cancel_source(&second_source);
+        assert_eq!(clipboard.source_contents(&second_source), None);
+        assert_eq!(clipboard.contents.as_ref(), Some(&second_item));
+
+        // После delete_id Wayland может снова выдать тот же номер объекта.
+        // Менеджер буфера сохранил метку первого сообщения вместе с текстом.
+        clipboard.set(ClipboardItem::new_string("three".into()));
+        clipboard.bind_source(first_source.clone(), &queue.handle());
+        assert_eq!(clipboard.offered_source(&accepted), None);
+        clipboard.set_offer(Some(accepted));
+        assert_eq!(clipboard.confirmed_source, None);
     }
 }
