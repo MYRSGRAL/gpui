@@ -1,6 +1,6 @@
 use crate::{
     Bounds, ScaledPixels,
-    scene::{BufferRetention, PrimitiveKind, shrink_vec},
+    scene::{BufferRetention, PaintCustom, PrimitiveKind, Quad, shrink_vec},
 };
 use gpui_util::canonical_float_bits;
 use smallvec::SmallVec;
@@ -564,6 +564,55 @@ enum WinnerLocation {
 struct SearchResult {
     key: Key,
     location: Option<WinnerLocation>,
+}
+
+/// Области чтения фона. Нужны только на время отсечения.
+#[derive(Default)]
+pub(super) struct TargetReadIndex {
+    tree: PageTree,
+    search_stack: Vec<(usize, u8)>,
+}
+
+impl TargetReadIndex {
+    pub(super) fn overlaps_before(&mut self, readers: &[PaintCustom], quad: &Quad) -> bool {
+        if readers
+            .first()
+            .is_none_or(|first| first.order >= quad.order)
+        {
+            return false;
+        }
+
+        // PageTree ищет строго больший ключ. Инверсия порядка даёт строго более
+        // раннее чтение даже при совпадающем порядке нескольких примитивов.
+        if self.tree.root.is_none() {
+            let mut path = Vec::new();
+            for custom in readers.iter().filter(|custom| custom.reads_target) {
+                let raw = NodeBounds::from_bounds(&custom.bounds);
+                let clipped = custom.bounds.intersect(&custom.content_mask.bounds);
+                let mut bounds = NodeBounds::from_bounds(&clipped);
+                // Нужны оба пересечения даже при пустой маске или округлении угла.
+                bounds.max_x = bounds.max_x.min(raw.max_x);
+                bounds.max_y = bounds.max_y.min(raw.max_y);
+                self.tree.insert(
+                    bounds,
+                    Key::new(!custom.order, PrimitiveKind::Custom),
+                    &mut path,
+                );
+            }
+        }
+        let mut best = SearchResult {
+            key: Key::new(!quad.order, PrimitiveKind::Custom),
+            location: None,
+        };
+        self.tree.search(
+            0,
+            &NodeBounds::from_bounds(&quad.bounds),
+            &mut best,
+            &mut self.search_stack,
+            &mut 0,
+        );
+        best.location.is_some()
+    }
 }
 
 /// A page that split while inserting, described for its parent.

@@ -11,13 +11,13 @@
 //! and paints an overlapping completion menu last. Counts refer to input records;
 //! a single text record expands to multiple glyphs.
 
-use std::{fmt, rc::Rc, time::Duration};
+use std::{collections::HashMap, fmt, hint::black_box, rc::Rc, time::Duration};
 
 use gpui::{
     App, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext, Bounds,
-    BoxShadow, ContentMask, Context, Corners, DevicePixels, Hsla, IntoElement, PaintedPath, Path,
-    PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId,
-    TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
+    BoxShadow, ContentMask, Context, Corners, DevicePixels, Hsla, IntoElement, PaintCustom,
+    PaintedPath, Path, PathBuilder, Pixels, Quad, Render, Scene, SharedString, Styled, TextAlign,
+    TextRun, TileId, TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
@@ -518,6 +518,147 @@ fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) 
         if let Some((_, scene)) = &fixture {
             scene.report_scene_stats(format_args!("Primitives/scene/{case}"));
         }
+    }
+    group.finish();
+    scene_backdrop(criterion);
+}
+
+struct BackdropCard {
+    base: Quad,
+    effect: Option<PaintCustom>,
+    cover: Quad,
+}
+
+fn backdrop_cards(count: usize, effects: usize) -> Vec<BackdropCard> {
+    const STEP: u32 = 96;
+    const EFFECT_SIZE: f32 = 88.;
+    let columns = count.isqrt();
+    let frame = [columns as u32 * STEP, count.div_ceil(columns) as u32 * STEP];
+    let bounds =
+        |x, y, extent| Bounds::new(point(px(x), px(y)), size(px(extent), px(extent))).scale(1.);
+    (0..count)
+        .map(|index| {
+            let x = (index % columns) as f32 * STEP as f32;
+            let y = (index / columns) as f32 * STEP as f32;
+            let clip = ContentMask {
+                bounds: bounds(x, y, EFFECT_SIZE),
+            };
+            // Подложка полностью скрыта перекрытием, а край эффекта виден.
+            BackdropCard {
+                base: Quad {
+                    bounds: bounds(x + 16., y + 16., 16.),
+                    content_mask: clip,
+                    background: hsla(0.6, 0.8, 0.5, 0.8).into(),
+                    ..Default::default()
+                },
+                effect: (index >= count - effects).then(|| {
+                    PaintCustom::backdrop_effect(
+                        Rc::new(gpui::test_effects::inversion(
+                            [x, y, EFFECT_SIZE, EFFECT_SIZE],
+                            frame,
+                        )),
+                        clip,
+                    )
+                }),
+                cover: Quad {
+                    bounds: bounds(x, y, 80.),
+                    content_mask: clip,
+                    background: gpui::black().into(),
+                    ..Default::default()
+                },
+            }
+        })
+        .collect()
+}
+
+fn insert_backdrop_cards(scene: &mut Scene, cards: &[BackdropCard]) {
+    for card in cards {
+        scene.insert_primitive(card.base);
+        if let Some(effect) = &card.effect {
+            scene.insert_primitive(effect.clone());
+        }
+        scene.insert_primitive(card.cover);
+    }
+}
+
+fn check_backdrop_scene(scene: &Scene, cards: &[BackdropCard], effects: usize) {
+    let quads: HashMap<_, _> = scene
+        .quads
+        .iter()
+        .map(|quad| (quad.bounds, quad.order))
+        .collect();
+    let customs: HashMap<_, _> = scene
+        .customs
+        .iter()
+        .map(|custom| (custom.bounds, custom.order))
+        .collect();
+    assert_eq!(scene.quads.len(), quads.len());
+    assert_eq!(scene.customs.len(), effects);
+    for card in cards {
+        let cover_order = quads[&card.cover.bounds];
+        if let Some(effect) = &card.effect {
+            let base_order = quads[&card.base.bounds];
+            let effect_order = customs[&effect.bounds];
+            assert!(base_order <= effect_order && effect_order < cover_order);
+        }
+    }
+    if effects < cards.len() {
+        assert!(scene.quads.len() < cards.len() * 2);
+    }
+}
+
+fn scene_backdrop(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("Primitives/backdrop");
+    for (count, effects) in [
+        (16, 16),
+        (64, 64),
+        (256, 256),
+        (1_024, 1_024),
+        (4_096, 4_096),
+        (1_024, 0),
+        (1_024, 1),
+    ] {
+        let case = format!("{count}-cards-{effects}-effects");
+        let mut fixture = None;
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(criterion::BenchmarkId::new("finish", &case), |bencher| {
+            let cards = fixture.get_or_insert_with(|| backdrop_cards(count, effects));
+            let prepare = || {
+                let mut scene = Scene::default();
+                insert_backdrop_cards(&mut scene, cards);
+                scene
+            };
+            let mut scene = prepare();
+            scene.finish();
+            check_backdrop_scene(&scene, cards, effects);
+
+            let mut iterations = 0;
+            report.discard_pending();
+            bencher.iter_batched_ref(
+                || {
+                    iterations += 1;
+                    prepare()
+                },
+                Scene::finish,
+                criterion::BatchSize::LargeInput,
+            );
+            report.record_sample(iterations);
+        });
+        report.print("  ");
+
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(criterion::BenchmarkId::new("scene", &case), |bencher| {
+            let cards = fixture.get_or_insert_with(|| backdrop_cards(count, effects));
+            let mut scene = Scene::default();
+            report.iter(bencher, || {
+                scene.clear();
+                insert_backdrop_cards(&mut scene, cards);
+                scene.finish();
+                black_box(&scene);
+            });
+            check_backdrop_scene(&scene, cards, effects);
+        });
+        report.print("  ");
     }
     group.finish();
 }
