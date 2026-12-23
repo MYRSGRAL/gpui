@@ -1818,7 +1818,10 @@ impl App {
 
     /// Returns a handle to the window that is currently focused at the platform level, if one exists.
     pub fn active_window(&self) -> Option<AnyWindowHandle> {
-        self.platform.active_window()
+        // Во время on_window_closed платформа ещё может считать закрытое окно активным.
+        self.platform
+            .active_window()
+            .filter(|window| self.windows.contains_key(window.window_id()))
     }
 
     /// Returns the display containing the window that is currently focused at the platform level.
@@ -4331,6 +4334,39 @@ mod test {
         });
 
         assert!(released.get());
+    }
+
+    #[gpui::test]
+    fn active_window_excludes_the_window_being_reported_closed(cx: &mut TestAppContext) {
+        let active = cx.add_window(|_, _| Empty);
+        let background = cx.add_window(|_, _| Empty);
+        active
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                assert_eq!(cx.active_window(), Some(active.into()));
+            })
+            .unwrap();
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.on_window_closed(move |cx, id| {
+                observed.borrow_mut().push((id, cx.active_window()));
+            })
+        });
+
+        background
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(
+            observed.take(),
+            [(background.window_id(), Some(active.into()))]
+        );
+
+        active
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(observed.take(), [(active.window_id(), None)]);
     }
 
     #[gpui::test]
