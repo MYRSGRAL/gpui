@@ -2157,18 +2157,6 @@ fn visual_caret_stops(
     points.into_iter().map(|(_, offset)| offset).collect()
 }
 
-fn step_visual_stops(
-    stops: &[usize],
-    index: usize,
-    direction: VisualCaretDirection,
-) -> Option<usize> {
-    let position = stops.iter().position(|&stop| stop == index)?;
-    match direction {
-        VisualCaretDirection::Left => position.checked_sub(1).map(|previous| stops[previous]),
-        VisualCaretDirection::Right => stops.get(position + 1).copied(),
-    }
-}
-
 fn run_direction_from_clusters(
     clusters: &CaretClusters,
     index: usize,
@@ -2911,7 +2899,7 @@ impl WrappedLineLayout {
             return (index == 0 && count == 0).then_some(0);
         }
         let indices = logical_cluster_indices(&clusters);
-        let mut current = snap_cluster_index(&indices, index, self.len())?;
+        let current = snap_cluster_index(&indices, index, self.len())?;
         if count == 0 {
             return Some(current);
         }
@@ -2920,14 +2908,25 @@ impl WrappedLineLayout {
         }
         let row_count = self.row_count();
         let from_the_right = self.unwrapped_layout.starts_from_the_right();
-        let (mut row_ix, mut stops) =
+        let (mut row_ix, mut stops, mut position) =
             self.row_stops_for_caret(current, affinity, &clusters, &indices)?;
-        for _ in 0..count {
-            if let Some(next) = step_visual_stops(&stops, current, direction) {
-                current = next;
-                continue;
+        let mut remaining = count;
+        loop {
+            let edge = match direction {
+                VisualCaretDirection::Left => 0,
+                VisualCaretDirection::Right => stops.len() - 1,
+            };
+            let distance = position.abs_diff(edge);
+            if remaining <= distance {
+                let target = match direction {
+                    VisualCaretDirection::Left => position - remaining,
+                    VisualCaretDirection::Right => position + remaining,
+                };
+                return Some(stops[target]);
             }
-            current = loop {
+            remaining -= distance;
+            let previous = stops[edge];
+            loop {
                 row_ix = match (direction, from_the_right) {
                     (VisualCaretDirection::Left, false) | (VisualCaretDirection::Right, true) => {
                         row_ix.checked_sub(1)?
@@ -2937,25 +2936,20 @@ impl WrappedLineLayout {
                         (next < row_count).then_some(next)?
                     }
                 };
-                let candidate = self.visual_stops_for_row(row_ix, &clusters, &indices)?;
-                let Some(&entry) = (match direction {
-                    VisualCaretDirection::Left => candidate.last(),
-                    VisualCaretDirection::Right => candidate.first(),
-                }) else {
-                    continue;
-                };
-                let next = if entry == current {
-                    step_visual_stops(&candidate, entry, direction)
-                } else {
-                    Some(entry)
-                };
-                if let Some(next) = next {
-                    stops = candidate;
-                    break next;
+                stops = self.visual_stops_for_row(row_ix, &clusters, &indices)?;
+                if !stops.is_empty() {
+                    break;
                 }
+            }
+            position = match direction {
+                VisualCaretDirection::Left => stops.len() - 1,
+                VisualCaretDirection::Right => 0,
             };
+            // Один кластер может пересекать перенос и занимать обе крайние позиции.
+            if stops[position] != previous {
+                remaining -= 1;
+            }
         }
-        Some(current)
     }
 
     /// Returns the caret rectangle at `index` on this wrapped line.
@@ -2988,7 +2982,7 @@ impl WrappedLineLayout {
         affinity: WrapAffinity,
         line_clusters: &CaretClusters,
         indices: &[usize],
-    ) -> Option<(usize, Vec<usize>)> {
+    ) -> Option<(usize, Vec<usize>, usize)> {
         let rows = 0..self.row_count();
         let rows = match affinity {
             WrapAffinity::Upstream => itertools::Either::Left(rows),
@@ -3008,8 +3002,8 @@ impl WrappedLineLayout {
                 continue;
             }
             let stops = self.visual_stops_for_row(row_ix, line_clusters, indices)?;
-            if stops.contains(&index) {
-                return Some((row_ix, stops));
+            if let Some(position) = stops.iter().position(|&stop| stop == index) {
+                return Some((row_ix, stops, position));
             }
         }
         None
@@ -6140,6 +6134,51 @@ mod tests {
                 }),
                 [0, 4, 6, 7, 11, 13]
             );
+        }
+    }
+
+    #[test]
+    fn wrapped_mixed_caret_counts_a_shared_cluster_only_once() {
+        let glyphs = [0, 3, 2, 1, 4, 4, 4, 5, 6]
+            .into_iter()
+            .enumerate()
+            .map(|(i, index)| glyph_at(i as f32 * 10., index))
+            .collect();
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: Arc::new(LineLayout {
+                len: 7,
+                width: px(90.),
+                ..make_layout(glyphs)
+            }),
+            wrap_boundaries: [5, 6]
+                .map(|glyph_ix| WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix,
+                })
+                .into_iter()
+                .collect(),
+            wrap_width: Some(px(50.)),
+        };
+        // Кластер 4 завершает первую строку, занимает вторую и открывает третью.
+        for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+            for (start, direction, expected) in [
+                (2, VisualCaretDirection::Right, [2, 1, 4, 5, 6, 7]),
+                (5, VisualCaretDirection::Left, [5, 4, 1, 2, 3, 0]),
+            ] {
+                for (count, target) in expected.into_iter().enumerate() {
+                    assert_eq!(
+                        wrapped.visual_index_from(start, direction, count, affinity),
+                        Some(target),
+                        "{direction:?} {affinity:?} {count}"
+                    );
+                }
+                for count in [expected.len(), usize::MAX] {
+                    assert_eq!(
+                        wrapped.visual_index_from(start, direction, count, affinity),
+                        None
+                    );
+                }
+            }
         }
     }
 

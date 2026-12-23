@@ -1,7 +1,8 @@
 //! Text layout cache hits, paragraph reflow, mixed-script lines, warm text frames and coordinate queries.
 use gpui::{
     BenchAppContext, Context, IntoElement, Render, SharedString, Styled, TextAlign, TextRun,
-    UnderlineStyle, Window, WindowTextSystem, WrappedLine, canvas, font, point, px, rgb, size,
+    UnderlineStyle, VisualCaretDirection, Window, WindowTextSystem, WrapAffinity, WrappedLine,
+    canvas, font, point, px, rgb, size,
 };
 use std::{fmt, hint::black_box, rc::Rc, sync::Arc};
 
@@ -1016,6 +1017,102 @@ fn wrapped_rows(case: &&str, cx: &mut BenchAppContext) {
     });
 }
 
+struct WrappedMixedCaretCase {
+    width: u32,
+    direction: VisualCaretDirection,
+    full_line: bool,
+}
+
+impl fmt::Display for WrappedMixedCaretCase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let direction = match self.direction {
+            VisualCaretDirection::Left => "left",
+            VisualCaretDirection::Right => "right",
+        };
+        let distance = if self.full_line { "full" } else { "single" };
+        write!(formatter, "{}-{distance}-{direction}", self.width)
+    }
+}
+
+fn wrapped_mixed_caret_cases() -> impl Iterator<Item = WrappedMixedCaretCase> {
+    [480, 1920].into_iter().flat_map(|width| {
+        [VisualCaretDirection::Left, VisualCaretDirection::Right]
+            .into_iter()
+            .flat_map(move |direction| {
+                [false, true].map(|full_line| WrappedMixedCaretCase {
+                    width,
+                    direction,
+                    full_line,
+                })
+            })
+    })
+}
+
+#[gpui::bench(inputs = wrapped_mixed_caret_cases(), input_name = "wrapped_mixed_caret", group = "LineLayout")]
+fn wrapped_mixed_caret(case: &WrappedMixedCaretCase, cx: &mut BenchAppContext) {
+    let text = format!(
+        "Start here {} done now",
+        "office notes שלום עולם and status ".repeat(64),
+    );
+    let len = text.len();
+    let runs = [TextRun {
+        len,
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let system = cx.read(|app| app.text_system().clone());
+    let mut lines = WindowTextSystem::new(system)
+        .shape_text(
+            text.into(),
+            px(14.),
+            &runs,
+            Some(px(case.width as f32)),
+            None,
+        )
+        .expect("сформировать смешанную строку");
+    assert_eq!(lines.len(), 1);
+    let line = lines.remove(0);
+    assert_eq!(line.len(), len);
+    assert!(line.row_count() > 1);
+
+    let mut clusters: Vec<_> = line
+        .rows()
+        .flat_map(|row| row.runs().flat_map(|(_, glyphs)| glyphs))
+        .map(|glyph| glyph.index)
+        .collect();
+    assert!(clusters.windows(2).any(|pair| pair[0] < pair[1]));
+    assert!(clusters.windows(2).any(|pair| pair[0] > pair[1]));
+    clusters.sort_unstable();
+    clusters.dedup();
+    assert_eq!(clusters[0], 0);
+    assert!(clusters[clusters.len() - 1] < len);
+
+    let (start, target, adjacent) = match case.direction {
+        VisualCaretDirection::Left => (len, 0, clusters[clusters.len() - 1]),
+        VisualCaretDirection::Right => (0, len, clusters[1]),
+    };
+    let (count, expected) = if case.full_line {
+        (clusters.len(), target)
+    } else {
+        (1, adjacent)
+    };
+    let step = |count| {
+        line.visual_index_from(
+            black_box(start),
+            case.direction,
+            count,
+            WrapAffinity::Upstream,
+        )
+    };
+    assert_eq!(step(count), Some(expected), "{case}");
+    if case.full_line {
+        assert_eq!(step(count + 1), None, "{case}");
+    }
+    cx.bench_iter(|_| {
+        black_box(step(black_box(count)));
+    });
+}
+
 gpui::bench_group!(
     benches,
     cache_hits,
@@ -1031,6 +1128,7 @@ gpui::bench_group!(
     query,
     visual_caret,
     rtl_caret,
+    wrapped_mixed_caret,
     styled_reflow,
     styled_line,
     styled_paragraphs,
