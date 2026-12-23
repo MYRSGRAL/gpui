@@ -370,8 +370,12 @@ impl<T: Copy> CompactedInstances<T> {
             let Some(block) = self.blocks.get(index / Self::BLOCK_SIZE) else {
                 return self.items.len();
             };
-            let earlier = (1_u64 << (index % Self::BLOCK_SIZE)) - 1;
-            block.before + (block.mask & earlier).count_ones() as usize
+            let bit = index % Self::BLOCK_SIZE;
+            match block.mask {
+                0 => block.before,
+                u64::MAX => block.before + bit,
+                mask => block.before + (mask & ((1_u64 << bit) - 1)).count_ones() as usize,
+            }
         };
         offset(range.start)..offset(range.end)
     }
@@ -4626,6 +4630,15 @@ mod tests {
         compacted.prepare(&source, &[left], |_, _| true);
         assert_eq!(compacted.compact_range(0..256), 0..256);
         assert_eq!(compacted.compact_range(63..259), 63..259);
+        compacted.prepare(&source, &[left], |&index, _| (64..192).contains(&index));
+        for index in 0..source.len() {
+            let start = index.saturating_sub(64).min(128);
+            let len = usize::from((64..192).contains(&index));
+            assert_eq!(
+                compacted.compact_range(index..index + 1),
+                start..start + len
+            );
+        }
         compacted.prepare(&source, &[left], |_, _| false);
         assert_eq!(compacted.compact_range(63..259), 0..0);
     }
