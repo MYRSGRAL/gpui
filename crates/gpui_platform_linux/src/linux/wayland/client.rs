@@ -528,6 +528,8 @@ pub(crate) struct WaylandClientState {
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
+    // После скрытия возможна стандартная стрелка без явного cursor_style.
+    raster_cursor: Option<(CursorStyle, i32)>,
     clipboard: Clipboard,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
@@ -904,6 +906,7 @@ impl WaylandClientStatePtr {
     /// `LinuxCommon` must not be borrowed, since GPUI reads the displays while
     /// handling it.
     fn report_displays_changed(&self) {
+        self.get_client().borrow_mut().refresh_cursor_scale();
         let common = self.get_client().borrow().common.clone();
         let callback = common.borrow_mut().callbacks.displays_changed.take();
         if let Some(mut callback) = callback {
@@ -1266,12 +1269,40 @@ impl WaylandClientState {
             return;
         };
         let scale = focused_window.primary_output_scale();
-        self.cursor.set_icon(
-            &wl_pointer,
-            serial.as_raw(),
-            cursor_style_to_icon_names(style),
-            scale,
-        );
+        self.set_raster_cursor(&wl_pointer, serial.as_raw(), style, scale);
+    }
+
+    fn set_raster_cursor(
+        &mut self,
+        pointer: &wl_pointer::WlPointer,
+        serial: u32,
+        style: CursorStyle,
+        scale: i32,
+    ) {
+        self.raster_cursor = Some((style, scale));
+        self.cursor
+            .set_icon(pointer, serial, cursor_style_to_icon_names(style), scale);
+    }
+
+    fn refresh_cursor_scale(&mut self) {
+        if self.cursor_shape_device.is_some() || self.cursor_hidden_window.is_some() {
+            return;
+        }
+        let (Some(window), Some((style, previous_scale))) =
+            (self.mouse_focused_window.as_ref(), self.raster_cursor)
+        else {
+            return;
+        };
+        if window.is_blocked() && style != CursorStyle::Arrow {
+            return;
+        }
+        let scale = window.primary_output_scale();
+        if scale != previous_scale
+            && let Some(pointer) = self.wl_pointer.clone()
+        {
+            let serial = self.serial_tracker.get(SerialKind::MouseEnter);
+            self.set_raster_cursor(&pointer, serial.as_raw(), style, scale);
+        }
     }
 }
 
@@ -1526,6 +1557,7 @@ impl WaylandConnection {
             enter_token: None,
             cursor_style: None,
             cursor_hidden_window: None,
+            raster_cursor: None,
             clipboard: Clipboard::new(conn.clone(), handle.clone()),
             data_offers: Vec::new(),
             primary_data_offer: None,
@@ -1792,12 +1824,7 @@ impl WaylandConnection {
                 .clone()
                 .expect("window is focused by pointer");
             let scale = focused_window.primary_output_scale();
-            state.cursor.set_icon(
-                &wl_pointer,
-                serial.as_raw(),
-                cursor_style_to_icon_names(style),
-                scale,
-            );
+            state.set_raster_cursor(&wl_pointer, serial.as_raw(), style, scale);
         }
     }
 
@@ -2187,6 +2214,13 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
+        // Масштаб известен после обработки события. При возврате на тот же
+        // монитор идентификатор дисплея может не измениться.
+        let _refresh_cursor = matches!(
+            event,
+            wl_surface::Event::Enter { .. } | wl_surface::Event::Leave { .. }
+        )
+        .then(|| gpui_util::defer(|| client.borrow_mut().refresh_cursor_scale()));
         let mut state = client.borrow_mut();
 
         let Some(window) = get_window(&mut state, &surface.id()) else {
@@ -3042,12 +3076,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             cursor_shape_device.set_shape(serial, to_shape(style));
                         } else {
                             let scale = window.primary_output_scale();
-                            state.cursor.set_icon(
-                                wl_pointer,
-                                serial,
-                                cursor_style_to_icon_names(style),
-                                scale,
-                            );
+                            state.set_raster_cursor(wl_pointer, serial, style, scale);
                         }
                     }
                     let modifiers = state.modifiers;
@@ -3107,10 +3136,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                     .clone()
                                     .expect("window is focused by pointer");
                                 let scale = window.primary_output_scale();
-                                state.cursor.set_icon(
+                                state.set_raster_cursor(
                                     &wl_pointer,
                                     serial.as_raw(),
-                                    cursor_style_to_icon_names(default_style),
+                                    default_style,
                                     scale,
                                 );
                             }
