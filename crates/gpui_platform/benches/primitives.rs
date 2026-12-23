@@ -11,14 +11,14 @@
 //! and paints an overlapping completion menu last. Counts refer to input records;
 //! a single text record expands to multiple glyphs.
 
-use std::{collections::HashMap, fmt, hint::black_box, rc::Rc, time::Duration};
+use std::{cell::Cell, collections::HashMap, fmt, hint::black_box, rc::Rc, time::Duration};
 
 use gpui::{
     App, AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext,
     Bounds, BoxShadow, ContentMask, Context, Corners, DamageRegion, DevicePixels, FrameDamage,
-    FrameTarget, Hsla, IntoElement, PaintCustom, PaintedPath, Path, PathBuilder, Pixels, Quad,
-    Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId, TransformationMatrix,
-    UnderlineStyle, Window, canvas, fill, hsla, point,
+    FrameTarget, Hitbox, HitboxBehavior, Hsla, IntoElement, PaintCustom, PaintedPath, Path,
+    PathBuilder, Pixels, Quad, Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId,
+    TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
@@ -1231,12 +1231,123 @@ fn bin_winding_paths(criterion: &mut criterion::Criterion<gpui::BenchMeasurement
     group.finish();
 }
 
+#[derive(Clone, Copy)]
+enum HoverQuery {
+    Top,
+    Bottom,
+    Blocked,
+    Empty,
+}
+
+struct HoverCase {
+    query: HoverQuery,
+    count: usize,
+}
+
+impl fmt::Display for HoverCase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.query {
+            HoverQuery::Top => "top",
+            HoverQuery::Bottom => "bottom",
+            HoverQuery::Blocked => "blocked",
+            HoverQuery::Empty => "empty",
+        };
+        write!(formatter, "{name}-{}", self.count)
+    }
+}
+
+fn hover_cases() -> impl Iterator<Item = HoverCase> {
+    [32, 512, 4_096].into_iter().flat_map(|count| {
+        [
+            HoverQuery::Top,
+            HoverQuery::Bottom,
+            HoverQuery::Blocked,
+            HoverQuery::Empty,
+        ]
+        .map(|query| HoverCase { query, count })
+    })
+}
+
+struct HoverGrid {
+    count: usize,
+    targets: Rc<Cell<Option<[Hitbox; 3]>>>,
+}
+
+impl Render for HoverGrid {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let count = self.count;
+        let targets = self.targets.clone();
+        canvas(
+            move |bounds, window, _| {
+                let cell = |index: usize| {
+                    let offset = point(px((index % 64) as f32 * 4.), px((index / 64) as f32 * 4.));
+                    Bounds::new(bounds.origin + offset, size(px(4.), px(2.)))
+                };
+                let bottom = window.insert_hitbox(cell(0), HitboxBehavior::Normal);
+                for index in 1..count - 1 {
+                    window.insert_hitbox(cell(index), HitboxBehavior::Normal);
+                }
+                let blocker = window.insert_hitbox(
+                    Bounds::new(bounds.origin + point(px(2.), px(0.)), size(px(2.), px(2.))),
+                    HitboxBehavior::BlockMouseExceptScroll,
+                );
+                let top = window.insert_hitbox(cell(count - 1), HitboxBehavior::Normal);
+                targets.set(Some([top, bottom, blocker]));
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+    }
+}
+
+#[gpui::bench(inputs = hover_cases(), input_name = "case", group = "Hitbox/is_hovered_at")]
+fn hover_hitbox_query(case: &HoverCase, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let targets = Rc::new(Cell::new(None));
+    window.update(|window, cx| {
+        window.replace_root(cx, |_, _| HoverGrid {
+            count: case.count,
+            targets: targets.clone(),
+        });
+    });
+    cx.run_until_idle();
+
+    let [top, bottom, blocker] = targets.take().expect("сетка hitbox отрисована");
+    let top_point = top.origin + point(px(1.), px(1.));
+    let bottom_point = bottom.origin + point(px(1.), px(1.));
+    let blocked_point = blocker.origin + point(px(1.), px(1.));
+    let empty_point = bottom.origin + point(px(1.), px(3.));
+    window.update(|window, _| {
+        assert!(top.is_hovered_at(top_point, window));
+        assert!(bottom.is_hovered_at(bottom_point, window));
+        assert!(blocker.is_hovered_at(blocked_point, window));
+        assert!(!bottom.is_hovered_at(blocked_point, window));
+        assert!(!bottom.is_hovered_at(empty_point, window));
+    });
+
+    let (hitbox, position) = match case.query {
+        HoverQuery::Top => (&top, top_point),
+        HoverQuery::Bottom => (&bottom, bottom_point),
+        HoverQuery::Blocked => (&bottom, blocked_point),
+        HoverQuery::Empty => (&bottom, empty_point),
+    };
+    cx.bench_iter(|_| {
+        window.update(|window, _| {
+            // Один вход в контекст окна на 256 запросов.
+            for _ in 0..256 {
+                let (hitbox, position) = black_box((hitbox, position));
+                black_box(hitbox.is_hovered_at(position, window));
+            }
+        });
+    });
+}
+
 gpui::bench_group!(
     name = benches;
     config = criterion::Criterion::default()
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths
+    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths, hover_hitbox_query
 );
 gpui::bench_main!(benches);

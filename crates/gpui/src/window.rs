@@ -673,12 +673,20 @@ impl HitboxId {
 
     /// See [`Hitbox::is_hovered_at`].
     pub(crate) fn is_hovered_at(self, position: Point<Pixels>, window: &Window) -> bool {
-        let hit_test = window.rendered_frame.hit_test(position);
-        hit_test
-            .ids
-            .iter()
-            .take(hit_test.hover_hitbox_count)
-            .any(|id| self == *id)
+        let mut hovered = false;
+        window.rendered_frame.records.hitboxes_rev(|hitbox| {
+            // На наведение влияют только сама цель и перекрывающие её преграды.
+            let blocks_hover = match hitbox.behavior {
+                HitboxBehavior::Normal => false,
+                HitboxBehavior::BlockMouse | HitboxBehavior::BlockMouseExceptScroll => true,
+            };
+            if (hitbox.id == self || blocks_hover) && hitbox.contains(position) {
+                hovered = hitbox.id == self;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        hovered
     }
 
     fn hit_test(self, window: &Window) -> bool {
@@ -16644,7 +16652,7 @@ mod tests {
 
         const HITBOX_COUNT: usize = 320;
         const BLOCK_MOUSE: usize = 16;
-        const BLOCK_MOUSE_EXCEPT_SCROLL: usize = 128;
+        const BLOCK_MOUSE_EXCEPT_SCROLL: usize = 129;
 
         let hitboxes = Rc::new(RefCell::new(Vec::new()));
         let (_, cx) = cx.add_window_view({
@@ -16677,16 +16685,29 @@ mod tests {
             }
         });
 
-        for x in [5., 15., 25., 5.] {
+        for (x, query_x) in [(5., 15.), (15., 25.), (25., 5.), (5., 15.)] {
             cx.simulate_mouse_move(point(px(x), px(10.)), None, Default::default());
             cx.update(|window, _| {
                 let hitboxes = hitboxes.borrow();
                 assert_eq!(hitboxes.len(), HITBOX_COUNT);
+                let query = point(px(query_x), px(10.));
+                let hits = window.rendered_frame.hit_test(query);
+                let hovered = &hits.ids[..hits.hover_hitbox_count];
+                let hover_start = if x < 10. {
+                    BLOCK_MOUSE_EXCEPT_SCROLL
+                } else {
+                    BLOCK_MOUSE
+                };
                 for (index, hitbox) in hitboxes.iter().enumerate() {
+                    assert_eq!(
+                        hitbox.is_hovered_at(query, window),
+                        hovered.contains(&hitbox.id),
+                        "hitbox {index}: наведение в точке {query:?}"
+                    );
                     let inside = x < 10. || (x < 20. && index % 2 == 0);
                     assert_eq!(
                         hitbox.is_hovered(window),
-                        inside && index >= BLOCK_MOUSE_EXCEPT_SCROLL,
+                        inside && index >= hover_start,
                         "hitbox {index}: наведение при x={x}"
                     );
                     assert_eq!(
