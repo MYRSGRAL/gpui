@@ -1403,6 +1403,8 @@ pub struct Window {
     pub(crate) pointer_left: bool,
     /// Buttons whose press this window has received and whose release it has not.
     pub(crate) pressed_buttons: FxHashSet<MouseButton>,
+    /// Меняется при отпускании кнопки или деактивации окна и завершает активные стили.
+    pub(crate) mouse_press_generation: u64,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2416,6 +2418,10 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        if !active {
+                            window.mouse_press_generation =
+                                window.mouse_press_generation.wrapping_add(1);
+                        }
                         #[cfg(target_os = "macos")]
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
@@ -2609,6 +2615,7 @@ impl Window {
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
             pressed_buttons: FxHashSet::default(),
+            mouse_press_generation: 0,
             modifiers,
             capslock,
             scale_factor,
@@ -6980,6 +6987,9 @@ impl Window {
             | PlatformInput::ModifiersChanged(_) => false,
         };
 
+        if matches!(&event, PlatformInput::MouseUp(_)) {
+            self.mouse_press_generation = self.mouse_press_generation.wrapping_add(1);
+        }
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
