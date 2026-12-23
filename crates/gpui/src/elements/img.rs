@@ -315,16 +315,23 @@ impl Element for Img {
                             {
                                 window.request_animation_frame();
                             }
-                            // Если процент зависит от ещё не измеренного родителя,
-                            // используем размер изображения только как результат измерения.
+                            // Если процент пока нельзя вычислить, Taffy берёт размер
+                            // содержимого и сам добавляет отступы и границы.
                             if use_intrinsic_size
                                 && (style.size.width == Length::Auto
                                     || style.size.height == Length::Auto)
                             {
+                                let rem = window.rem_size();
+                                let insets = style.padding.to_pixels(Default::default(), rem)
+                                    + style.border_widths.to_pixels(rem);
+                                let content_size = crate::size(
+                                    (image_size.width - insets.left - insets.right).max(px(0.)),
+                                    (image_size.height - insets.top - insets.bottom).max(px(0.)),
+                                );
                                 return window.request_keyed_measured_layout(
                                     style,
-                                    image_size,
-                                    move |_, _, _, _| image_size,
+                                    content_size,
+                                    move |_, _, _, _| content_size,
                                 );
                             }
                         }
@@ -945,7 +952,8 @@ mod tests {
         let image = test_image_with_size(40, 30);
         for element in [
             img(image.clone()).w(relative(0.5)),
-            img(image).h(relative(0.5)),
+            img(image.clone()).h(relative(0.5)),
+            img(image).w(relative(0.5)).border_2().p(px(3.)),
         ] {
             window.draw(
                 point(px(0.), px(0.)),
