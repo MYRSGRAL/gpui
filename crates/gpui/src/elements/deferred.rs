@@ -425,6 +425,255 @@ mod tests {
     }
 
     #[gpui::test]
+    fn nested_deferred_children_inherit_drag_over_opacity(cx: &mut TestAppContext) {
+        struct Panel {
+            renders: Rc<Cell<usize>>,
+            opacity: f32,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .left(px(100.))
+                        .size(px(80.))
+                        .opacity(self.opacity)
+                        .drag_over::<u32>(|style, _, _, _| style.opacity(0.25))
+                        .child(div().absolute().inset_0().bg(crate::green()))
+                        .child(
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .opacity(0.5)
+                                    .child(deferred(div().absolute().inset_0().bg(crate::red()))),
+                            )
+                            .with_priority(1),
+                        )
+                        .child(
+                            canvas(
+                                |bounds, window, cx| {
+                                    let mut overlay = div()
+                                        .w(bounds.size.width)
+                                        .h(bounds.size.height)
+                                        .bg(crate::blue())
+                                        .into_any_element();
+                                    overlay.layout_as_root(AvailableSpace::min_size(), window, cx);
+                                    window.defer_draw(overlay, bounds.origin, 2, None);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
+            }
+        }
+
+        struct Root {
+            panel: Entity<Panel>,
+            occludes: bool,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("drag-source")
+                            .size(px(50.))
+                            .on_drag(7_u32, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        self.panel
+                            .clone()
+                            .cached(StyleRefinement::default().absolute().inset_0()),
+                    )
+                    .when(self.occludes, |root| {
+                        root.child(deferred(div().absolute().inset_0().occlude()).with_priority(3))
+                    })
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| Root {
+            panel: cx.new(|_| Panel {
+                renders: renders.clone(),
+                opacity: 1.0,
+            }),
+            occludes: false,
+        });
+        let target = point(px(120.), px(20.));
+        let colors = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                painted_colors_at(window, target)
+            })
+        };
+        let colors_without_drag = [crate::green(), crate::red().opacity(0.5), crate::blue()];
+        let colors_with_drag = [
+            crate::green().opacity(0.25),
+            crate::red().opacity(0.125),
+            crate::blue().opacity(0.25),
+        ];
+        assert_eq!(colors(cx), colors_without_drag);
+
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+
+        let mut drag_frames = vec![colors(cx)];
+        let renders_after_drag = renders.get();
+        for _ in 0..2 {
+            root.update(cx, |_, cx| cx.notify());
+            drag_frames.push(colors(cx));
+        }
+        assert_eq!(
+            renders.get(),
+            renders_after_drag,
+            "panel should reuse its cache"
+        );
+
+        assert_eq!(drag_frames, [colors_with_drag; 3]);
+
+        root.update(cx, |root, cx| {
+            root.occludes = true;
+            cx.notify();
+        });
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        assert_eq!(colors(cx), colors_without_drag);
+
+        root.update(cx, |root, cx| {
+            root.occludes = false;
+            root.panel.update(cx, |panel, cx| {
+                panel.opacity = 0.0;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        assert_eq!(colors(cx), colors_with_drag);
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        assert!(colors(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn deferred_drag_opacity_matches_cached_and_fresh_paint(cx: &mut TestAppContext) {
+        struct Panel(Rc<Cell<usize>>);
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+                    .size_full()
+                    .bg(crate::green())
+                    .child(deferred(div().absolute().inset_0().bg(crate::red())).with_priority(1))
+            }
+        }
+
+        struct Root {
+            panel: Entity<Panel>,
+            changed: bool,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let (outer_opacity, inner_opacity) = if self.changed {
+                    (1.0, 0.25)
+                } else {
+                    (0.5, 0.5)
+                };
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("drag-source")
+                            .size(px(50.))
+                            .on_drag(7_u32, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(100.))
+                            .size(px(80.))
+                            .opacity(0.25)
+                            .drag_over::<u32>(move |style, _, _, _| style.opacity(outer_opacity))
+                            .child(
+                                deferred(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .drag_over::<u32>(move |style, _, _, _| {
+                                            style.opacity(inner_opacity)
+                                        })
+                                        .child(
+                                            self.panel
+                                                .clone()
+                                                .cached(StyleRefinement::default().size_full()),
+                                        ),
+                                )
+                                .with_priority(20),
+                            ),
+                    )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view(|_, cx| Root {
+            panel: cx.new(|_| Panel(renders.clone())),
+            changed: false,
+        });
+        let target = point(px(120.), px(20.));
+        let colors = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                painted_colors_at(window, target)
+            })
+        };
+        let expected = [crate::red().opacity(0.25), crate::green().opacity(0.25)];
+        assert_eq!(colors(cx), expected);
+
+        let before_drag = renders.get();
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        let initial = colors(cx);
+        let during_drag = renders.get();
+        assert!(during_drag > before_drag);
+
+        root.update(cx, |root, cx| {
+            root.changed = true;
+            cx.notify();
+        });
+        let replayed = colors(cx);
+        assert_eq!(renders.get(), during_drag);
+
+        root.update(cx, |root, cx| root.panel.update(cx, |_, cx| cx.notify()));
+        let fresh = colors(cx);
+        let before_release = renders.get();
+        assert!(before_release > during_drag);
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        assert_eq!(colors(cx), expected);
+        assert!(renders.get() > before_release);
+        assert_eq!(replayed, fresh);
+        assert_eq!([initial, fresh], [expected; 2]);
+    }
+
+    #[gpui::test]
     fn test_nested_deferred_hit_order_respects_priority(cx: &mut TestAppContext) {
         struct View {
             clicks: Rc<Cell<usize>>,

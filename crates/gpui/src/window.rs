@@ -923,12 +923,59 @@ pub(crate) struct DeferredDraw {
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     opacity: f32,
+    drag_opacity: Option<DeferredOpacity>,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
     record: Option<FrameRecordId>,
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+}
+
+#[derive(Clone)]
+struct DeferredOpacity {
+    scope: Option<Rc<DeferredOpacityScope>>,
+    factor: f32,
+}
+
+impl DeferredOpacity {
+    fn resolve(&self) -> Option<f32> {
+        if let Some(scope) = &self.scope {
+            Some(scope.resolve()? * self.factor)
+        } else {
+            Some(self.factor)
+        }
+    }
+}
+
+pub(crate) struct DeferredOpacityScope {
+    inherited: DeferredOpacity,
+    value: Cell<DeferredOpacityValue>,
+}
+
+#[derive(Clone, Copy)]
+enum DeferredOpacityValue {
+    Unpainted,
+    Painted(f32),
+    Resolved(f32),
+}
+
+impl DeferredOpacityScope {
+    pub(crate) fn set_painted(&self, opacity: Option<f32>) {
+        self.value
+            .set(DeferredOpacityValue::Painted(opacity.unwrap_or(1.0)));
+    }
+
+    fn resolve(&self) -> Option<f32> {
+        let local = match self.value.get() {
+            DeferredOpacityValue::Unpainted => return None,
+            DeferredOpacityValue::Painted(opacity) => opacity,
+            DeferredOpacityValue::Resolved(opacity) => return Some(opacity),
+        };
+        let opacity = self.inherited.resolve()? * local;
+        self.value.set(DeferredOpacityValue::Resolved(opacity));
+        Some(opacity)
+    }
 }
 
 pub(crate) struct ElementStateSlot {
@@ -1384,6 +1431,7 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
+    deferred_drag_opacity: Option<DeferredOpacity>,
     pub(crate) prepaint_group_hover: SmallVec<[EnclosingGroup; 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2603,6 +2651,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            deferred_drag_opacity: None,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4698,6 +4747,7 @@ impl Window {
                         absolute_offset,
                         content_mask,
                         opacity,
+                        drag_opacity,
                     ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
@@ -4719,6 +4769,7 @@ impl Window {
                             deferred_draw.absolute_offset,
                             deferred_draw.content_mask,
                             deferred_draw.opacity,
+                            deferred_draw.drag_opacity.clone(),
                         )
                     };
                     self.rendered_frame
@@ -4732,7 +4783,12 @@ impl Window {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
                                     window.with_content_mask(content_mask, |window| {
                                         window.with_element_opacity(Some(opacity), |window| {
-                                            element.prepaint(window, cx);
+                                            window.with_deferred_drag_opacity(
+                                                drag_opacity,
+                                                |window| {
+                                                    element.prepaint(window, cx);
+                                                },
+                                            );
                                         });
                                     });
                                 });
@@ -4819,7 +4875,12 @@ impl Window {
                         deferred_draw.current_view,
                         deferred_draw.content_mask,
                         deferred_draw.rem_size,
-                        deferred_draw.opacity,
+                        // Ключ кэша view не учитывает частично вычисленное произведение.
+                        deferred_draw
+                            .drag_opacity
+                            .as_ref()
+                            .and_then(DeferredOpacity::resolve)
+                            .unwrap_or(deferred_draw.opacity),
                     )
                 };
                 self.rendered_frame
@@ -5143,6 +5204,11 @@ impl Window {
 
         let previous_opacity = self.element_opacity;
         self.element_opacity = previous_opacity * opacity;
+        let previous_deferred_factor = self.deferred_drag_opacity.as_mut().map(|deferred| {
+            let previous = deferred.factor;
+            deferred.factor *= opacity;
+            previous
+        });
         let record_group = self.invalidator.is_paint()
             && self.rendered_frame.records.is_at_root()
             && self.rendered_frame.scene.composite_recording();
@@ -5155,6 +5221,50 @@ impl Window {
             self.rendered_frame.scene.pop_composite_group();
         }
         self.element_opacity = previous_opacity;
+        if let Some(previous) = previous_deferred_factor {
+            self.deferred_drag_opacity
+                .as_mut()
+                .expect("область opacity должна восстановиться после prepaint")
+                .factor = previous;
+        }
+        result
+    }
+
+    pub(crate) fn with_drag_opacity_scope<R>(
+        &mut self,
+        opacity: Option<f32>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Rc<DeferredOpacityScope>) {
+        let inherited = self
+            .deferred_drag_opacity
+            .clone()
+            .unwrap_or(DeferredOpacity {
+                scope: None,
+                factor: self.element_opacity(),
+            });
+        let scope = Rc::new(DeferredOpacityScope {
+            inherited,
+            value: Cell::new(DeferredOpacityValue::Unpainted),
+        });
+        // Локальный множитель хранится отдельно, чтобы paint мог заменить даже ноль.
+        let deferred = DeferredOpacity {
+            scope: Some(scope.clone()),
+            factor: 1.0,
+        };
+        let result = self.with_element_opacity(opacity, |window| {
+            window.with_deferred_drag_opacity(Some(deferred), f)
+        });
+        (result, scope)
+    }
+
+    fn with_deferred_drag_opacity<R>(
+        &mut self,
+        opacity: Option<DeferredOpacity>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = mem::replace(&mut self.deferred_drag_opacity, opacity);
+        let result = f(self);
+        self.deferred_drag_opacity = previous;
         result
     }
 
@@ -5471,6 +5581,7 @@ impl Window {
             content_mask,
             rem_size: self.rem_size(),
             opacity: self.element_opacity(),
+            drag_opacity: self.deferred_drag_opacity.clone(),
             priority,
             element: Some(element),
             absolute_offset,
