@@ -402,7 +402,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
         /// A refinable version of [`#ident`], see that documentation for details.
         #[derive(Clone)]
         #derive_stream
-        pub struct #refinement_ident #impl_generics
+        pub struct #refinement_ident #generics
             #struct_where_clause
         {
             #(
