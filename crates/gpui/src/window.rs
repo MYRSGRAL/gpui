@@ -8386,10 +8386,11 @@ impl Window {
                         click_count: 1,
                     });
                     let pointer_position = self.mouse_position;
+                    let pointer_left = self.pointer_left;
                     self.dispatch_event(mouse_down, cx);
                     self.dispatch_event(mouse_up, cx);
-                    // The pointer has not moved, so the node must not stay hovered.
                     self.mouse_position = pointer_position;
+                    self.pointer_left = pointer_left;
                     self.mouse_hit_test = self.rendered_frame.hit_test(pointer_position);
                     self.reset_cursor_style(cx);
                 }
@@ -11634,32 +11635,51 @@ mod tests {
             move |_, _| ButtonView { clicks, hovered }
         });
         cx.simulate_accessibility_activation();
-        let pointer = point(px(200.), px(200.));
-        cx.simulate_mouse_move(pointer, None, crate::Modifiers::default());
+        let inside_button = point(px(10.), px(10.));
+        for (pointer, exits_window) in [(point(px(200.), px(200.)), false), (inside_button, true)] {
+            cx.simulate_mouse_move(pointer, None, crate::Modifiers::default());
+            if exits_window {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert!(hovered.get());
+                });
+                cx.simulate_event(crate::MouseExitEvent {
+                    position: pointer,
+                    ..Default::default()
+                });
+            }
 
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(!hovered.get());
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == accesskit::Role::Button)
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+                assert_eq!(clicks.replace(0), 1);
+
+                window.draw(cx).clear(cx);
+                assert!(!hovered.get(), "the button looks hovered");
+                assert_eq!(window.mouse_position(), pointer);
+            });
+        }
+
+        cx.simulate_mouse_move(inside_button, None, crate::Modifiers::default());
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            let update = window.last_a11y_tree_update().unwrap();
-            let (target_node, target_tree) = update
-                .nodes
-                .iter()
-                .find(|(_, node)| node.role() == accesskit::Role::Button)
-                .map(|(id, _)| (*id, update.tree_id))
-                .unwrap();
-            window.handle_a11y_action(
-                accesskit::ActionRequest {
-                    action: accesskit::Action::Click,
-                    target_tree,
-                    target_node,
-                    data: None,
-                },
-                cx,
-            );
-            assert_eq!(clicks.get(), 1);
-
-            window.draw(cx).clear(cx);
-            assert!(!hovered.get(), "the button looks hovered");
-            assert_eq!(window.mouse_position(), pointer);
+            assert!(hovered.get());
         });
     }
 
