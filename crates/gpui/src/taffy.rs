@@ -737,14 +737,7 @@ impl TaffyLayoutEngine {
                                 .is_replaced
                                 .then(|| replaced_element_insets(style, input.parent_size.width));
                             let available_space = if let Some(insets) = insets {
-                                TaffySize {
-                                    width: available_space
-                                        .width
-                                        .map_definite_value(|d| d + insets.width),
-                                    height: available_space
-                                        .height
-                                        .map_definite_value(|d| d + insets.height),
-                                }
+                                replaced_element_space(&input, available_space, insets)
                             } else {
                                 available_space
                             };
@@ -1053,6 +1046,38 @@ impl From<LayoutId> for NodeId {
     fn from(layout_id: LayoutId) -> NodeId {
         layout_id.0
     }
+}
+
+fn replaced_element_space(
+    input: &taffy::LayoutInput,
+    available: TaffySize<TaffyAvailableSpace>,
+    insets: TaffySize<f32>,
+) -> TaffySize<TaffyAvailableSpace> {
+    // Stretch может подставить размер предка даже в known_dimensions.
+    // Без размера родителя процент не вычисляется.
+    let mut resolved = input.parent_size.map(|parent| parent.is_some());
+    if input.sizing_mode == taffy::SizingMode::ContentSize {
+        // В этом режиме Taffy игнорирует стиль и передаёт размер после flex-shrink.
+        resolved = resolved
+            .zip_map(input.known_dimensions, |has_parent, size| {
+                has_parent && size.is_some()
+            })
+            .zip_map(input.known_dimensions_are_definite, |used, definite| {
+                used && definite
+            });
+    }
+
+    available
+        .zip_map(insets, |space, inset| {
+            space.map_definite_value(|d| d + inset)
+        })
+        .zip_map(resolved, |space, resolved| {
+            if resolved {
+                space
+            } else {
+                TaffyAvailableSpace::MaxContent
+            }
+        })
 }
 
 // Процентные отступы по обеим осям вычисляются от ширины родителя.

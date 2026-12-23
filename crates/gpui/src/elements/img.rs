@@ -187,14 +187,38 @@ fn request_intrinsic_image_layout(
     let scale = window.scale_factor();
     let ratio = image_size.width / image_size.height;
     let ratio = (ratio.is_finite() && ratio > 0.).then_some(ratio);
-    let intrinsic = image_size.map(|d| px(crate::util::round_to_device_pixel(d.0, scale) / scale));
+    // Если процент не определён, абсолютные ограничения всё равно действуют.
+    let (extent, min, max) = if by_width {
+        (image_size.width, style.min_size.width, style.max_size.width)
+    } else {
+        (
+            image_size.height,
+            style.min_size.height,
+            style.max_size.height,
+        )
+    };
+    let mut limited = extent;
+    if let Length::Definite(DefiniteLength::Absolute(max)) = max {
+        limited = limited.min(max.to_pixels(window.rem_size()));
+    }
+    if let Length::Definite(DefiniteLength::Absolute(min)) = min {
+        limited = limited.max(min.to_pixels(window.rem_size()));
+    }
+    let fallback = if limited != extent && ratio.is_some() {
+        image_size.map(|d| d * (limited / extent))
+    } else {
+        image_size
+    };
+    let intrinsic = fallback.map(|d| px(crate::util::round_to_device_pixel(d.0, scale) / scale));
     window.request_keyed_measure(
         LayoutRequest {
             style: &style,
             is_replaced: true,
         },
         (intrinsic, ratio, by_width),
-        |key, previous| key == previous,
+        // В ComputeSize Taffy сравнивает только ширину родителя. Одинаковая
+        // высота может быть как результатом stretch, так и вычисленным процентом.
+        |key, previous| key.2 && key == previous,
         |&(intrinsic, ratio, by_width), _, available, _, _, _| {
             let mut size = intrinsic;
             if let Some(ratio) = ratio {
@@ -945,6 +969,76 @@ mod tests {
     }
 
     #[gpui::test]
+    fn percentage_image_remeasures_when_parent_height_changes(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        let measured = Rc::new(RefCell::new(Vec::new()));
+        // Одна и та же высота 300 px приходит как свободное место и как 50% от 600.
+        for fixed in [false, true, false] {
+            let measured = measured.clone();
+            window.draw(point(px(0.), px(0.)), size(px(500.), px(300.)), |_, _| {
+                let row = div().flex().w(px(500.));
+                let row = if fixed { row.h(px(600.)) } else { row };
+                row.child(
+                    img(image.clone())
+                        .h(relative(0.5))
+                        .object_fit(ObjectFit::Fill),
+                )
+                .on_children_prepainted(move |bounds, _, _| {
+                    measured.borrow_mut().push(bounds[0].size);
+                })
+            });
+        }
+        let natural = size(px(40.), px(30.));
+        assert_eq!(
+            *measured.borrow(),
+            [natural, size(px(400.), px(300.)), natural]
+        );
+    }
+
+    #[gpui::test]
+    fn intrinsic_image_size_in_content_sized_flex_parents(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        let row = || {
+            div().flex().child(
+                img(image.clone())
+                    .h(relative(0.5))
+                    .object_fit(ObjectFit::Fill),
+            )
+        };
+        let outer = || div().flex().w(px(800.)).h(px(600.));
+        let viewport = size(px(800.), px(600.));
+        let measured = Rc::new(RefCell::new(Vec::new()));
+        for (available, parent) in [
+            (size(px(500.), px(500.)), row()),
+            (viewport, outer().items_center().child(row())),
+            (
+                viewport,
+                outer().flex_col().items_start().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(img(image.clone()).w_full().object_fit(ObjectFit::Fill)),
+                ),
+            ),
+        ] {
+            let measured = measured.clone();
+            window.draw(point(px(0.), px(0.)), available, |_, _| {
+                parent.on_children_prepainted(move |bounds, _, _| {
+                    measured.borrow_mut().push(bounds[0].size);
+                })
+            });
+        }
+        // Сначала измеряется сама картинка, затем две обёртки по размеру содержимого.
+        assert_eq!(*measured.borrow(), [size(px(40.), px(30.)); 3]);
+    }
+
+    #[gpui::test]
     fn percentage_image_in_block_and_flex_parents(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let image = test_image_with_size(40, 30);
@@ -958,6 +1052,17 @@ mod tests {
                         .object_fit(ObjectFit::Fill),
                 ),
                 size(px(40.), px(30.)),
+            ),
+            (
+                "ограничение высоты при неопределённом проценте",
+                div().flex().child(
+                    img(image.clone())
+                        .h(relative(0.5))
+                        .min_h(px(60.))
+                        .max_h(px(60.))
+                        .object_fit(ObjectFit::Fill),
+                ),
+                size(px(80.), px(60.)),
             ),
             (
                 "сжатие рядом с фиксированным элементом",
