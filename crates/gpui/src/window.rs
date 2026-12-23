@@ -7337,16 +7337,29 @@ impl Window {
 
             // A fractional crop can need samples from both sides of a texel boundary.
             // Beyond the first or last texel center the sampler clamps to the edge color.
-            let needs_mask = |offset: f32, extent: f32, texels: i32| {
+            // При увеличении центр крайнего видимого пикселя находится ближе половины текселя
+            // к границе обрезки, поэтому даже на целой границе нужен соседний тексель.
+            let needs_mask = |offset: f32, extent: f32, texels: i32, drawn: ScaledPixels| {
                 let texels = texels as f32;
                 let start = offset * texels;
                 let end = start + extent * texels;
-                start < texels - 0.5 && end > 0.5 && (start.fract() != 0. || end.fract() != 0.)
+                let fractional = start.fract() != 0. || end.fract() != 0.;
+                let enlarged_crop = drawn.0 > texels && (start > 0. || end < texels);
+                start < texels - 0.5 && end > 0.5 && (fractional || enlarged_crop)
             };
             if data.svg.is_none()
                 && corner_radii == Corners::default()
-                && (needs_mask(x_offset_ratio, width_ratio, tile_width)
-                    || needs_mask(y_offset_ratio, height_ratio, tile_height))
+                && (needs_mask(
+                    x_offset_ratio,
+                    width_ratio,
+                    tile_width,
+                    image_bounds_snapped.size.width,
+                ) || needs_mask(
+                    y_offset_ratio,
+                    height_ratio,
+                    tile_height,
+                    image_bounds_snapped.size.height,
+                ))
             {
                 sprite_bounds = image_bounds_snapped;
                 content_mask.bounds = content_mask.bounds.intersect(&visible_bounds_snapped);

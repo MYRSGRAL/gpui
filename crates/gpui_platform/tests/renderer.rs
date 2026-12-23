@@ -897,6 +897,81 @@ fn image_cover_keeps_both_colors_when_cropping_between_texels() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn image_cover_keeps_bilinear_neighbors_at_whole_texel_crops() -> Result<()> {
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, ImageFrame, IntoElement, ObjectFit,
+        ParentElement as _, Render, RenderImage, Styled as _, StyledImage as _, Window, div, img,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    struct Cover(Arc<RenderImage>);
+
+    impl Render for Cover {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(gpui::white()).child(
+                img(self.0.clone())
+                    .size(px(4.))
+                    .object_fit(ObjectFit::Cover),
+            )
+        }
+    }
+
+    let bytes = [RED, BLUE, RED].map(bgra).concat();
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let target_size = device_size(10, 10);
+    for (id, vertical) in [(1, false), (2, true)] {
+        let (width, height) = if vertical { (1, 3) } else { (3, 1) };
+        let frame = ImageFrame::from_bgra(width, height, bytes.clone(), Duration::ZERO)?;
+        let image = Arc::new(RenderImage::from_frames([frame]));
+        let window = cx.open_window(size(px(8.), px(8.)), |_, cx| cx.new(|_| Cover(image)))?;
+        cx.simulate_window_scale_factor_change(window.into(), 1.25);
+        cx.run_until_parked();
+        let screenshot = cx.capture_screenshot(window.into())?;
+        assert_eq!(screenshot.size(), target_size);
+
+        // Средний тексель занимает область 5×5, а на её краях виден вклад соседей.
+        // Маска полного спрайта сохраняет этот вклад.
+        let tile = insert_image(
+            &*atlas,
+            id,
+            device_size(width as i32, height as i32),
+            &bytes,
+        )?;
+        let mut sprite = square_sprite(tile, 5.).with_premultiplied_alpha();
+        if vertical {
+            sprite.bounds.origin.y = ScaledPixels(-5.);
+            sprite.bounds.size.height = ScaledPixels(15.);
+        } else {
+            sprite.bounds.origin.x = ScaledPixels(-5.);
+            sprite.bounds.size.width = ScaledPixels(15.);
+        }
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 10., 10., gpui::white()));
+        scene.insert_primitive(sprite);
+        scene.finish();
+        let reference = renderer.render_scene_to_image(&scene, target_size)?;
+
+        assert_pixel(&screenshot, 2, 2, BLUE);
+        for along in [0, 4] {
+            let (x, y) = if vertical { (2, along) } else { (along, 2) };
+            let expected = rgba_pixel(&reference, x, y);
+            assert!(expected[0] > TOLERANCE && expected[2] > TOLERANCE);
+            assert_pixel(&screenshot, x, y, expected);
+        }
+        let (x, y) = if vertical { (2, 5) } else { (5, 2) };
+        assert_pixel(&screenshot, x, y, WHITE);
+    }
+    Ok(())
+}
+
 #[test]
 fn alpha_mode_leaves_the_corner_curve_alone() -> Result<()> {
     let mut renderer = headless_renderer()?;
