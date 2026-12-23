@@ -507,3 +507,27 @@ impl From<Transformation> for TimedTransformation {
             .to(transformation)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Easing, TimedTransformation, Transformation, heartbeat, size};
+    use std::time::Duration;
+
+    #[test]
+    fn heartbeat_stays_within_its_exact_limits() {
+        let period = Duration::from_secs(1);
+        let peak = Transformation::scale(size(1024.0, 1024.0));
+        let animation = TimedTransformation::new(period)
+            .to(peak)
+            .with_scale_easing(Easing::Heartbeat);
+
+        assert_eq!(animation.at(Duration::ZERO), Transformation::default());
+        assert_eq!(animation.at(Duration::from_millis(200)), peak);
+        assert_eq!(animation.at(period), Transformation::default());
+
+        assert_eq!(heartbeat(0.0), 0.0);
+        assert_eq!(heartbeat(1.0), 0.0);
+        assert_eq!(heartbeat(0.2), 1.0);
+        assert!(heartbeat(f32::NAN).is_nan());
+    }
+}
