@@ -3083,78 +3083,93 @@ impl WgpuRendererCore {
             return;
         };
         let mut byte_offset = 0usize;
-        let mut texel_offset = offset / INSTANCE_TEXTURE_TEXEL_SIZE;
         while byte_offset < data.len() {
-            let x = (texel_offset % u64::from(*width)) as u32;
-            let y = (texel_offset / u64::from(*width)) as u32;
-            if y >= *height {
-                // The capacity check in write_instance_binding should make this
-                // unreachable. Truncating silently would leave stale bytes in the
-                // texture and draw garbage for the remaining instances.
-                debug_assert!(
-                    false,
-                    "instance texture write out of bounds: row {y} >= height {}",
-                    *height
-                );
-                log::error!(
-                    "instance texture write out of bounds; dropping {} bytes of instance data",
-                    data.len() - byte_offset
-                );
-                return;
-            }
-            let available_texels = u64::from(*width - x);
             let remaining_bytes = data.len() - byte_offset;
-            let complete_texels = remaining_bytes as u64 / INSTANCE_TEXTURE_TEXEL_SIZE;
-            let texels = complete_texels.min(available_texels);
-            if texels > 0 {
-                let byte_count = (texels * INSTANCE_TEXTURE_TEXEL_SIZE) as usize;
-                resources.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x, y, z: 0 },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &data[byte_offset..byte_offset + byte_count],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(byte_count as u32),
-                        rows_per_image: None,
-                    },
-                    wgpu::Extent3d {
-                        width: texels as u32,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                byte_offset += byte_count;
-                texel_offset += texels;
-                continue;
-            }
+            let texel_offset = offset / INSTANCE_TEXTURE_TEXEL_SIZE
+                + byte_offset as u64 / INSTANCE_TEXTURE_TEXEL_SIZE;
+            let (origin, extent, byte_count) = match Self::instance_texture_write(
+                *width,
+                *height,
+                texel_offset,
+                remaining_bytes,
+            ) {
+                Ok(write) => write,
+                Err(y) => {
+                    // При тихом усечении оставшиеся экземпляры прочитали бы старые данные.
+                    debug_assert!(
+                        false,
+                        "instance texture write out of bounds: row {y} >= height {}",
+                        *height
+                    );
+                    log::error!(
+                        "instance texture write out of bounds; dropping {remaining_bytes} bytes of instance data"
+                    );
+                    return;
+                }
+            };
 
-            let mut final_texel = [0; INSTANCE_TEXTURE_TEXEL_SIZE as usize];
-            final_texel[..remaining_bytes].copy_from_slice(&data[byte_offset..]);
+            let mut final_texel;
+            let mut bytes = &data[byte_offset..byte_offset + byte_count];
+            if byte_count < INSTANCE_TEXTURE_TEXEL_SIZE as usize {
+                final_texel = [0; INSTANCE_TEXTURE_TEXEL_SIZE as usize];
+                final_texel[..byte_count].copy_from_slice(bytes);
+                bytes = &final_texel;
+            }
             resources.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture,
                     mip_level: 0,
-                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    origin,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &final_texel,
+                bytes,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(INSTANCE_TEXTURE_TEXEL_SIZE as u32),
-                    rows_per_image: None,
+                    bytes_per_row: Some(extent.width * INSTANCE_TEXTURE_TEXEL_SIZE as u32),
+                    rows_per_image: (extent.height > 1).then_some(extent.height),
                 },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
+                extent,
             );
-            break;
+            byte_offset += byte_count;
         }
+    }
+
+    fn instance_texture_write(
+        width: u32,
+        height: u32,
+        texel_offset: u64,
+        remaining_bytes: usize,
+    ) -> Result<(wgpu::Origin3d, wgpu::Extent3d, usize), u64> {
+        let x = (texel_offset % u64::from(width)) as u32;
+        let y = texel_offset / u64::from(width);
+        if y >= u64::from(height) {
+            return Err(y);
+        }
+
+        let complete_texels = remaining_bytes as u64 / INSTANCE_TEXTURE_TEXEL_SIZE;
+        let copy_width = complete_texels.min(u64::from(width - x)).max(1);
+        let copy_height = if x == 0 {
+            (complete_texels / u64::from(width))
+                .min(u64::from(height) - y)
+                .max(1)
+        } else {
+            1
+        };
+        let byte_count = (copy_width * copy_height * INSTANCE_TEXTURE_TEXEL_SIZE)
+            .min(remaining_bytes as u64) as usize;
+        Ok((
+            wgpu::Origin3d {
+                x,
+                y: y as u32,
+                z: 0,
+            },
+            wgpu::Extent3d {
+                width: copy_width as u32,
+                height: copy_height as u32,
+                depth_or_array_layers: 1,
+            },
+            byte_count,
+        ))
     }
 
     fn reallocate_instance_data(&mut self, capacity: u64) {
@@ -4130,6 +4145,64 @@ mod tests {
     };
     #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn instance_texture_write_groups_complete_rows() {
+        let start_texel = 6;
+        let data_len = 263;
+        let mut byte_offset = 0;
+        for (x, y, width, height, byte_count) in [
+            (2, 1, 2, 1, 32),
+            (0, 2, 4, 3, 192),
+            (0, 5, 2, 1, 32),
+            (2, 5, 1, 1, 7),
+        ] {
+            let texel_offset = start_texel + byte_offset as u64 / INSTANCE_TEXTURE_TEXEL_SIZE;
+            let (origin, extent, written_bytes) = WgpuRendererCore::instance_texture_write(
+                4,
+                8,
+                texel_offset,
+                data_len - byte_offset,
+            )
+            .expect("запись в пределах текстуры");
+            assert_eq!(origin, wgpu::Origin3d { x, y, z: 0 });
+            assert_eq!(
+                extent,
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                }
+            );
+            assert_eq!(written_bytes, byte_count);
+            byte_offset += written_bytes;
+        }
+        assert_eq!(byte_offset, data_len);
+    }
+
+    #[test]
+    fn instance_texture_write_clamps_rows_to_texture_height() {
+        let start_texel = 12;
+        let data_len = 199;
+        let (origin, extent, written_bytes) =
+            WgpuRendererCore::instance_texture_write(4, 5, start_texel, data_len)
+                .expect("запись в пределах текстуры");
+        assert_eq!(origin, wgpu::Origin3d { x: 0, y: 3, z: 0 });
+        assert_eq!(
+            extent,
+            wgpu::Extent3d {
+                width: 4,
+                height: 2,
+                depth_or_array_layers: 1,
+            }
+        );
+        assert_eq!(written_bytes, 128);
+        let texel_offset = start_texel + written_bytes as u64 / INSTANCE_TEXTURE_TEXEL_SIZE;
+        assert_eq!(
+            WgpuRendererCore::instance_texture_write(4, 5, texel_offset, data_len - written_bytes),
+            Err(5)
+        );
+    }
 
     #[cfg(not(target_family = "wasm"))]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
