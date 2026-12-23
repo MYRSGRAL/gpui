@@ -62,14 +62,8 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
                 group_name = Some(meta.value()?.parse()?);
                 Ok(())
             } else if meta.path.is_ident("sample_size") {
-                let value: syn::LitInt = meta.value()?.parse()?;
-                let value = value.base10_parse::<usize>()?;
-                if value == 0 {
-                    return Err(
-                        meta.error("#[gpui::bench] `sample_size` must be greater than zero")
-                    );
-                }
-                sample_size = Some(value);
+                let value = meta.value()?.parse()?;
+                sample_size = Some(parse_sample_size(value)?);
                 Ok(())
             } else {
                 Err(meta.error(
@@ -290,6 +284,19 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
     })
 }
 
+fn parse_sample_size(literal: LitInt) -> syn::Result<usize> {
+    const MIN_SAMPLE_SIZE: usize = 10;
+
+    let value = literal.base10_parse::<usize>()?;
+    if value < MIN_SAMPLE_SIZE {
+        return Err(syn::Error::new(
+            literal.span(),
+            format!("#[gpui::bench] `sample_size` должен быть не меньше {MIN_SAMPLE_SIZE}"),
+        ));
+    }
+    Ok(value)
+}
+
 fn is_std_rng(ty: &Type) -> bool {
     let Type::Path(path) = ty else {
         return false;
@@ -302,4 +309,27 @@ fn is_std_rng(ty: &Type) -> bool {
 
 fn error_to_stream(error: syn::Error) -> TokenStream {
     TokenStream::from(error.into_compile_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LitInt, parse_sample_size};
+
+    #[test]
+    fn sample_size_respects_criterion_minimum() {
+        for input in ["0", "1", "9"] {
+            let literal = syn::parse_str::<LitInt>(input).expect("целочисленный литерал");
+            let error = parse_sample_size(literal).expect_err(input);
+            assert_eq!(
+                error.to_string(),
+                "#[gpui::bench] `sample_size` должен быть не меньше 10",
+                "sample_size = {input}",
+            );
+        }
+
+        for (input, expected) in [("10", 10), ("11", 11)] {
+            let literal = syn::parse_str::<LitInt>(input).expect("целочисленный литерал");
+            assert_eq!(parse_sample_size(literal).expect(input), expected);
+        }
+    }
 }
