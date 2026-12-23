@@ -288,8 +288,8 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_))
-                                    | Length::Auto => Length::Definite(image_size.width.into()),
+                                    Length::Definite(DefiniteLength::Fraction(_)) => Length::Auto,
+                                    Length::Auto => Length::Definite(image_size.width.into()),
                                 };
                             }
 
@@ -303,8 +303,8 @@ impl Element for Img {
                                             .into(),
                                         )
                                     }
-                                    Length::Definite(DefiniteLength::Fraction(_))
-                                    | Length::Auto => Length::Definite(image_size.height.into()),
+                                    Length::Definite(DefiniteLength::Fraction(_)) => Length::Auto,
+                                    Length::Auto => Length::Definite(image_size.height.into()),
                                 };
                             }
 
@@ -314,6 +314,18 @@ impl Element for Img {
                                 && !cx.reduce_motion()
                             {
                                 window.request_animation_frame();
+                            }
+                            // Если процент зависит от ещё не измеренного родителя,
+                            // используем размер изображения только как результат измерения.
+                            if use_intrinsic_size
+                                && (style.size.width == Length::Auto
+                                    || style.size.height == Length::Auto)
+                            {
+                                return window.request_keyed_measured_layout(
+                                    style,
+                                    image_size,
+                                    move |_, _, _, _| image_size,
+                                );
                             }
                         }
                         Some(_err) => {
@@ -891,21 +903,25 @@ mod tests {
     }
 
     #[gpui::test]
-    fn explicit_aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
+    fn aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let image = test_image_with_size(40, 80);
+        let intrinsic = test_image_with_size(40, 30);
+        let with_ratio = || img(ImageSource::Render(image.clone())).aspect_ratio(4. / 3.);
         for element in [
-            img(ImageSource::Render(image.clone())).w(relative(0.5)),
-            img(ImageSource::Render(image.clone())).h(relative(0.5)),
-            img(ImageSource::Render(image.clone())).w(px(120.)),
-            img(ImageSource::Render(image)).h(px(90.)),
+            with_ratio().w(relative(0.5)),
+            with_ratio().h(relative(0.5)),
+            with_ratio().w(px(120.)),
+            with_ratio().h(px(90.)),
+            img(ImageSource::Render(intrinsic.clone())).w(relative(0.5)),
+            img(ImageSource::Render(intrinsic)).h(relative(0.5)),
         ] {
             let container = size(px(240.), px(180.));
             window.draw(point(px(0.), px(0.)), container, |_, _| {
                 div()
                     .w(container.width)
                     .h(container.height)
-                    .child(element.aspect_ratio(4. / 3.).object_fit(ObjectFit::Fill))
+                    .child(element.object_fit(ObjectFit::Fill))
                     .into_any_element()
             });
             window.update(|window, _| {
@@ -918,6 +934,38 @@ mod tests {
                 assert_eq!(
                     sprite.bounds.size,
                     size(px(120.), px(90.)).scale(window.scale_factor())
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn image_keeps_intrinsic_size_when_percentages_cannot_resolve(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(40, 30);
+        for element in [
+            img(image.clone()).w(relative(0.5)),
+            img(image).h(relative(0.5)),
+        ] {
+            window.draw(
+                point(px(0.), px(0.)),
+                crate::AvailableSpace::min_size(),
+                |_, _| {
+                    div()
+                        .child(element.object_fit(ObjectFit::Fill))
+                        .into_any_element()
+                },
+            );
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .unwrap();
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(px(40.), px(30.)).scale(window.scale_factor())
                 );
             });
         }
