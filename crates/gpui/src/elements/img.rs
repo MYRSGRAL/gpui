@@ -166,6 +166,33 @@ pub struct ImgLayoutState {
     replacement: Option<AnyElement>,
 }
 
+// Taffy прибавляет к измеренному содержимому отступы и границы, округляя
+// каждую сторону отдельно. У изображения исходный размер уже включает их.
+fn intrinsic_content_size(
+    image_size: crate::Size<Pixels>,
+    style: &crate::Style,
+    window: &Window,
+) -> crate::Size<Pixels> {
+    use crate::util::{round_stroke_to_device_pixel, round_to_device_pixel};
+
+    let rem = window.rem_size();
+    let scale = window.scale_factor();
+    let padding = style
+        .padding
+        .to_pixels(Default::default(), rem)
+        .map(|p| round_to_device_pixel(p.0, scale));
+    let border = style
+        .border_widths
+        .to_pixels(rem)
+        .map(|b| round_stroke_to_device_pixel(b.0, scale));
+    let inset = padding + border;
+    let outer = image_size.map(|d| round_to_device_pixel(d.0, scale));
+    crate::size(
+        px((outer.width - inset.left - inset.right).max(0.) / scale),
+        px((outer.height - inset.top - inset.bottom).max(0.) / scale),
+    )
+}
+
 impl Element for Img {
     type RequestLayoutState = ImgLayoutState;
     type PrepaintState = Option<Hitbox>;
@@ -315,19 +342,13 @@ impl Element for Img {
                             {
                                 window.request_animation_frame();
                             }
-                            // Если процент пока нельзя вычислить, Taffy берёт размер
-                            // содержимого и сам добавляет отступы и границы.
+                            // Если родитель ещё не измерен, процент пока нельзя вычислить.
                             if use_intrinsic_size
                                 && (style.size.width == Length::Auto
                                     || style.size.height == Length::Auto)
                             {
-                                let rem = window.rem_size();
-                                let insets = style.padding.to_pixels(Default::default(), rem)
-                                    + style.border_widths.to_pixels(rem);
-                                let content_size = crate::size(
-                                    (image_size.width - insets.left - insets.right).max(px(0.)),
-                                    (image_size.height - insets.top - insets.bottom).max(px(0.)),
-                                );
+                                let content_size =
+                                    intrinsic_content_size(image_size, &style, window);
                                 return window.request_keyed_measured_layout(
                                     style,
                                     content_size,
@@ -953,7 +974,7 @@ mod tests {
         for element in [
             img(image.clone()).w(relative(0.5)),
             img(image.clone()).h(relative(0.5)),
-            img(image).w(relative(0.5)).border_2().p(px(3.)),
+            img(image).w(relative(0.5)).border(px(0.4)).p(px(0.4)),
         ] {
             window.draw(
                 point(px(0.), px(0.)),
