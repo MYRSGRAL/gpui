@@ -5,10 +5,9 @@ use std::{borrow::Cow, cell::Cell, fmt, rc::Rc, time::Duration};
 
 use gpui::{
     App, AppContext as _, BenchAppContext, Context, Div, Entity, FontWeight, HitboxBehavior,
-    InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement as _, PlatformInput, Render, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, point, prelude::FluentBuilder as _,
-    px, rgb, size,
+    InteractiveElement as _, IntoElement, Modifiers, MouseMoveEvent, ParentElement as _,
+    PlatformInput, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 
 const WINDOW_WIDTH: f32 = 1280.;
@@ -597,7 +596,7 @@ impl Render for OverlappingHitboxes {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .capture_any_mouse_down(move |_, _, _| callbacks.set(callbacks.get() + 1))
+                    .on_mouse_move(move |_, _, _| callbacks.set(callbacks.get() + 1))
             })),
             HitboxListeners::TopLayer => {
                 const HOVER_HITBOXES: usize = 33;
@@ -618,8 +617,8 @@ impl Render for OverlappingHitboxes {
                             window.insert_hitbox(bounds, HitboxBehavior::Normal)
                         },
                         move |_, hitbox, window, _| {
-                            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
-                                if phase.capture() && hitbox.is_hovered(window) {
+                            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
+                                if phase.bubble() && hitbox.is_hovered(window) {
                                     callbacks.set(callbacks.get() + 1);
                                 }
                             });
@@ -660,15 +659,13 @@ fn bench_overlapping_hitboxes(count: usize, listeners: HitboxListeners, cx: &mut
     });
     cx.run_until_idle();
 
-    let event = MouseDownEvent {
-        button: MouseButton::Left,
+    let event = MouseMoveEvent {
         position: point(px(10.), px(10.)),
+        pressed_button: None,
         modifiers: Modifiers::default(),
-        click_count: 1,
-        first_mouse: false,
     };
     let dispatch = |window: &mut Window, cx: &mut App| {
-        window.dispatch_event(PlatformInput::MouseDown(event.clone()), cx);
+        window.dispatch_event(PlatformInput::MouseMove(event.clone()), cx);
     };
     window.update(&dispatch);
     assert_eq!(callbacks.replace(0), callbacks_per_event);
