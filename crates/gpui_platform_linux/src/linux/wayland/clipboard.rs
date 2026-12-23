@@ -18,13 +18,11 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
+const PREFERRED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
-fn is_utf8_text(mime_type: &str) -> bool {
-    if mime_type == "UTF8_STRING" {
-        return true;
-    }
-
+fn is_utf8_plain_text(mime_type: &str) -> bool {
     let Some((media_type, parameter)) = mime_type.split_once(';') else {
         return false;
     };
@@ -116,10 +114,16 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
+        // Сохраняем прежний выбор, если источник предлагает несколько форматов.
         let mime_type = self
             .mime_types
             .iter()
-            .find(|mime_type| is_utf8_text(mime_type))?;
+            .find(|mime_type| PREFERRED_TEXT_MIME_TYPES.contains(&mime_type.as_str()))
+            .or_else(|| {
+                self.mime_types
+                    .iter()
+                    .find(|mime_type| is_utf8_plain_text(mime_type))
+            })?;
         let bytes = self.read_bytes(connection, mime_type)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
@@ -453,20 +457,25 @@ mod tests {
 
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
-        for mime_type in [
-            "text/plain;charset=UTF-8",
-            "Text/Plain; Charset=\"utf-8\"",
-            "text/plain;charset=utf-8",
-            "UTF8_STRING",
+        let uppercase = "text/plain;charset=UTF-8";
+        let quoted = "Text/Plain; Charset=\"utf-8\"";
+        let lowercase = "text/plain;charset=utf-8";
+        for (offered, expected) in [
+            (&[uppercase][..], uppercase),
+            (&[quoted][..], quoted),
+            (&[uppercase, "UTF8_STRING", lowercase][..], "UTF8_STRING"),
+            (&[quoted, lowercase, "UTF8_STRING"][..], lowercase),
         ] {
-            let mut offer = DataOffer::new(Source(mime_type));
+            let mut offer = DataOffer::new(Source(expected));
             offer.add_mime_type("text/plain;charset=iso-8859-1".into());
             offer.add_mime_type("text/html;charset=utf-8".into());
-            offer.add_mime_type(mime_type.into());
+            for &mime_type in offered {
+                offer.add_mime_type(mime_type.into());
+            }
             assert_eq!(
                 offer.read_text(&connection),
                 Some(ClipboardItem::new_string("Привет\nмир".into())),
-                "{mime_type}"
+                "{offered:?}"
             );
         }
     }
