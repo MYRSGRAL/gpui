@@ -748,6 +748,24 @@ fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
             ..run
         })
         .collect();
+    let empty_runs: Vec<_> = split_runs
+        .iter()
+        .flat_map(|run| {
+            [
+                run.clone(),
+                TextRun {
+                    len: 0,
+                    color: rgb(0xff0000).into(),
+                    ..run.clone()
+                },
+            ]
+        })
+        .collect();
+    let variants = [
+        ("одинаковый стиль", &split_runs),
+        ("разные фоны", &background_runs),
+        ("пустые участки", &empty_runs),
+    ];
     let mut wrapper = text_system.line_wrapper(font, size);
     let mut mismatches = Vec::new();
     for width in [px(100.), px(140.), px(180.)] {
@@ -758,10 +776,7 @@ fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
         ] {
             let (truncated, truncated_runs) =
                 wrapper.truncate_line(text.clone(), width, "…", &runs, truncate_from);
-            for (name, split) in [
-                ("одинаковый стиль", &split_runs),
-                ("разные фоны", &background_runs),
-            ] {
+            for (name, split) in variants {
                 let (actual, _) =
                     wrapper.truncate_line(text.clone(), width, "…", split, truncate_from);
                 if actual != truncated {
@@ -784,10 +799,7 @@ fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
     let width = px(100.);
     let (truncated, truncated_runs) =
         wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", &runs, TruncateFrom::End);
-    for (name, split) in [
-        ("одинаковый стиль", &split_runs),
-        ("разные фоны", &background_runs),
-    ] {
+    for (name, split) in variants {
         let (actual, _) =
             wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", split, TruncateFrom::End);
         if actual != truncated {

@@ -810,7 +810,7 @@ impl LineWrapper {
         let mut fonts = RunFonts::default();
         let mut end = 0;
         let mut previous = None;
-        for run in runs {
+        for run in runs.iter().filter(|run| run.len > 0) {
             end += run.len;
             let font_id = self.text_system.resolve_font(&run.font);
             if let Some((previous_run, previous_font_id)) = previous
