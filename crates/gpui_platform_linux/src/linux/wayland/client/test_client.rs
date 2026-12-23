@@ -59,8 +59,30 @@ impl TestClient {
         at_start: &'static [RegistryEvent],
         later: &'static [RegistryEvent],
     ) -> Self {
+        Self::connect_inner(at_start, later, false)
+    }
+
+    pub(super) fn connect_with_foreground_executor(at_start: &'static [RegistryEvent]) -> Self {
+        Self::connect_inner(at_start, &[], true)
+    }
+
+    fn connect_inner(
+        at_start: &'static [RegistryEvent],
+        later: &'static [RegistryEvent],
+        foreground_executor: bool,
+    ) -> Self {
         let event_loop = EventLoop::try_new().expect("event loop");
-        let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
+        let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+        if foreground_executor {
+            LinuxCommon::register_sources(
+                &common,
+                &event_loop.handle(),
+                main_receiver,
+                power_receiver,
+            )
+            .expect("источники событий Linux");
+        }
         let (client, server) = UnixStream::pair().expect("socket pair");
         let compositor = server.try_clone().expect("the compositor's socket");
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -70,7 +92,7 @@ impl TestClient {
         });
         let wayland = WaylandConnection::attach(
             event_loop.handle(),
-            Rc::new(RefCell::new(common)),
+            common,
             &GraphicalEnvironment::default(),
             Some(client),
             None,

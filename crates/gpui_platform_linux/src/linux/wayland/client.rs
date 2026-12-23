@@ -4501,6 +4501,208 @@ mod tests {
     }
 
     #[test]
+    fn client_inset_after_resize_uses_the_requested_size() {
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+        use zxdg_toplevel_decoration_v1::Mode;
+
+        for (mode, expected) in [
+            (Mode::ServerSide, vec![0, 0, 1000, 700]),
+            (Mode::ClientSide, vec![10, 10, 980, 680]),
+        ] {
+            let mut client = TestClient::connect_with(
+                &[RegistryEvent::Global(100, "zxdg_decoration_manager_v1", 1)],
+                &[],
+            );
+            let mut window = client.open_window();
+            let decoration_manager = client.state().globals.decoration_manager.clone();
+            let decoration = client
+                .last_request(
+                    decoration_manager.expect("a manager").id().protocol_id(),
+                    zxdg_decoration_manager_v1::REQ_GET_TOPLEVEL_DECORATION_OPCODE,
+                )
+                .expect("a decoration")[0];
+            client.emit(
+                decoration,
+                zxdg_toplevel_decoration_v1::EVT_CONFIGURE_OPCODE,
+                &[mode.into()],
+            );
+
+            let surface = window.0.xdg_surface().expect("an xdg_surface").id();
+            client.emit(
+                surface.protocol_id(),
+                xdg_surface::EVT_CONFIGURE_OPCODE,
+                &[1],
+            );
+            assert!(window.0.is_configured());
+
+            window.resize(size(px(1000.), px(700.)));
+            assert_eq!(window.content_size(), size(px(800.), px(600.)));
+            window.set_client_inset(px(10.));
+
+            let geometry = client.last_request(
+                surface.protocol_id(),
+                xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE,
+            );
+            assert_eq!(geometry, Some(expected), "{mode:?}");
+        }
+    }
+
+    fn configure_resize_test_window(
+        client: &TestClient,
+        window: &WaylandWindow,
+        serial: u32,
+        (width, height): (i32, i32),
+        state: xdg_toplevel::State,
+    ) {
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+
+        let surface_id = window.0.surface().id();
+        let toplevel = window.0.toplevel().expect("объект xdg_toplevel");
+        let surface = window.0.xdg_surface().expect("объект xdg_surface");
+        client.send_with_data(
+            &toplevel,
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states: (state as u32).to_ne_bytes().to_vec(),
+            },
+            &surface_id,
+        );
+        client.send_with_data(
+            &surface,
+            xdg_surface::Event::Configure { serial },
+            &surface_id,
+        );
+    }
+
+    #[test]
+    fn client_inset_after_resize_with_a_sizeless_configure() {
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+        use xdg_toplevel::State;
+
+        let mut client = TestClient::connect_with_foreground_executor(&[]);
+        let mut window = client.open_window();
+        configure_resize_test_window(&client, &window, 1, (0, 0), State::Activated);
+        assert!(window.0.is_configured());
+
+        let requested_size = size(px(1000.), px(700.));
+        window.resize(requested_size);
+        configure_resize_test_window(&client, &window, 2, (0, 0), State::Activated);
+        assert_eq!(window.content_size(), size(px(800.), px(600.)));
+
+        client.dispatch();
+        assert_eq!(window.content_size(), requested_size);
+        window.set_client_inset(px(10.));
+
+        let surface = window.0.xdg_surface().expect("объект xdg_surface");
+        let geometry = client.last_request(
+            surface.id().protocol_id(),
+            xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE,
+        );
+        assert_eq!(geometry, Some(vec![10, 10, 980, 680]));
+    }
+
+    #[test]
+    fn queued_resize_respects_compositor_constraints() {
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+        use xdg_toplevel::State;
+        use zxdg_toplevel_decoration_v1::Mode;
+
+        for (state, configured, expected) in [
+            (State::Resizing, (900, 650), (900, 650)),
+            (State::Activated, (800, 600), (1000, 700)),
+        ] {
+            let mut client =
+                TestClient::connect_with_foreground_executor(&[RegistryEvent::Global(
+                    100,
+                    "zxdg_decoration_manager_v1",
+                    1,
+                )]);
+            let mut window = client.open_window();
+            let decoration_manager = client.state().globals.decoration_manager.clone();
+            let decoration = client
+                .last_request(
+                    decoration_manager
+                        .expect("менеджер декораций")
+                        .id()
+                        .protocol_id(),
+                    zxdg_decoration_manager_v1::REQ_GET_TOPLEVEL_DECORATION_OPCODE,
+                )
+                .expect("объект декораций")[0];
+            client.emit(
+                decoration,
+                zxdg_toplevel_decoration_v1::EVT_CONFIGURE_OPCODE,
+                &[Mode::ServerSide.into()],
+            );
+            configure_resize_test_window(&client, &window, 1, (0, 0), State::Activated);
+            assert!(window.0.is_configured());
+
+            let sizes = Rc::new(RefCell::new(Vec::new()));
+            window.on_resize(Box::new({
+                let sizes = sizes.clone();
+                move |size, _| sizes.borrow_mut().push(size)
+            }));
+
+            window.resize(size(px(1000.), px(700.)));
+            configure_resize_test_window(&client, &window, 2, configured, state);
+            client.dispatch();
+
+            let (width, height) = expected;
+            let expected_size = size(px(width as f32), px(height as f32));
+            let surface = window.0.xdg_surface().expect("объект xdg_surface");
+            let geometry = client.last_request(
+                surface.id().protocol_id(),
+                xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE,
+            );
+            assert_eq!(
+                (window.content_size(), geometry, sizes.borrow().as_slice()),
+                (
+                    expected_size,
+                    Some(vec![0, 0, width, height]),
+                    &[expected_size][..]
+                ),
+                "{state:?}",
+            );
+
+            configure_resize_test_window(&client, &window, 3, (1400, 1000), State::Maximized);
+            configure_resize_test_window(&client, &window, 4, (0, 0), State::Activated);
+            assert_eq!(window.content_size(), expected_size, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn queued_resize_only_applies_the_latest_request() {
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+
+        let mut client = TestClient::connect_with_foreground_executor(&[]);
+        let mut window = client.open_window();
+        let surface = window.0.xdg_surface().expect("объект xdg_surface");
+        client.emit(
+            surface.id().protocol_id(),
+            xdg_surface::EVT_CONFIGURE_OPCODE,
+            &[1],
+        );
+
+        let sizes = Rc::new(RefCell::new(Vec::new()));
+        window.on_resize(Box::new({
+            let sizes = sizes.clone();
+            move |size, _| sizes.borrow_mut().push(size)
+        }));
+
+        window.resize(size(px(1000.), px(700.)));
+        let requested_size = size(px(1100.), px(750.));
+        window.resize(requested_size);
+        client.dispatch();
+
+        assert_eq!(*sizes.borrow(), [requested_size]);
+        let geometry = client.last_request(
+            surface.id().protocol_id(),
+            xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE,
+        );
+        assert_eq!(geometry, Some(vec![0, 0, 1100, 750]));
+    }
+
+    #[test]
     fn windows_opened_from_a_popup_belong_to_the_window_below_it() {
         // A window with a menu open, and a submenu open from that menu.
         let popup_parent = |window: &&str| match *window {

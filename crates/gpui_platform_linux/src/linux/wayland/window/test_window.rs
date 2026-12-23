@@ -50,6 +50,7 @@ impl WaylandWindow {
             globals,
             renderer: None,
             bounds,
+            pending_client_resize: None,
             scale: 1.0,
             input_handler: None,
             ime_focus: None,

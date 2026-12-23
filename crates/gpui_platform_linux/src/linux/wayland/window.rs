@@ -129,6 +129,7 @@ pub(super) struct WaylandWindowState {
     /// mustn't outlive the window, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
     bounds: Bounds<Pixels>,
+    pending_client_resize: Option<Size<Pixels>>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
     ime_focus: Option<FocusId>,
@@ -715,6 +716,7 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             bounds,
+            pending_client_resize: None,
             scale: 1.0,
             input_handler: None,
             ime_focus: None,
@@ -1285,6 +1287,13 @@ impl WaylandWindowStatePtr {
                     state.tiling = configure.tiling;
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
+                    // При интерактивном resize заданный размер ограничивает геометрию.
+                    if configure.maximized
+                        || configure.fullscreen
+                        || (configure.resizing && configure.size.is_some())
+                    {
+                        state.pending_client_resize = None;
+                    }
                     // Limit interactive resizes to once per vblank
                     let throttled = configure.resizing && state.resize_throttle;
                     if throttled {
@@ -1306,7 +1315,7 @@ impl WaylandWindowStatePtr {
                             if let Some(size) = configure.size {
                                 state.window_bounds = Bounds {
                                     origin: Point::default(),
-                                    size,
+                                    size: state.pending_client_resize.unwrap_or(size),
                                 };
                             }
                         }
@@ -1930,8 +1939,6 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
 
-        let state_ptr = self.0.clone();
-
         // A popup's placement is the compositor's, so a resize re-runs the positioner and the
         // configure reply drives the buffer resize. Before the first configure the popup is
         // unmapped and cannot reposition, but the initial positioner already carries the size.
@@ -1965,10 +1972,24 @@ impl PlatformWindow for WaylandWindow {
         // controls placement. We also account for client-side decoration insets and tiling.
         state.set_window_geometry(size);
 
+        if state.pending_client_resize.replace(size).is_some() {
+            return;
+        }
+
+        let state_ptr = self.0.clone();
         state
             .globals
             .executor
-            .spawn(async move { state_ptr.resize(size) })
+            .spawn(async move {
+                let mut state = state_ptr.state.borrow_mut();
+                let Some(size) = state.pending_client_resize.take() else {
+                    return;
+                };
+                // Пока запрос ждал, configure мог повторно отправить геометрию текущей поверхности.
+                state.set_window_geometry(size);
+                drop(state);
+                state_ptr.resize(size);
+            })
             .detach();
     }
 
@@ -2435,7 +2456,8 @@ impl PlatformWindow for WaylandWindow {
             state.client_inset = Some(inset);
             // The first configure sets the geometry of a window that is still opening.
             if self.0.is_configured() {
-                state.set_window_geometry(state.bounds.size);
+                let size = state.pending_client_resize.unwrap_or(state.bounds.size);
+                state.set_window_geometry(size);
             }
             update_window(state);
             self.0.request_redraw();
