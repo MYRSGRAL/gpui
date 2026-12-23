@@ -6895,7 +6895,9 @@ mod tests {
         }
     }
 
-    struct TooltipUnderPointer;
+    struct TooltipUnderPointer {
+        hidden: bool,
+    }
 
     impl Render for TooltipUnderPointer {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -6904,14 +6906,15 @@ mod tests {
                     .id("target")
                     .w(px(50.))
                     .h(px(50.))
-                    .tooltip(|_, cx| cx.new(|_| DebuggedTooltip).into()),
+                    .tooltip(|_, cx| cx.new(|_| DebuggedTooltip).into())
+                    .when(self.hidden, |target| target.invisible()),
             )
         }
     }
 
     #[gpui::test]
     fn tooltip_goes_away_when_the_pointer_leaves_the_window(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| TooltipUnderPointer);
+        let (_, cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
         let position = point(px(10.), px(10.));
         let exit = MouseExitEvent {
             position,
@@ -6931,6 +6934,64 @@ mod tests {
             }
             assert_eq!(cx.debug_bounds("tooltip"), None);
         }
+    }
+
+    #[gpui::test]
+    fn long_press_tooltip_clears_after_hidden_owner_loses_touch(cx: &mut TestAppContext) {
+        let (target, cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
+        let touch = |phase| TouchEvent {
+            id: TouchId(1),
+            phase,
+            position: point(px(10.), px(10.)),
+            predicted_position: None,
+            force: None,
+            timestamp: None,
+        };
+        let hide = |cx: &mut VisualTestContext, hidden| {
+            target.update(cx, |target, cx| {
+                target.hidden = hidden;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        for phase in [TouchPhase::Ended, TouchPhase::Cancelled] {
+            cx.simulate_event(touch(TouchPhase::Started));
+            cx.executor().advance_clock(
+                GestureTuning::default().long_press_duration + Duration::from_millis(1),
+            );
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("tooltip").is_some());
+
+            hide(cx, true);
+            cx.simulate_event(touch(phase));
+            assert_eq!(cx.debug_bounds("tooltip"), None);
+            hide(cx, false);
+            assert_eq!(cx.debug_bounds("tooltip"), None);
+        }
+    }
+
+    #[gpui::test]
+    fn long_press_release_leaves_a_new_mouse_tooltip_alone(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
+        let position = point(px(10.), px(10.));
+        let press = |phase| crate::LongPressEvent {
+            phase,
+            start_position: position,
+            position,
+        };
+        cx.simulate_event(press(TouchPhase::Started));
+        assert!(cx.debug_bounds("tooltip").is_some());
+        cx.simulate_event(MouseExitEvent {
+            position,
+            ..Default::default()
+        });
+        assert_eq!(cx.debug_bounds("tooltip"), None);
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tooltip").is_some());
+        cx.simulate_event(press(TouchPhase::Ended));
+        assert!(cx.debug_bounds("tooltip").is_some());
     }
 
     struct ScrollView(Option<AnyElement>);

@@ -144,9 +144,8 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
                         }
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled
-                        if long_press_tooltip_active.replace(false) =>
+                        if long_press_tooltip_active.get() =>
                     {
-                        clear_active_tooltip(&active_tooltip, window);
                         cx.stop_propagation();
                     }
                     TouchPhase::Started
@@ -305,6 +304,7 @@ fn show_tooltip(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    let cleanup_latch = long_press_tooltip_active.as_ref().map(Rc::downgrade);
     let new_tooltip = build_tooltip(window, cx).map(|(view, tooltip_is_hoverable)| {
         let weak_active_tooltip = Rc::downgrade(active_tooltip);
         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
@@ -335,6 +335,30 @@ fn show_tooltip(
             is_hoverable: tooltip_is_hoverable,
         }
     });
+    if let (Some(cleanup_latch), Some(ActiveTooltip::Visible { tooltip, .. })) =
+        (cleanup_latch, new_tooltip.as_ref())
+    {
+        let weak_active_tooltip = Rc::downgrade(active_tooltip);
+        // Пока палец удерживается, мышь может показать другую подсказку на том же элементе.
+        let owner = Rc::downgrade(&tooltip.check_visible_and_update);
+        window.set_long_press_cleanup(move |window| {
+            if let Some(latch) = cleanup_latch.upgrade() {
+                latch.set(false);
+            }
+            if let Some(active_tooltip) = weak_active_tooltip.upgrade() {
+                let is_long_press_tooltip = match active_tooltip.borrow().as_ref() {
+                    Some(
+                        ActiveTooltip::Visible { tooltip, .. }
+                        | ActiveTooltip::WaitingForHide { tooltip, .. },
+                    ) => owner.ptr_eq(&Rc::downgrade(&tooltip.check_visible_and_update)),
+                    None | Some(ActiveTooltip::WaitingForShow { .. }) => false,
+                };
+                if is_long_press_tooltip {
+                    clear_active_tooltip(&active_tooltip, window);
+                }
+            }
+        });
+    }
     let did_show = new_tooltip.is_some();
     *active_tooltip.borrow_mut() = new_tooltip;
     window.refresh();
