@@ -3471,12 +3471,23 @@ fn wrapped_line_bytes(key: &CacheKey, line: &WrappedLineLayout) -> usize {
     key.entry_bytes::<Arc<WrappedLineLayout>>() + arc_bytes::<WrappedLineLayout>() + boundaries
 }
 
+enum LayoutUses {
+    /// Предыдущая история покрывает всю таблицу. Пока диапазоны идут подряд
+    /// с начала, те же записи можно читать прямо из неё.
+    Replay(usize),
+    Recording,
+    /// Отменённые измерения остаются помеченными до конца кадра, но могут
+    /// отсутствовать в истории, которую получит следующий кадр.
+    Truncated,
+}
+
 struct LayoutTable<T> {
     entries: HashMap<Arc<CacheKey>, T, FxBuildHasher>,
     previous: Vec<Arc<CacheKey>>,
     /// Records uses, not just insertions: a cached view can replay a range that
     /// doesn't include the first request for a layout.
     current: Vec<Arc<CacheKey>>,
+    uses: LayoutUses,
 }
 
 impl<T> Default for LayoutTable<T> {
@@ -3485,17 +3496,33 @@ impl<T> Default for LayoutTable<T> {
             entries: HashMap::default(),
             previous: Vec::new(),
             current: Vec::new(),
+            uses: LayoutUses::Recording,
         }
     }
 }
 
 impl<T> LayoutTable<T> {
+    fn current_uses(&self) -> &[Arc<CacheKey>] {
+        match self.uses {
+            LayoutUses::Replay(end) => &self.previous[..end],
+            LayoutUses::Recording | LayoutUses::Truncated => &self.current,
+        }
+    }
+
+    fn materialize_replay(&mut self) {
+        if let LayoutUses::Replay(end) = self.uses {
+            self.uses = LayoutUses::Recording;
+            self.record_range(0..end);
+        }
+    }
+
     fn lookup(
         &mut self,
         key: &CacheKeyRef<'_>,
         recording: bool,
         accepts: impl FnOnce(&T) -> bool,
     ) -> Option<(&CacheKey, &T)> {
+        self.materialize_replay();
         let (key, layout) = self.entries.get_key_value(key)?;
         if !accepts(layout) {
             return None;
@@ -3508,6 +3535,7 @@ impl<T> LayoutTable<T> {
     }
 
     fn insert(&mut self, key: CacheKey, layout: T) -> Arc<CacheKey> {
+        self.materialize_replay();
         let entry = self.entries.entry(Arc::new(key)).insert(layout);
         entry.key().used.store(true, Ordering::Relaxed);
         self.current.push(entry.key().clone());
@@ -3515,14 +3543,36 @@ impl<T> LayoutTable<T> {
     }
 
     fn reuse(&mut self, range: Range<usize>) {
+        if self.previous[range.clone()].is_empty() {
+            return;
+        }
+        if let LayoutUses::Replay(end) = &mut self.uses
+            && range.start == *end
+        {
+            *end = range.end;
+            return;
+        }
+        self.materialize_replay();
+        self.record_range(range);
+    }
+
+    fn record_range(&mut self, range: Range<usize>) {
         for key in &self.previous[range] {
             key.used.store(true, Ordering::Relaxed);
             self.current.push(key.clone());
         }
     }
 
+    fn truncate(&mut self, len: usize) {
+        if len < self.current_uses().len() {
+            self.materialize_replay();
+            self.current.truncate(len);
+            self.uses = LayoutUses::Truncated;
+        }
+    }
+
     fn used_since(&self, start: usize) -> impl Iterator<Item = &T> {
-        self.current[start..]
+        self.current_uses()[start..]
             .iter()
             .filter_map(|key| self.entries.get(key))
     }
@@ -3533,12 +3583,27 @@ impl<T> LayoutTable<T> {
         held: impl Fn(&T) -> bool,
         bytes: impl Fn(&CacheKey, &T) -> usize,
     ) {
+        if let LayoutUses::Replay(end) = &mut self.uses
+            && *end == self.previous.len()
+        {
+            // Состав и порядок не изменились, а метки used не выставлялись.
+            *end = 0;
+            let recent = self.previous.len();
+            if self.previous.capacity() > 1024.max(recent.saturating_mul(4)) {
+                self.previous.shrink_to_fit();
+            }
+            self.shrink(recent);
+            return;
+        }
+        self.materialize_replay();
+        let mut complete = !matches!(self.uses, LayoutUses::Truncated);
         self.entries.retain(|key, layout| {
             if key.used.load(Ordering::Relaxed) {
                 key.used.store(false, Ordering::Relaxed);
                 return true;
             }
             if held(layout) {
+                complete = false;
                 return true;
             }
             *retained_bytes -= bytes(key, layout);
@@ -3547,6 +3612,15 @@ impl<T> LayoutTable<T> {
         let recent = self.previous.len().max(self.current.len());
         std::mem::swap(&mut self.previous, &mut self.current);
         self.current.clear();
+        self.uses = if complete {
+            LayoutUses::Replay(0)
+        } else {
+            LayoutUses::Recording
+        };
+        self.shrink(recent);
+    }
+
+    fn shrink(&mut self, recent: usize) {
         if self.entries.capacity() > 1024.max(self.entries.len().max(recent).saturating_mul(4)) {
             self.entries.shrink_to_fit();
         }
@@ -3913,8 +3987,8 @@ impl LineLayoutCache {
         state.has_layout_index = true;
         LineLayoutIndex {
             font_generation,
-            lines_index: state.lines.current.len(),
-            wrapped_lines_index: state.wrapped_lines.current.len(),
+            lines_index: state.lines.current_uses().len(),
+            wrapped_lines_index: state.wrapped_lines.current_uses().len(),
         }
     }
 
@@ -3959,11 +4033,8 @@ impl LineLayoutCache {
             return;
         }
         let mut state = self.state.borrow_mut();
-        state.lines.current.truncate(index.lines_index);
-        state
-            .wrapped_lines
-            .current
-            .truncate(index.wrapped_lines_index);
+        state.lines.truncate(index.lines_index);
+        state.wrapped_lines.truncate(index.wrapped_lines_index);
     }
 
     pub(super) fn finish_frame(&self) {
@@ -4475,6 +4546,79 @@ mod tests {
         assert_eq!(table.entries.get(&key()), Some(&2));
         table.finish_frame(&mut retained, |_| false, |_, _| 1);
         assert_eq!(retained, 0);
+    }
+
+    #[test]
+    fn consecutive_ranges_reuse_the_history_until_the_first_change() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let runs = [FontRun {
+            len: 1,
+            font_id: FontId(1),
+        }];
+        let shape = |text| Arc::downgrade(&cache.layout_line(text, px(14.), &runs, None));
+        let start = cache.layout_index();
+        let a = shape("a");
+        let middle = cache.layout_index();
+        let b = shape("b");
+        shape("a");
+        let end = cache.layout_index();
+        cache.finish_frame();
+        let history = cache.state.borrow().lines.previous.as_ptr();
+
+        for _ in 0..2 {
+            cache.reuse_layouts(start.clone()..middle.clone());
+            let first = cache.layout_index();
+            assert_eq!(first.lines_index, 1);
+            cache.reuse_layouts(middle.clone()..end.clone());
+            let held = cache.hold_layouts(first);
+            assert_eq!(held._lines.len(), 2);
+            assert!(b.ptr_eq(&Arc::downgrade(&held._lines[0])));
+            assert!(a.ptr_eq(&Arc::downgrade(&held._lines[1])));
+            cache.finish_frame();
+            assert_eq!(cache.state.borrow().lines.previous.as_ptr(), history);
+        }
+
+        cache.reuse_layouts(start..middle);
+        let c = shape("c");
+        cache.finish_frame();
+        assert!(a.upgrade().is_some() && c.upgrade().is_some());
+        assert!(b.upgrade().is_none());
+        cache.finish_frame();
+        assert_eq!(cache.state.borrow().retained_bytes, 0);
+    }
+
+    #[test]
+    fn replay_rechecks_layouts_missing_from_the_recorded_range() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let runs = [FontRun {
+            len: 1,
+            font_id: FontId(1),
+        }];
+        let shape = |text| Arc::downgrade(&cache.layout_line(text, px(14.), &runs, None));
+        let start = cache.layout_index();
+        let a = shape("a");
+        let middle = cache.layout_index();
+        let b = shape("b");
+        let end = cache.layout_index();
+        cache.finish_frame();
+        cache.reuse_layouts(start.clone()..end);
+        let held = cache.hold_layouts(middle.clone());
+        let c = shape("c");
+        cache.truncate_layouts(middle.clone());
+        cache.finish_frame();
+
+        assert!(c.upgrade().is_some());
+        let range = start..middle;
+        cache.reuse_layouts(range.clone());
+        cache.finish_frame();
+        assert!(c.upgrade().is_none());
+        assert!(b.upgrade().is_some());
+        drop(held);
+        cache.reuse_layouts(range);
+        cache.finish_frame();
+        assert!(a.upgrade().is_some());
+        assert!(b.upgrade().is_none());
+        assert_eq!(cache.state.borrow().retained_bytes, measured_bytes(&cache));
     }
 
     #[test]
