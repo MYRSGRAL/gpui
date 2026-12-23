@@ -497,6 +497,7 @@ struct PathData {
 struct PaintedTiles {
     scale: f32,
     mask: Bounds<ScaledPixels>,
+    complete: bool,
     tiles: Weak<PathTiles>,
 }
 
@@ -528,16 +529,27 @@ impl Path {
             && let Some(PaintedTiles {
                 scale: cached_scale,
                 mask: cached_mask,
+                complete,
                 tiles,
             }) = &*last
             && *cached_scale == scale
-            && *cached_mask == mask
             && let Some(tiles) = tiles.upgrade()
         {
-            return tiles;
+            if *cached_mask == mask {
+                return tiles;
+            }
+            // Сужение и расширение маски безопасны, пока обе оставляют
+            // исходный набор тайлов целиком. Проверяем его вне блокировки.
+            if *complete {
+                drop(last);
+                if tiles.all_visible(mask) {
+                    return tiles;
+                }
+            }
         }
 
         let mut tiles = self.bin(scale);
+        let total = tiles.tiles().len();
         tiles.retain_visible(mask);
         let tiles = Arc::new(tiles);
         if Arc::strong_count(&self.data) > 1
@@ -546,6 +558,7 @@ impl Path {
             *last = Some(PaintedTiles {
                 scale,
                 mask,
+                complete: tiles.tiles().len() == total,
                 tiles: Arc::downgrade(&tiles),
             });
         }

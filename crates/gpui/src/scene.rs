@@ -4030,6 +4030,23 @@ mod tests {
         drop(previous);
         drop(next);
         assert!(released.upgrade().is_none());
+        let partial = PaintedPath::scaled(path.clone(), 1.25, right, black().into());
+        assert_eq!(partial, expected);
+
+        let wide = mask(0., 360.).scale(1.);
+        let narrower = mask(0., 340.).scale(1.);
+        let full = PaintedPath::scaled(path.clone(), 1.25, wide, black().into());
+        assert!(full.tile_count() > partial.tile_count());
+        assert_eq!(
+            full,
+            PaintedPath::scaled(build_path(), 1.25, wide, black().into())
+        );
+        let resized = PaintedPath::scaled(path.clone(), 1.25, narrower, black().into());
+        assert!(Arc::ptr_eq(&resized.tiles, &full.tiles));
+        assert_eq!(
+            resized,
+            PaintedPath::scaled(build_path(), 1.25, narrower, black().into())
+        );
         assert_eq!(
             PaintedPath::scaled(path, 1.25, right, black().into()),
             expected
