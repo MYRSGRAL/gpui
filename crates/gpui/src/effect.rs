@@ -23,36 +23,6 @@ pub struct BackdropEffect {
     pub steps: Vec<EffectStep>,
 }
 
-impl BackdropEffect {
-    /// Строит предикат для проверки конфликта доступа к Kept-изображениям при группировке.
-    /// Конфликт возникает, когда оба обращаются к одному Kept-изображению и хотя бы один его записывает.
-    pub fn kept_image_conflicts(&self) -> impl Fn(&Self) -> bool + '_ {
-        let reads: Vec<_> = self.steps.iter().flat_map(EffectStep::kept_reads).collect();
-        let writes: Vec<_> = self
-            .steps
-            .iter()
-            .filter_map(EffectStep::kept_image)
-            .collect();
-        let contains = |images: &[&Rc<EffectImage>], image: &Rc<EffectImage>| {
-            images.iter().any(|other| Rc::ptr_eq(other, image))
-        };
-        move |other| {
-            ((!reads.is_empty() || !writes.is_empty())
-                && other
-                    .steps
-                    .iter()
-                    .filter_map(EffectStep::kept_image)
-                    .any(|image| contains(&reads, image) || contains(&writes, image)))
-                || (!writes.is_empty()
-                    && other
-                        .steps
-                        .iter()
-                        .flat_map(EffectStep::kept_reads)
-                        .any(|image| contains(&writes, image)))
-        }
-    }
-}
-
 /// A shader module. Renderers cache the compiled module by the address of `source`.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectShader {

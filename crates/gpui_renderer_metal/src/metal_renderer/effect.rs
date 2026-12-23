@@ -172,13 +172,39 @@ pub(super) fn groups<T>(items: &[T], reads: impl Fn(&T, &T) -> bool) -> impl Ite
     })
 }
 
+fn kept_conflicts(steps: &[EffectStep]) -> impl Fn(&[EffectStep]) -> bool + '_ {
+    fn accesses(steps: &[EffectStep]) -> impl Iterator<Item = &Rc<EffectImage>> {
+        steps
+            .iter()
+            .flat_map(EffectStep::bindings)
+            .filter_map(|binding| match binding {
+                EffectBinding::Image(image) if matches!(image.contents, EffectContents::Kept) => {
+                    Some(image)
+                }
+                _ => None,
+            })
+    }
+
+    let images: Vec<_> = accesses(steps).collect();
+    let writes: Vec<_> = steps.iter().filter_map(EffectStep::kept_image).collect();
+    move |other| {
+        (!images.is_empty()
+            && other
+                .iter()
+                .filter_map(EffectStep::kept_image)
+                .any(|write| images.iter().any(|image| Rc::ptr_eq(image, write))))
+            || (!writes.is_empty()
+                && accesses(other).any(|image| writes.iter().any(|write| Rc::ptr_eq(write, image))))
+    }
+}
+
 /// Разбивает последовательность на группы без пересечения областей и конфликтов доступа к Kept.
 fn job_groups<'a, 'effect>(jobs: &'a [Job<'effect>]) -> impl Iterator<Item = &'a [Job<'effect>]> {
     groups_by(jobs, |job, earlier| {
         let effect = job.effect;
-        let kept_conflicts = effect.kept_image_conflicts();
+        let kept_conflicts = kept_conflicts(&effect.steps);
         earlier.iter().any(|other| {
-            effect.bounds.intersects(&other.effect.bounds) || kept_conflicts(other.effect)
+            effect.bounds.intersects(&other.effect.bounds) || kept_conflicts(&other.effect.steps)
         })
     })
 }
@@ -1550,6 +1576,54 @@ mod tests {
 
     const SIZE: [u32; 2] = [64, 64];
     const AREA: [f32; 4] = [8., 8., 40., 40.];
+
+    #[test]
+    fn groups_respect_shared_kept_images() {
+        let kept = test_effects::kept_image([16, 64]);
+        let left_writer = test_effects::keep(kept.clone());
+        let left_reader = test_effects::image_over(kept.clone(), [0., 0., 16., 64.], SIZE);
+        let right_reader = test_effects::image_over(kept.clone(), [32., 0., 16., 64.], SIZE);
+        let mut right_writer = test_effects::keep(kept);
+        right_writer.bounds = right_reader.bounds;
+        let mut independent_writer = test_effects::keep(test_effects::kept_image([16, 64]));
+        independent_writer.bounds.origin.x = ScaledPixels(20.);
+        independent_writer.bounds.size.width = ScaledPixels(8.);
+
+        let [
+            left_writer,
+            left_reader,
+            right_reader,
+            right_writer,
+            independent_writer,
+        ] = [
+            &left_writer,
+            &left_reader,
+            &right_reader,
+            &right_writer,
+            &independent_writer,
+        ]
+        .map(|effect| Job {
+            clip: ContentMask {
+                bounds: effect.bounds,
+            },
+            effect,
+        });
+
+        for (left, right, expected) in [
+            (left_writer, right_reader, &[1, 1][..]),
+            (left_reader, right_writer, &[1, 1]),
+            (left_writer, right_writer, &[1, 1]),
+            (left_reader, right_reader, &[2]),
+            (left_writer, independent_writer, &[2]),
+        ] {
+            let sizes: Vec<_> = job_groups(&[left, right]).map(<[_]>::len).collect();
+            assert_eq!(sizes, expected);
+        }
+        let sizes: Vec<_> = job_groups(&[left_writer, independent_writer, right_reader])
+            .map(<[_]>::len)
+            .collect();
+        assert_eq!(sizes, [2, 1]);
+    }
 
     const FILL_TEXTURE: EffectShader = EffectShader {
         label: "test_fill_texture",

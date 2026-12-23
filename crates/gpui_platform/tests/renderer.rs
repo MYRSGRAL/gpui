@@ -1359,27 +1359,6 @@ mod backdrop_effects {
     }
 
     #[test]
-    fn kept_image_accesses_conflict_when_an_effect_writes_a_shared_image() {
-        let kept = test_effects::kept_image([16, 64]);
-        let other_kept = test_effects::kept_image([16, 64]);
-        let writer = test_effects::keep(kept.clone());
-        let reader = test_effects::image_over(kept, [32., 0., 16., 64.], SIZE);
-        let other_writer = test_effects::keep(other_kept.clone());
-        let other_reader = test_effects::image_over(other_kept, [48., 0., 16., 64.], SIZE);
-
-        let conflicts = writer.kept_image_conflicts();
-        assert!(conflicts(&reader));
-        assert!(conflicts(&writer));
-        assert!(!conflicts(&other_reader));
-        assert!(!conflicts(&other_writer));
-
-        let conflicts = reader.kept_image_conflicts();
-        assert!(conflicts(&writer));
-        assert!(!conflicts(&reader));
-        assert!(!conflicts(&other_writer));
-    }
-
-    #[test]
     fn an_effect_draws_only_inside_its_clip() -> Result<()> {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
