@@ -159,6 +159,25 @@ pub(super) struct WaylandWindowState {
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
+const FRACTIONAL_SCALE_DENOMINATOR: f32 = 120.0;
+
+fn toplevel_scale(numerator: u32) -> f32 {
+    let scale = numerator as f32 / FRACTIONAL_SCALE_DENOMINATOR;
+    // Округление масштаба вниз сдвигает границу в полпикселя влево
+    // и при выделении буфера, и при отрисовке правого края окна.
+    if f64::from(scale) * f64::from(FRACTIONAL_SCALE_DENOMINATOR) < f64::from(numerator) {
+        scale.next_up()
+    } else {
+        scale
+    }
+}
+
+fn toplevel_viewport_size(size: Size<Pixels>) -> Size<Pixels> {
+    // set_destination и xdg_surface принимают целые координаты. Раскладка
+    // и буфер должны исходить из того же размера, который получит композитор.
+    size.map(|length| length.floor().max(px(1.0)))
+}
+
 pub(super) enum WaylandSurfaceState {
     Xdg(WaylandXdgSurfaceState),
     LayerShell(WaylandLayerSurfaceState),
@@ -644,6 +663,10 @@ pub(crate) struct WaylandWindowStatePtr {
 }
 
 impl WaylandWindowState {
+    fn has_toplevel_viewport(&self) -> bool {
+        self.viewport.is_some() && self.surface_state.toplevel().is_some()
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
@@ -816,7 +839,15 @@ impl WaylandWindowState {
     pub(super) fn inset(&self) -> Pixels {
         match self.decorations {
             WindowDecorations::Server => px(0.0),
-            WindowDecorations::Client => self.client_inset.unwrap_or(px(0.0)),
+            WindowDecorations::Client => {
+                let inset = self.client_inset.unwrap_or(px(0.0));
+                if self.has_toplevel_viewport() {
+                    // Один и тот же целый отступ при добавлении и вычитании рамки.
+                    inset.round()
+                } else {
+                    inset
+                }
+            }
         }
     }
 }
@@ -1429,7 +1460,12 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            self.rescale(scale as f32 / 120.0);
+            let is_toplevel = self.state.borrow().has_toplevel_viewport();
+            self.rescale(if is_toplevel {
+                toplevel_scale(scale)
+            } else {
+                scale as f32 / FRACTIONAL_SCALE_DENOMINATOR
+            });
             self.request_redraw();
         }
     }
@@ -1684,6 +1720,11 @@ impl WaylandWindowStatePtr {
     pub(crate) fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
         let (size, scale) = {
             let mut state = self.state.borrow_mut();
+            let size = if state.has_toplevel_viewport() {
+                Some(toplevel_viewport_size(size.unwrap_or(state.bounds.size)))
+            } else {
+                size
+            };
             if size.is_none_or(|size| size == state.bounds.size)
                 && scale.is_none_or(|scale| scale == state.scale)
             {
@@ -2947,6 +2988,59 @@ mod popup_anchor_tests {
         let parent = Bounds::new(Point::default(), size(px(400.7), px(300.)));
         let anchor = Bounds::new(point(px(390.), px(0.)), size(px(20.), px(20.)));
         assert_eq!(popup_anchor_rect(anchor, parent), (390, 0, 10, 20));
+    }
+}
+
+#[cfg(test)]
+mod toplevel_scale_tests {
+    use super::{DevicePixels, px, size, toplevel_scale, toplevel_viewport_size};
+
+    #[test]
+    fn fractional_scale_covers_the_last_column_of_the_buffer() {
+        let scale = toplevel_scale(156);
+        let logical_size = size(px(775.0), px(650.0));
+        assert_eq!(
+            logical_size.to_device_pixels(scale),
+            size(DevicePixels(1008), DevicePixels(845))
+        );
+        assert!(775.0 * scale > 1007.5);
+    }
+
+    #[test]
+    fn viewport_and_root_share_the_same_logical_size_before_scaling() {
+        let scale = toplevel_scale(156);
+        for (requested, logical, physical) in [
+            (775.0_f32.next_down(), 774.0, 1006),
+            (775.0, 775.0, 1008),
+            ((1008.5_f64 / 1.3) as f32, 775.0, 1008),
+            (776.0, 776.0, 1009),
+        ] {
+            let viewport = toplevel_viewport_size(size(px(requested), px(650.0)));
+            assert_eq!(viewport.width, px(logical));
+            assert_eq!(
+                viewport.to_device_pixels(scale).width,
+                DevicePixels(physical)
+            );
+            assert_eq!((logical * scale - 0.5).ceil() as i32, physical);
+        }
+    }
+
+    #[test]
+    fn toplevel_sizes_follow_wayland_rounding() {
+        for numerator in 120..=480 {
+            let scale = toplevel_scale(numerator);
+            for length in [1, 5, 15, 75, 650, 774, 775, 776, 1024, 1920, 3840, 8191] {
+                let exact = (length * numerator + 60) / 120;
+                let logical_size = size(px(650.0), px(length as f32));
+                assert_eq!(
+                    logical_size.to_device_pixels(scale).height,
+                    DevicePixels(exact as i32)
+                );
+            }
+        }
+        assert_eq!(toplevel_scale(120), 1.0);
+        assert_eq!(toplevel_scale(150), 1.25);
+        assert_eq!(toplevel_scale(240), 2.0);
     }
 }
 
