@@ -73,7 +73,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    quad_base: u32,
 }
 
 const DEPTH32_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -253,6 +253,7 @@ struct InstanceAllocation {
 
 struct InstanceBindings {
     quads: InstanceBinding,
+    quad_range: Range<usize>,
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
     // При нескольких областях геометрия загружается один раз для всех проходов.
@@ -262,6 +263,15 @@ struct InstanceBindings {
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
     single_scissor: bool,
+}
+
+impl InstanceBindings {
+    fn quad_instance_range(&self, range: Range<usize>) -> Range<usize> {
+        let local = |index: usize| {
+            index.clamp(self.quad_range.start, self.quad_range.end) - self.quad_range.start
+        };
+        local(range.start)..local(range.end)
+    }
 }
 
 struct CompactedInstances<T> {
@@ -341,6 +351,8 @@ impl<T: Copy> CompactedInstances<T> {
 }
 
 struct InstanceSlices<'a> {
+    quads: &'a [gpui::Quad],
+    quad_base: usize,
     shadows: &'a [gpui::Shadow],
     underlines: &'a [gpui::Underline],
     monochrome_sprites: &'a [gpui::MonochromeSprite],
@@ -351,6 +363,8 @@ struct InstanceSlices<'a> {
 impl<'a> InstanceSlices<'a> {
     fn from_scene(scene: &'a Scene) -> Self {
         Self {
+            quads: &scene.quads,
+            quad_base: 0,
             shadows: &scene.shadows,
             underlines: &scene.underlines,
             monochrome_sprites: &scene.monochrome_sprites,
@@ -363,6 +377,7 @@ impl<'a> InstanceSlices<'a> {
 #[derive(Default)]
 struct InstanceScratch {
     active: bool,
+    quad_range: Range<usize>,
     shadows: CompactedInstances<gpui::Shadow>,
     underlines: CompactedInstances<gpui::Underline>,
     monochrome_sprites: CompactedInstances<gpui::MonochromeSprite>,
@@ -373,6 +388,22 @@ struct InstanceScratch {
 impl InstanceScratch {
     fn prepare(&mut self, scene: &Scene, regions: &[DamageRect]) {
         self.active = true;
+        self.quad_range = match regions {
+            [region] => {
+                let mut visible =
+                    scene.quads.iter().enumerate().filter(|(_, quad)| {
+                        region.intersects_clipped(quad.bounds, &quad.content_mask)
+                    });
+                match visible.next() {
+                    Some((first, _)) => {
+                        let last = visible.next_back().map_or(first, |(index, _)| index);
+                        first..last + 1
+                    }
+                    None => 0..0,
+                }
+            }
+            _ => 0..scene.quads.len(),
+        };
         self.shadows
             .prepare(&scene.shadows, regions, |shadow, region| {
                 region.intersects_clipped(shadow.bounds, &shadow.content_mask)
@@ -403,6 +434,8 @@ impl InstanceScratch {
 
     fn slices<'a>(&'a self, scene: &'a Scene) -> InstanceSlices<'a> {
         InstanceSlices {
+            quads: &scene.quads[self.quad_range.clone()],
+            quad_base: self.quad_range.start,
             shadows: self.shadows.items_or(&scene.shadows),
             underlines: self.underlines.items_or(&scene.underlines),
             monochrome_sprites: self.monochrome_sprites.items_or(&scene.monochrome_sprites),
@@ -2254,9 +2287,9 @@ impl WgpuRendererCore {
             path_paint_base: instance_bindings.path_tiles.paint_base,
             path_curve_base: instance_bindings.path_tiles.curve_base,
             depth_scale,
-            quad_count: scene.quads.len() as u32,
+            quad_count: instance_bindings.quad_range.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            pad: 0,
+            quad_base: instance_bindings.quad_range.start as u32,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -2271,9 +2304,6 @@ impl WgpuRendererCore {
             .context("depth texture missing")?
             .view
             .clone();
-        // Quads are written first, so their instance indices are their
-        // indices in `scene.quads` on both transports, which the quad depths
-        // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
         let mut encoder =
@@ -2451,6 +2481,7 @@ impl WgpuRendererCore {
                 match batch {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
+                        let range = instance_bindings.quad_instance_range(range);
                         if range.is_empty() {
                             continue;
                         }
@@ -2461,7 +2492,7 @@ impl WgpuRendererCore {
                                 .quads
                                 .as_ref()
                                 .expect("quads pipeline compiled"),
-                            &scene.quads,
+                            &scene.quads[instance_bindings.quad_range.clone()],
                             range,
                             damage_rect,
                             |quad| {
@@ -2760,6 +2791,8 @@ impl WgpuRendererCore {
         instance_bindings: &InstanceBindings,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
+        let quads = &quads[instance_bindings.quad_range.clone()];
+        let range = instance_bindings.quad_instance_range(range);
         self.draw_opaque_quad_pipeline(
             quads,
             range.clone(),
@@ -2911,7 +2944,6 @@ impl WgpuRendererCore {
             scratch.prepare(scene, &regions);
             let slices = scratch.slices(scene);
             let result = self.write_instances_with_paths(
-                scene,
                 &path_scratch,
                 shared_paths,
                 instance_offset,
@@ -2923,7 +2955,6 @@ impl WgpuRendererCore {
         } else {
             self.instance_scratch.active = false;
             self.write_instances_with_paths(
-                scene,
                 &path_scratch,
                 shared_paths,
                 instance_offset,
@@ -2938,20 +2969,20 @@ impl WgpuRendererCore {
 
     fn write_instances_with_paths(
         &mut self,
-        scene: &Scene,
         path_scratch: &PathScratch,
         shared_paths: Option<Vec<bool>>,
         instance_offset: &mut u64,
         slices: InstanceSlices<'_>,
         single_scissor: bool,
     ) -> Result<InstanceBindings> {
-        self.prepare_instance_data_for_frame(scene, path_scratch, &slices)?;
+        self.prepare_instance_data_for_frame(path_scratch, &slices)?;
         Ok(InstanceBindings {
             quads: self.write_instance_binding(
                 "quads_bind_group",
                 instance_offset,
-                &scene.quads,
+                slices.quads,
             )?,
+            quad_range: slices.quad_base..slices.quad_base + slices.quads.len(),
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
                 instance_offset,
@@ -3170,20 +3201,15 @@ impl WgpuRendererCore {
 
     #[cfg(test)]
     fn frame_instance_data_bytes(&self, scene: &Scene, path_scratch: &PathScratch) -> Option<u64> {
-        self.frame_instance_data_bytes_for_slices(
-            scene,
-            path_scratch,
-            &InstanceSlices::from_scene(scene),
-        )
+        self.frame_instance_data_bytes_for_slices(path_scratch, &InstanceSlices::from_scene(scene))
     }
 
     fn frame_instance_data_bytes_for_slices(
         &self,
-        scene: &Scene,
         path_scratch: &PathScratch,
         slices: &InstanceSlices<'_>,
     ) -> Option<u64> {
-        let offset = self.advance_primitive_offset(0, &scene.quads)?;
+        let offset = self.advance_primitive_offset(0, slices.quads)?;
         let offset = self.advance_primitive_offset(offset, slices.shadows)?;
         let offset = self.advance_path_offset(offset, path_scratch)?;
         let offset = self.advance_primitive_offset(offset, slices.underlines)?;
@@ -3194,12 +3220,10 @@ impl WgpuRendererCore {
 
     fn prepare_instance_data_for_frame(
         &mut self,
-        scene: &Scene,
         path_scratch: &PathScratch,
         slices: &InstanceSlices<'_>,
     ) -> Result<()> {
-        let Some(required_bytes) =
-            self.frame_instance_data_bytes_for_slices(scene, path_scratch, slices)
+        let Some(required_bytes) = self.frame_instance_data_bytes_for_slices(path_scratch, slices)
         else {
             self.low_instance_usage_frames = 0;
             self.peak_low_instance_bytes = 0;
@@ -5979,6 +6003,84 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn wgpu_partial_redraw_trims_quads_without_changing_depth() -> anyhow::Result<()> {
+        let viewport = device_size(96, 24);
+        let damage = Bounds::new(
+            Point::new(DevicePixels(36), DevicePixels(2)),
+            device_size(24, 20),
+        );
+        let make_scene = |color| {
+            let mut scene = Scene::default();
+            for x in [0., 8., 16., 24.] {
+                scene.insert_primitive(test_quad(x, 4., 6., 16., gpui::green()));
+            }
+            let bounds = scaled_bounds(36., 10., 24., 3.);
+            scene.insert_primitive(Underline {
+                order: 0,
+                wave_thickness: 3.0.into(),
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: gpui::white(),
+                thickness: 3.0.into(),
+                wavy: Default::default(),
+            });
+            scene.insert_primitive(test_quad(40., 4., 16., 16., color));
+            scene.insert_primitive(test_quad(48., 5., 8., 14., gpui::green().opacity(0.5)));
+            scene.finish();
+            assert_eq!(scene.quads.len(), 6);
+            scene
+        };
+        for uses_texture in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            let before = renderer.render_scene_to_image(&make_scene(gpui::red()), viewport)?;
+            let quad_binding = renderer.core.resources().instance_bind_groups["quads_bind_group"]
+                .2
+                .clone();
+            let scene = make_scene(gpui::blue());
+            assert!(scene.quads[3].order <= scene.underlines[0].order);
+            assert!(scene.underlines[0].order < scene.quads[4].order);
+            renderer.render_scene_damaged(&scene, viewport, Some(damage))?;
+            assert_eq!(
+                renderer.core.resources().instance_bind_groups["quads_bind_group"].2,
+                quad_binding
+            );
+            let partial = renderer.read_image()?;
+            let full = renderer.render_scene_to_image(&scene, viewport)?;
+            for x in [42, 52] {
+                assert_ne!(before.pixels()[11 * 96 + x], full.pixels()[11 * 96 + x]);
+            }
+            assert_images_within(&partial, &full, 0, "частичная отрисовка прямоугольников");
+
+            let mut grid = Scene::default();
+            for (x, y) in [(0., 4.), (24., 4.), (48., 12.), (72., 4.), (88., 4.)] {
+                grid.insert_primitive(test_quad(x, y, 8., 8., gpui::red()));
+            }
+            grid.finish();
+            for (scissors, expected_range) in [
+                ([None].as_slice(), 0..5),
+                (&[Some((72, 4, 8, 8))], 3..4),
+                (&[Some((36, 4, 4, 8))], 0..0),
+                (&[Some((24, 4, 56, 8))], 1..4),
+                (&[Some((0, 4, 8, 8)), Some((72, 4, 8, 8))], 0..5),
+            ] {
+                let mut offset = 0;
+                let bindings =
+                    renderer
+                        .core
+                        .write_instances_for_scissors(&grid, &mut offset, scissors)?;
+                let expected = renderer
+                    .core
+                    .advance_primitive_offset(0, &grid.quads[expected_range.clone()]);
+                assert_eq!(Some(offset), expected);
+                assert_eq!(bindings.quad_range, expected_range);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn wgpu_partial_redraw_uploads_only_the_needed_sprite_range() -> anyhow::Result<()> {
         use gpui::{AtlasKey, PlatformAtlas as _, RenderSvgParams, TransformationMatrix};
 
@@ -6537,7 +6639,6 @@ mod tests {
             assert_eq!(scratch.polychrome_sprites.items.len(), 2);
             assert_eq!(
                 renderer.core.frame_instance_data_bytes_for_slices(
-                    &scene_a,
                     &PathScratch::default(),
                     &scratch.slices(&scene_a),
                 ),
@@ -7070,9 +7171,9 @@ fn fs_main() -> @location(0) vec4<f32> {
                 path_paint_base: instance_bindings.path_tiles.paint_base,
                 path_curve_base: instance_bindings.path_tiles.curve_base,
                 depth_scale,
-                quad_count: count as u32,
+                quad_count: instance_bindings.quad_range.len() as u32,
                 premultiplied_alpha: self.core.resources().pipelines.premultiplied_alpha as u32,
-                pad: 0,
+                quad_base: instance_bindings.quad_range.start as u32,
             };
             self.core.resources().queue.write_buffer(
                 &self.core.resources().globals_buffer,

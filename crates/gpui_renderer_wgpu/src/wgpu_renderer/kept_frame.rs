@@ -122,8 +122,8 @@ const MAX_UNCOVERED: usize = 8;
 pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; MAX_UNCOVERED]> {
     let (x, y, width, height) = scissor;
     // Left, top, right and bottom edges.
-    let mut open: SmallVec<[[f32; 4]; MAX_UNCOVERED]> =
-        smallvec![[x as f32, y as f32, (x + width) as f32, (y + height) as f32]];
+    let region = [x as f32, y as f32, (x + width) as f32, (y + height) as f32];
+    let mut open: SmallVec<[[f32; 4]; MAX_UNCOVERED]> = smallvec![region];
     for quad in quads {
         if open.is_empty() {
             break;
@@ -144,6 +144,13 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
             area.right().0.floor(),
             area.bottom().0.floor(),
         ];
+        if area[2] <= region[0]
+            || area[3] <= region[1]
+            || area[0] >= region[2]
+            || area[1] >= region[3]
+        {
+            continue;
+        }
         let mut rest = SmallVec::<[[f32; 4]; MAX_UNCOVERED]>::new();
         for part in &open {
             let [left, top, right, bottom] = *part;
@@ -542,6 +549,16 @@ mod tests {
         };
         assert_eq!(open(&[sidebar, glass, rounded]), [(40, 20, 70, 60)]);
         assert_eq!(open(&[sidebar, masked]), [(90, 20, 20, 60)]);
+
+        let outside = [
+            rectangle(0.0, 20.0, 10.75, 60.0, gpui::white()),
+            rectangle(10.0, 0.0, 100.0, 20.75, gpui::white()),
+            rectangle(109.25, 20.0, 40.0, 60.0, gpui::white()),
+            rectangle(10.0, 79.25, 100.0, 20.0, gpui::white()),
+        ];
+        assert_eq!(open(&outside), [(10, 20, 100, 60)]);
+        let crossing = rectangle(109.0, 20.0, 40.0, 60.0, gpui::white());
+        assert_eq!(open(&[crossing]), [(10, 20, 99, 60)]);
 
         let hole = [
             rectangle(0.0, 0.0, 200.0, 40.5, gpui::white()),

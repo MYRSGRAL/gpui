@@ -84,7 +84,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    quad_base: u32,
 }
 
 struct GammaParams {
@@ -616,7 +616,7 @@ fn is_shaped(quad: Quad) -> bool {
 const CULLED_POSITION: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);
 
 fn quad_depth(quad_id: u32) -> f32 {
-    return saturate(f32(quad_id + 1u) * globals.depth_scale);
+    return saturate(f32(globals.quad_base + quad_id + 1u) * globals.depth_scale);
 }
 
 fn has_opaque_fill(quad: Quad) -> bool {
