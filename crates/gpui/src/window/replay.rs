@@ -1,13 +1,14 @@
 use crate::window::frame_records::FrameRecordId;
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels, Size,
-    TextStyle, Window, WindowAppearance,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels,
+    SharedString, Size, TextStyle, Window, WindowAppearance,
 };
 use gpui_util::collections::FxHashSet;
 
 struct ViewRecording {
     record: FrameRecordId,
     cache_key: Option<ViewCacheKey>,
+    deferred_parent_depth: Option<u32>,
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
 }
@@ -27,6 +28,35 @@ struct ViewCacheKey {
 }
 
 impl Window {
+    fn deferred_groups_match(
+        &self,
+        record: FrameRecordId,
+        parent_depth: u32,
+        inherited: &dyn Fn(&SharedString) -> Option<bool>,
+    ) -> bool {
+        let frame = &self.rendered_frame;
+        frame.records.deferred_groups_match(record, |id| {
+            let draw = &frame.deferred_draws[id];
+            let Some(record) = draw.record else {
+                return false;
+            };
+            let lookup = |name: &SharedString| {
+                draw.groups
+                    .iter()
+                    .rev()
+                    .find(|group| group.depth > parent_depth && group.name == *name)
+                    .map(|group| group.contains_mouse)
+                    .or_else(|| inherited(name))
+            };
+            frame
+                .records
+                .outer_groups_match(record, 0, &|id| id.is_hovered(self), &|name| {
+                    lookup(name).map(|inside| (0, inside))
+                })
+                && self.deferred_groups_match(record, 0, &lookup)
+        })
+    }
+
     #[inline(never)]
     pub(crate) fn prepaint_view(
         &mut self,
@@ -69,12 +99,24 @@ impl Window {
                     && !window.in_invisible_element
                     && !window.is_a11y_active()
                     && !window.is_view_dirty(entity_id)
+                    && recording.deferred_parent_depth.is_none_or(|depth| {
+                        depth == window.rendered_frame.records.depth() as u32
+                            && window.deferred_groups_match(recording.record, depth, &|name| {
+                                window
+                                    .prepaint_group_hover
+                                    .iter()
+                                    .rev()
+                                    .find(|group| group.name == *name)
+                                    .map(|group| group.contains_mouse)
+                            })
+                    })
                 {
                     window.reuse_prepaint_record(recording.record);
                     cx.replay_accessed_entities(&recording.accessed_entities);
                     return None;
                 }
 
+                let first_draw = window.rendered_frame.active_deferred_draws.len();
                 let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
                     cx.detect_accessed_entities(|cx| {
                         let mut element = render(window, cx);
@@ -91,6 +133,9 @@ impl Window {
                 *slot = Some(ViewRecording {
                     record,
                     cache_key: Some(cache_key),
+                    deferred_parent_depth: (window.rendered_frame.active_deferred_draws.len()
+                        > first_draw)
+                        .then(|| window.rendered_frame.records.depth() as u32),
                     accessed_entities,
                 });
                 Some(element)

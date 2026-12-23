@@ -1683,6 +1683,29 @@ impl FrameRecords {
         ControlFlow::Continue(())
     }
 
+    pub(super) fn deferred_groups_match(
+        &self,
+        id: FrameRecordId,
+        mut matches: impl FnMut(DeferredDrawId) -> bool,
+    ) -> bool {
+        if self.outer_groups.is_empty() || self.deferred_draws.is_empty() {
+            return true;
+        }
+        self.walk_sparse_rev(
+            id,
+            |record| &record.prepaint_children,
+            &self.deferred_draws,
+            &mut |_, _, draw| {
+                if matches(*draw) {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            },
+        )
+        .is_continue()
+    }
+
     pub(crate) fn deferred_draws_in(&self, id: FrameRecordId, out: &mut Vec<DeferredDrawId>) {
         if self.deferred_draws.is_empty() {
             return;

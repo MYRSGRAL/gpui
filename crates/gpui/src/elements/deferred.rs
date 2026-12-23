@@ -1061,6 +1061,79 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_deferred_content_follows_outer_group_changes(cx: &mut TestAppContext) {
+        struct Panel {
+            renders: Rc<Cell<usize>>,
+            shadow: bool,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size_full().child(deferred(
+                    div()
+                        .size(px(20.))
+                        .when(self.shadow, |inner| inner.group("row"))
+                        .child(deferred(group_styled_square())),
+                ))
+            }
+        }
+
+        struct Root {
+            panel: Entity<Panel>,
+            grouped: bool,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(100.))
+                    .when(self.grouped, |root| root.group("row"))
+                    .child(
+                        self.panel
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+            }
+        }
+
+        for shadow in [true, false] {
+            let renders = Rc::new(Cell::new(0));
+            let (root, cx) = cx.add_window_view(|_, cx| Root {
+                panel: cx.new(|_| Panel {
+                    renders: renders.clone(),
+                    shadow,
+                }),
+                grouped: true,
+            });
+            cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+            for grouped in [true, false, false, true, true] {
+                let before = renders.get();
+                let changed = root.update(cx, |root, cx| {
+                    let changed = root.grouped != grouped;
+                    root.grouped = grouped;
+                    cx.notify();
+                    changed
+                });
+                cx.run_until_parked();
+                let colors = cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    painted_colors_at(window, point(px(10.), px(10.)))
+                });
+                let expected = if grouped && !shadow {
+                    crate::blue()
+                } else {
+                    crate::red()
+                };
+                assert_eq!(colors, [expected], "grouped={grouped} shadow={shadow}");
+                if shadow || !changed {
+                    assert_eq!(renders.get(), before);
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     fn deferred_children_of_a_reused_view_follow_an_outer_group(cx: &mut TestAppContext) {
         struct Panel(Rc<Cell<usize>>);
 

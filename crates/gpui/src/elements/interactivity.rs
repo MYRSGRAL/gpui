@@ -2582,7 +2582,7 @@ impl Interactivity {
                         .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
-                self.paint_hover_group_handler(window, cx);
+                self.paint_hover_group_handler(element_state.as_deref(), window, cx);
 
                 if style.visibility == Visibility::Hidden {
                     // A hover or an active style can show the element, or be what hides it.
@@ -3412,13 +3412,16 @@ impl Interactivity {
         }
     }
 
-    fn paint_hover_group_handler(&self, window: &mut Window, cx: &mut App) {
-        let group_hitbox = self
-            .group_hover_style
-            .as_ref()
-            .and_then(|group_hover| GroupHitboxes::get(&group_hover.group, window, cx));
-
-        if let Some(group_hitbox) = group_hitbox {
+    fn paint_hover_group_handler(
+        &self,
+        element_state: Option<&InteractiveElementState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(group_hover) = &self.group_hover_style else {
+            return;
+        };
+        if let Some(group_hitbox) = GroupHitboxes::get(&group_hover.group, window, cx) {
             let was_hovered = group_hitbox.is_hovered(window);
             let current_view = window.current_view();
             window.on_hover_input(move |window, cx| {
@@ -3427,6 +3430,12 @@ impl Interactivity {
                     cx.notify(current_view);
                 }
             });
+        } else if let Some(hover) = element_state.and_then(|state| state.hover_state.as_ref())
+            && hover.borrow().group
+        {
+            hover.borrow_mut().group = false;
+            let current_view = window.current_view();
+            window.defer(cx, move |_, cx| cx.notify(current_view));
         }
     }
 
@@ -3588,7 +3597,9 @@ impl Interactivity {
                     GroupHitboxes::get(&group_hover.group, window, cx)
                 {
                     !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
-                } else if let Some(element_state) = element_state {
+                } else if !window.invalidator.is_paint()
+                    && let Some(element_state) = element_state
+                {
                     !window.last_input_was_touch()
                         && !window.last_input_was_keyboard()
                         && !window.pointer_left
@@ -5758,6 +5769,40 @@ mod tests {
         cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
         cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
         assert_eq!(*drops.borrow(), [("first", 7), ("second", 7)]);
+    }
+
+    #[gpui::test]
+    fn removing_a_group_restores_the_hidden_child_layout(cx: &mut TestAppContext) {
+        struct Row {
+            grouped: bool,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(100.))
+                    .when(self.grouped, |row| row.group("row"))
+                    .child(
+                        div()
+                            .id("badge")
+                            .debug_selector(|| "badge".into())
+                            .size(px(20.))
+                            .invisible()
+                            .group_hover("row", |style| style.visible().size(px(40.))),
+                    )
+            }
+        }
+
+        let (row, cx) = cx.add_window_view(|_, _| Row { grouped: true });
+        cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("badge").unwrap().size.width, px(40.));
+        row.update(cx, |row, cx| {
+            row.grouped = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("badge").unwrap().size.width, px(20.));
     }
 
     struct GroupHoverTestView {
