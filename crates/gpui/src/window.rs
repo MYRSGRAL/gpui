@@ -7013,6 +7013,20 @@ impl Window {
             .snapped_border(layout_id, self.scale_factor())
     }
 
+    pub(crate) fn element_content_bounds(&mut self) -> Bounds<Pixels> {
+        let layout_id = self
+            .prepaint_layout_id
+            .expect("границы содержимого доступны во время prepaint");
+        let scale_factor = self.scale_factor();
+        let mut bounds = self
+            .layout_engine
+            .as_mut()
+            .unwrap()
+            .snapped_content_bounds(layout_id, scale_factor);
+        bounds.origin += self.pixel_snap_point(self.element_offset());
+        bounds
+    }
+
     pub(crate) fn element_scrollbar_gutter(&self) -> Size<Pixels> {
         let layout_id = self
             .prepaint_layout_id

@@ -874,6 +874,24 @@ impl TaffyLayoutEngine {
         self.absolute_layout(id, scale_factor).bounds
     }
 
+    pub(crate) fn snapped_content_bounds(
+        &mut self,
+        id: LayoutId,
+        scale_factor: f32,
+    ) -> Bounds<Pixels> {
+        let outer_origin = self.absolute_layout(id, scale_factor).outer_origin;
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        // Округляем края после применения обоих отступов, как для обычного дочернего элемента.
+        let insets = layout.padding + layout.border;
+        let origin = outer_origin
+            + Point {
+                x: insets.left,
+                y: insets.top,
+            };
+        let size = Size::<f32>::from(layout.size - insets.sum_axes()).map(|length| length.max(0.));
+        Self::snap_absolute_bounds(origin, size, scale_factor)
+    }
+
     pub(crate) fn layout_is_hidden(&self, id: LayoutId) -> bool {
         self.taffy.style(id.into()).expect(EXPECT_MESSAGE).display == taffy::Display::None
     }
@@ -974,17 +992,25 @@ impl TaffyLayoutEngine {
             None => layout_location,
         };
 
-        let outer_far = outer_origin + Point::from(layout_size);
-        let snapped_bounds = Bounds::from_corners(
-            outer_origin.map(round_half_toward_zero),
-            outer_far.map(round_half_toward_zero),
-        );
         let layout = AbsoluteLayout {
-            bounds: (snapped_bounds / scale_factor).map(Pixels),
+            bounds: Self::snap_absolute_bounds(outer_origin, layout_size, scale_factor),
             outer_origin,
         };
         self.absolute_layouts.insert(id, layout);
         layout
+    }
+
+    fn snap_absolute_bounds(
+        origin: Point<f32>,
+        size: Size<f32>,
+        scale_factor: f32,
+    ) -> Bounds<Pixels> {
+        let far = origin + Point::from(size);
+        let bounds = Bounds::from_corners(
+            origin.map(round_half_toward_zero),
+            far.map(round_half_toward_zero),
+        );
+        (bounds / scale_factor).map(Pixels)
     }
 }
 

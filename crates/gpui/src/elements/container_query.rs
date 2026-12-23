@@ -92,8 +92,7 @@ impl Element for ContainerQuery {
             return None;
         }
         let render = self.render.take()?;
-        let insets = window.element_border() + window.element_padding();
-        let content_bounds = bounds.extend(insets.map(|inset| -*inset));
+        let content_bounds = window.element_content_bounds();
         let clip = window.overflow_clip(bounds, style);
         let invisible = style.visibility == Visibility::Hidden;
         window.with_invisible_contents(invisible, |window| {
@@ -152,7 +151,7 @@ mod tests {
     use super::ContainerQuery;
     use crate::{
         Bounds, ScaledPixels, TestAppContext, black, canvas, container_query, div, point,
-        prelude::*, px, red, size,
+        prelude::*, px, red, relative, rems, size,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -233,6 +232,66 @@ mod tests {
             Some(Bounds::new(point(px(6.), px(12.)), size(px(38.), px(36.))))
         );
         assert_eq!(queried_size.get(), Some(size(px(38.), px(36.))));
+    }
+
+    #[gpui::test]
+    fn query_content_bounds_match_div_across_the_pixel_origin(cx: &mut TestAppContext) {
+        fn place<E: Styled>(element: E) -> E {
+            element
+                .flex()
+                .size(px(50.))
+                .relative()
+                .left(relative(-3. / 256.))
+                .border(rems(0.125))
+                .p(relative(1. / 128.))
+        }
+
+        let cx = cx.add_empty_window();
+        for (scale_factor, content_width) in [(1., 44.), (1.25, 56.)] {
+            cx.update(|window, _| {
+                window.set_rem_size(px(16.));
+                window.set_scale_factor(scale_factor);
+            });
+            let origin = point(px(0.), px(0.));
+            let viewport = size(px(128. / scale_factor), px(128. / scale_factor));
+            cx.draw(origin, viewport, |_, _| {
+                div().flex().size_full().child(
+                    place(div()).child(div().size_full().debug_selector(|| "div content".into())),
+                )
+            });
+
+            let expected = cx
+                .debug_bounds("div content")
+                .expect("expected div content");
+            assert_eq!(
+                expected,
+                Bounds::new(point(1., 3.), size(content_width, content_width))
+                    .map(|value| px(value / scale_factor)),
+                "scale factor {scale_factor}",
+            );
+
+            let queried_size = Rc::new(Cell::new(None));
+            cx.draw(origin, viewport, |_, _| {
+                let queried_size = queried_size.clone();
+                div()
+                    .flex()
+                    .size_full()
+                    .child(place(container_query(move |size, _, _| {
+                        queried_size.set(Some(size));
+                        div().size_full().debug_selector(|| "query content".into())
+                    })))
+            });
+            assert_eq!(
+                queried_size.get(),
+                Some(expected.size),
+                "scale factor {scale_factor}"
+            );
+            assert_eq!(
+                cx.debug_bounds("query content"),
+                Some(expected),
+                "scale factor {scale_factor}",
+            );
+        }
     }
 
     #[gpui::test]
