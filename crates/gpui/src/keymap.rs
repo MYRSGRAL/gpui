@@ -70,42 +70,43 @@ impl Keymap {
 
     /// Add more bindings to the keymap.
     pub fn add_bindings<T: IntoIterator<Item = KeyBinding>>(&mut self, bindings: T) {
-        let previous_len = self.bindings.len();
         for binding in bindings {
+            let ix = self.bindings.len();
             let action_id = binding.action().as_any().type_id();
             if is_no_action(&*binding.action) || is_unbind(&*binding.action) {
-                self.disabled_binding_indices.push(self.bindings.len());
+                self.disabled_binding_indices.push(ix);
             } else {
                 self.binding_indices_by_action_id
                     .entry(action_id)
                     .or_default()
-                    .push(self.bindings.len());
+                    .push(ix);
             }
             self.bindings.push(binding);
-        }
 
-        if self.bindings.len() > LINEAR_KEYMAP_LIMIT {
-            let start = if previous_len <= LINEAR_KEYMAP_LIMIT {
-                0
-            } else {
-                previous_len
-            };
-            for ix in start..self.bindings.len() {
-                let Some(first) = self.bindings[ix].keystrokes().first() else {
-                    continue;
-                };
-                // На Windows отображаемая клавиша может отличаться от используемой в should_match.
-                let key = &first.inner().key;
-                if let Some(indices) = self.binding_indices_by_first_key.get_mut(key) {
-                    indices.push(ix);
-                } else {
-                    self.binding_indices_by_first_key
-                        .insert(key.clone(), vec![ix]);
+            if ix == LINEAR_KEYMAP_LIMIT {
+                for existing in 0..=ix {
+                    self.index_first_key(existing);
                 }
+            } else if ix > LINEAR_KEYMAP_LIMIT {
+                self.index_first_key(ix);
             }
         }
 
         self.version.0 += 1;
+    }
+
+    fn index_first_key(&mut self, ix: usize) {
+        let Some(first) = self.bindings[ix].keystrokes().first() else {
+            return;
+        };
+        // На Windows отображаемая клавиша может отличаться от используемой в should_match.
+        let key = &first.inner().key;
+        if let Some(indices) = self.binding_indices_by_first_key.get_mut(key) {
+            indices.push(ix);
+        } else {
+            self.binding_indices_by_first_key
+                .insert(key.clone(), vec![ix]);
+        }
     }
 
     /// Reset this keymap to its initial state.
@@ -1382,6 +1383,23 @@ mod tests {
     }
 
     #[test]
+    fn test_interrupted_registration_keeps_existing_bindings_searchable() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings(
+            (0..super::LINEAR_KEYMAP_LIMIT).map(|_| KeyBinding::new("f1", ActionAlpha {}, None)),
+        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let first = std::iter::once(KeyBinding::new("f2", ActionBeta {}, None));
+            keymap.add_bindings(first.chain(std::iter::from_fn(|| panic!("обрыв итератора"))));
+        }));
+        assert!(result.is_err());
+        for key in ["f1", "f2"] {
+            let input = [Keystroke::parse(key).unwrap()];
+            assert_bindings_for_input_match_full_scan(&keymap, &input, &[]);
+        }
+    }
+
+    #[test]
     fn test_bindings_for_input_after_clear_and_readd() {
         let mut keymap = Keymap::new(vec![
             KeyBinding::new("alt-s", ActionAlpha {}, None),
@@ -1405,6 +1423,7 @@ mod tests {
         );
         assert_bindings_for_input_match_full_scan(&keymap, &old_input, &[]);
         assert_bindings_for_input_match_full_scan(&keymap, &new_input, &[]);
+        assert_bindings_for_input_match_full_scan(&keymap, &[Keystroke::parse("f1").unwrap()], &[]);
         assert_bindings_for_input_match_full_scan(&keymap, &[], &[]);
     }
 
