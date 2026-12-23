@@ -14,10 +14,11 @@
 use std::{collections::HashMap, fmt, hint::black_box, rc::Rc, time::Duration};
 
 use gpui::{
-    App, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext, Bounds,
-    BoxShadow, ContentMask, Context, Corners, DevicePixels, Hsla, IntoElement, PaintCustom,
-    PaintedPath, Path, PathBuilder, Pixels, Quad, Render, Scene, SharedString, Styled, TextAlign,
-    TextRun, TileId, TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
+    App, AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext,
+    Bounds, BoxShadow, ContentMask, Context, Corners, DamageRegion, DevicePixels, FrameDamage,
+    FrameTarget, Hsla, IntoElement, PaintCustom, PaintedPath, Path, PathBuilder, Pixels, Quad,
+    Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId, TransformationMatrix,
+    UnderlineStyle, Window, canvas, fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
@@ -499,6 +500,140 @@ fn scene_finish(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
     group.finish();
 }
 
+#[derive(Clone, Copy)]
+enum DamageChange {
+    DistantColors,
+    AllColors,
+    OneColor,
+    RotateBlocks,
+}
+
+const DAMAGE_CELL_PITCH: usize = 16;
+const DAMAGE_QUAD_INSET: usize = 2;
+const DAMAGE_QUAD_SIZE: usize = 8;
+
+fn damage_scene(side: usize, order_offset: usize, recolor: impl Fn(usize) -> bool) -> Scene {
+    let count = side * side;
+    let rectangles = (0..count)
+        .map(|index| {
+            let cell = (index + order_offset) % count;
+            let x = cell % side * DAMAGE_CELL_PITCH + DAMAGE_QUAD_INSET;
+            let y = cell / side * DAMAGE_CELL_PITCH + DAMAGE_QUAD_INSET;
+            let color = hsla(if recolor(cell) { 0.6 } else { 0.1 }, 0.8, 0.5, 1.);
+            Rectangle {
+                bounds: Bounds::new(
+                    point(px(x as f32), px(y as f32)),
+                    size(px(DAMAGE_QUAD_SIZE as f32), px(DAMAGE_QUAD_SIZE as f32)),
+                ),
+                background: color.into(),
+                color,
+                kind: Kind::Quad,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut scene = Scene::default();
+    build_scene(&mut scene, &rectangles);
+    scene
+}
+
+fn damage_cell_region(side: usize, cell: usize) -> DamageRegion {
+    let x = (cell % side * DAMAGE_CELL_PITCH + DAMAGE_QUAD_INSET) as i32;
+    let y = (cell / side * DAMAGE_CELL_PITCH + DAMAGE_QUAD_INSET) as i32;
+    // Учитываем запас в один пиксель для сглаживания краёв.
+    DamageRegion {
+        left: x - 1,
+        top: y - 1,
+        right: x + DAMAGE_QUAD_SIZE as i32 + 1,
+        bottom: y + DAMAGE_QUAD_SIZE as i32 + 1,
+    }
+}
+
+fn frame_damage_advance(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("FrameDamage/advance");
+    let atlas = AtlasChanges::default();
+    // Две правки на концах последовательности оставляют между ними длинный ряд совпадений.
+    for (name, side, change) in [
+        ("distant-colors", 8, DamageChange::DistantColors),
+        ("distant-colors", 32, DamageChange::DistantColors),
+        ("distant-colors", 64, DamageChange::DistantColors),
+        ("all-colors", 8, DamageChange::AllColors),
+        ("all-colors", 32, DamageChange::AllColors),
+        ("all-colors", 64, DamageChange::AllColors),
+        ("one-color", 64, DamageChange::OneColor),
+        ("rotate-blocks", 32, DamageChange::RotateBlocks),
+    ] {
+        let count = side * side;
+        let extent = (side * DAMAGE_CELL_PITCH) as u32;
+        let target = FrameTarget {
+            width: extent,
+            height: extent,
+            clear_color: [0., 0., 0., 1.],
+        };
+        let mut fixture = None;
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(criterion::BenchmarkId::new(name, count), |bencher| {
+            let (scenes, frame_damage, next) = fixture.get_or_insert_with(|| {
+                let offset = match change {
+                    DamageChange::RotateBlocks => count / 4,
+                    _ => 0,
+                };
+                let scenes = [
+                    damage_scene(side, 0, |_| false),
+                    damage_scene(side, offset, |cell| match change {
+                        DamageChange::DistantColors => cell == 0 || cell == count - 1,
+                        DamageChange::AllColors => true,
+                        DamageChange::OneColor => cell == count / 2,
+                        DamageChange::RotateBlocks => false,
+                    }),
+                ];
+                assert!(scenes.iter().all(|scene| scene.len() == count));
+
+                let mut frame_damage = FrameDamage::default();
+                frame_damage.advance(&scenes[0], &atlas, target, 1);
+                for scene in [&scenes[1], &scenes[0]] {
+                    let damage = frame_damage.advance(scene, &atlas, target, 1);
+                    let regions = damage.separate_regions();
+                    match change {
+                        DamageChange::DistantColors => {
+                            assert_eq!(regions.len(), 2);
+                            assert!(regions.contains(&damage_cell_region(side, 0)));
+                            assert!(regions.contains(&damage_cell_region(side, count - 1)));
+                        }
+                        DamageChange::OneColor => {
+                            assert_eq!(regions.as_slice(), &[damage_cell_region(side, count / 2)]);
+                        }
+                        DamageChange::AllColors | DamageChange::RotateBlocks => {
+                            let changed_count = if offset == 0 { count } else { offset };
+                            let first = damage_cell_region(side, 0);
+                            let last = damage_cell_region(side, changed_count - 1);
+                            assert_eq!(
+                                damage.bounds,
+                                DamageRegion {
+                                    right: last.right,
+                                    bottom: last.bottom,
+                                    ..first
+                                },
+                            );
+                            for cell in 0..changed_count {
+                                let expected = damage_cell_region(side, cell);
+                                assert!(regions.iter().any(|r| r.intersect(expected) == expected));
+                            }
+                        }
+                    }
+                }
+                (scenes, frame_damage, 1)
+            });
+            report.iter(bencher, || {
+                let damage = frame_damage.advance(&scenes[*next], &atlas, target, 1);
+                *next ^= 1;
+                black_box(damage)
+            });
+        });
+        report.print("  ");
+    }
+    group.finish();
+}
+
 fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
     let mut group = criterion.benchmark_group("Primitives/scene");
     for case in cases() {
@@ -521,6 +656,7 @@ fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) 
     }
     group.finish();
     scene_backdrop(criterion);
+    frame_damage_advance(criterion);
 }
 
 struct BackdropCard {

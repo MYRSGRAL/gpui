@@ -3,7 +3,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use gpui_util::collections::FxHasher;
+use gpui_util::collections::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
 
 use super::painted_frame::has_outside_content;
@@ -398,7 +398,20 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
         &after[..after.len() - suffix],
     );
 
-    let kept = longest_increasing(&matches(before, after));
+    // После отсечения одинаковых краёв два одиночных элемента заведомо различаются.
+    if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
+        for painted in before.iter().chain(after) {
+            add(painted.region);
+        }
+        return;
+    }
+
+    let pairs = matches(before, after);
+    let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
+        pairs
+    } else {
+        longest_increasing(&pairs)
+    };
     let (mut kept_before, mut kept_after) = (vec![false; before.len()], vec![false; after.len()]);
     for (before, after) in kept {
         kept_before[before] = true;
@@ -417,36 +430,30 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
 
 /// Pairs equal primitives by their indices, ordered by the index in `after`.
 fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
-    // Sorting whole numbers that hold the key above the index takes a third of the
-    // instructions of sorting indices by the keys they stand for.
-    let by_key = |painted: &[Painted]| {
-        let mut entries = painted
-            .iter()
-            .enumerate()
-            .map(|(index, painted)| (u128::from(painted.key) << 64) | index as u128)
-            .collect::<Vec<_>>();
-        entries.sort_unstable();
-        entries
-    };
-    let split = |entry: u128| ((entry >> 64) as u64, entry as u64 as usize);
-    let (old, new) = (by_key(before), by_key(after));
-    let mut old = old.into_iter().map(split).peekable();
-    let mut new = new.into_iter().map(split).peekable();
-    let mut pairs = Vec::new();
-    while let (Some(&(old_key, old_index)), Some(&(new_key, new_index))) = (old.peek(), new.peek())
-    {
-        let order = old_key.cmp(&new_key);
-        if order.is_eq() {
-            pairs.push((old_index, new_index));
-        }
-        if order.is_le() {
-            old.next();
-        }
-        if order.is_ge() {
-            new.next();
+    // Одинаковые ключи сопоставляем в порядке рисования. Обход с конца
+    // оставляет в таблице первое вхождение, остальные образуют цепочку.
+    let mut first = FxHashMap::with_capacity_and_hasher(before.len(), Default::default());
+    let mut next = Vec::new();
+    let end = before.len();
+    for (index, item) in before.iter().enumerate().rev() {
+        if let Some(later) = first.insert(item.key, index) {
+            // Ссылки нужны только для повторов. Все следующие индексы меньше.
+            if next.is_empty() {
+                next.resize(index + 1, end);
+            }
+            next[index] = later;
         }
     }
-    pairs.sort_unstable_by_key(|&(_, new_index)| new_index);
+
+    let mut pairs = Vec::new();
+    for (new_index, item) in after.iter().enumerate() {
+        if let Some(old_index) = first.get_mut(&item.key)
+            && *old_index != end
+        {
+            pairs.push((*old_index, new_index));
+            *old_index = next.get(*old_index).copied().unwrap_or(end);
+        }
+    }
     pairs
 }
 
@@ -557,6 +564,20 @@ mod tests {
         }
         scene.finish();
         damage.advance(&scene, &AtlasChanges::default(), target, buffer_count)
+    }
+
+    #[test]
+    fn equal_primitives_are_paired_in_paint_order() {
+        let painted = |key| Painted {
+            key,
+            region: DamageRegion::default(),
+        };
+        let before = [7, 9, 7, 7, 4, 9, 1].map(painted);
+        let after = [9, 7, 9, 9, 1, 7, 1, 4].map(painted);
+        assert_eq!(
+            matches(&before, &after),
+            [(1, 0), (0, 1), (5, 2), (6, 4), (2, 5), (4, 7)]
+        );
     }
 
     #[test]
