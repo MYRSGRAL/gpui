@@ -4,10 +4,10 @@
 use std::{borrow::Cow, fmt, time::Duration};
 
 use gpui::{
-    App, BenchAppContext, Context, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    Modifiers, MouseMoveEvent, ParentElement as _, PlatformInput, Render, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, point,
-    prelude::FluentBuilder as _, px, rgb, size,
+    App, AppContext as _, BenchAppContext, Context, Div, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, Modifiers, MouseMoveEvent, ParentElement as _,
+    PlatformInput, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 
 const WINDOW_WIDTH: f32 = 1280.;
@@ -453,6 +453,125 @@ fn interactive_rows(count: &usize, cx: &mut BenchAppContext) {
     });
 }
 
+struct StatusCell {
+    active: bool,
+    renders: usize,
+}
+
+impl Render for StatusCell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        div()
+            .size_full()
+            .bg(rgb(if self.active { 0x10b981 } else { 0x64748b }))
+    }
+}
+
+struct StatusGrid {
+    cells: Vec<Entity<StatusCell>>,
+    changed: usize,
+    active: bool,
+}
+
+impl Render for StatusGrid {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Родитель передаёт новые значения ячейкам во время отрисовки.
+        for cell in &self.cells[..self.changed] {
+            cell.update(cx, |cell, cx| {
+                if cell.active != self.active {
+                    cell.active = self.active;
+                    cx.notify();
+                }
+            });
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_wrap()
+            .children(self.cells.iter().map(|cell| {
+                cell.clone()
+                    .cached(gpui::StyleRefinement::default().size(px(16.)))
+            }))
+    }
+}
+
+struct GridUpdate {
+    total: usize,
+    changed: usize,
+}
+
+impl fmt::Display for GridUpdate {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        write!(formatter, "{}-of-{}", self.changed, self.total)
+    }
+}
+
+fn grid_updates() -> Vec<GridUpdate> {
+    [
+        (16, 32),
+        (128, 256),
+        (512, 1024),
+        (1536, 3072),
+        (1, 3072),
+        (0, 3072),
+    ]
+    .into_iter()
+    .map(|(changed, total)| GridUpdate { total, changed })
+    .collect()
+}
+
+#[gpui::bench(inputs = grid_updates(), input_name = "changed", group = "CachedCells")]
+fn cached_cells(update: &GridUpdate, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
+    let grid = window.update(|window, cx| {
+        window.replace_root(cx, |_, cx| StatusGrid {
+            cells: (0..update.total)
+                .map(|_| {
+                    cx.new(|_| StatusCell {
+                        active: false,
+                        renders: 0,
+                    })
+                })
+                .collect(),
+            changed: update.changed,
+            active: false,
+        })
+    });
+    cx.run_until_idle();
+    let renders = window.update(|_, cx| {
+        grid.read(cx)
+            .cells
+            .iter()
+            .map(|cell| cell.read(cx).renders)
+            .collect::<Vec<_>>()
+    });
+    let mut steps = 0;
+    cx.bench_renderer(grid.clone(), |grid, _, cx| {
+        steps += 1;
+        grid.active = !grid.active;
+        cx.notify();
+    });
+    assert!(steps > 0);
+    window.update(|window, cx| {
+        let grid = grid.read(cx);
+        for (index, cell) in grid.cells.iter().enumerate() {
+            let extra = if index < grid.changed { steps } else { 0 };
+            assert_eq!(cell.read(cx).renders, renders[index] + extra, "{index}");
+        }
+        let active = gpui::Background::from(gpui::Hsla::from(rgb(0x10b981)));
+        let quads = &window.rendered_scene().quads;
+        assert_eq!(quads.len(), update.total);
+        assert_eq!(
+            quads
+                .iter()
+                .filter(|quad| quad.background == active)
+                .count(),
+            if grid.active { update.changed } else { 0 }
+        );
+    });
+}
+
 gpui::bench_group! {
     name = benches;
     config = criterion::Criterion::default()
@@ -460,6 +579,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = table, interactive_rows
+    targets = table, interactive_rows, cached_cells
 }
 gpui::bench_main!(benches);

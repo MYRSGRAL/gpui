@@ -159,7 +159,8 @@ struct WindowInvalidatorInner {
     window_id: WindowId,
     dirty: bool,
     draw_phase: DrawPhase,
-    dirty_views: FxHashSet<EntityId>,
+    notified_views: Vec<EntityId>,
+    notified_view_ids: FxHashSet<EntityId>,
     update_count: usize,
     #[cfg(feature = "profiler")]
     frame_dirty: FrameDirtyAccumulator,
@@ -191,7 +192,8 @@ impl WindowInvalidator {
                 window_id,
                 dirty: true,
                 draw_phase: DrawPhase::None,
-                dirty_views: FxHashSet::default(),
+                notified_views: Vec::new(),
+                notified_view_ids: FxHashSet::default(),
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -203,7 +205,9 @@ impl WindowInvalidator {
     pub(crate) fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
-        inner.dirty_views.insert(entity);
+        if inner.notified_view_ids.insert(entity) {
+            inner.notified_views.push(entity);
+        }
         // The frame is complete when focus listeners run, so they need another one.
         let needs_frame = match inner.draw_phase {
             DrawPhase::None | DrawPhase::Focus => true,
@@ -305,14 +309,6 @@ impl WindowInvalidator {
     #[cfg(feature = "profiler")]
     fn take_frame_dirty(&self) -> FrameDirtyAccumulator {
         mem::take(&mut self.inner.borrow_mut().frame_dirty)
-    }
-
-    pub(crate) fn take_views(&self) -> FxHashSet<EntityId> {
-        mem::take(&mut self.inner.borrow_mut().dirty_views)
-    }
-
-    pub(crate) fn replace_views(&self, views: FxHashSet<EntityId>) {
-        self.inner.borrow_mut().dirty_views = views;
     }
 
     pub(crate) fn not_drawing(&self) -> bool {
@@ -1323,6 +1319,7 @@ pub struct Window {
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
+    processed_view_notifications: usize,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2528,6 +2525,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            processed_view_notifications: 0,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -2632,14 +2630,6 @@ impl Window {
             .view_path_reversed(view_id)
             .next()
             .is_some()
-    }
-
-    fn mark_view_dirty(&mut self, view_id: EntityId) {
-        self.dirty_views.extend(
-            self.rendered_frame
-                .dispatch_tree
-                .view_path_reversed(view_id),
-        );
     }
 
     pub(crate) fn refresh_visibility(&mut self, cx: &mut App) {
@@ -4181,6 +4171,8 @@ impl Window {
             .records
             .first_dispatch_node(self.rendered_frame.records.root());
         self.rendered_frame.dispatch_tree.publish(root_dispatch);
+        // Уведомления остаются до следующего кадра, но пути к предкам могли измениться.
+        self.processed_view_notifications = 0;
         for dd_id in self.freed_records.deferred_draws.drain(..) {
             self.rendered_frame.deferred_draws.remove(dd_id);
         }
@@ -4200,11 +4192,22 @@ impl Window {
     }
 
     fn invalidate_entities(&mut self) {
-        let mut views = self.invalidator.take_views();
-        for entity in views.drain() {
-            self.mark_view_dirty(entity);
+        self.apply_view_notifications();
+        let mut invalidator = self.invalidator.inner.borrow_mut();
+        invalidator.notified_views.clear();
+        invalidator.notified_view_ids.clear();
+        self.processed_view_notifications = 0;
+    }
+
+    fn apply_view_notifications(&mut self) {
+        let invalidator = self.invalidator.inner.borrow();
+        let views = &invalidator.notified_views;
+        // До публикации дерева все проверки кэша видят одни и те же пути.
+        for &entity in &views[self.processed_view_notifications..] {
+            self.dirty_views
+                .extend(self.rendered_frame.dispatch_tree.view_path_reversed(entity));
         }
-        self.invalidator.replace_views(views);
+        self.processed_view_notifications = views.len();
     }
 
     /// Whether `view_id` or a view inside it was notified since it was last drawn, including
@@ -4214,11 +4217,7 @@ impl Window {
             return true;
         }
         // Keep the notifications for the next frame, as these views may already be drawn.
-        let views = self.invalidator.take_views();
-        for &entity in &views {
-            self.mark_view_dirty(entity);
-        }
-        self.invalidator.replace_views(views);
+        self.apply_view_notifications();
         self.dirty_views.contains(&view_id)
     }
 
@@ -14608,6 +14607,80 @@ mod tests {
         root.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(badge_color(cx), crate::red().into());
+    }
+
+    #[gpui::test]
+    fn cached_views_process_notifications_from_multiple_prepaint_callbacks(
+        cx: &mut TestAppContext,
+    ) {
+        struct Tile {
+            renders: usize,
+        }
+
+        impl Render for Tile {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full()
+            }
+        }
+
+        let tiles = [(); 4].map(|()| cx.new(|_| Tile { renders: 0 }));
+        let notify_during_prepaint = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let [early, first, second, idle] = tiles.clone();
+            let notify_during_prepaint = notify_during_prepaint.clone();
+            move |_, _| {
+                FnView(Box::new(move |_, _| {
+                    let notify = notify_during_prepaint.replace(false);
+                    let first_target = first.clone();
+                    let (early_target, second_target) = (early.clone(), second.clone());
+                    div()
+                        .flex()
+                        .child(cached_box(&early, 20.))
+                        .child(canvas(
+                            move |_, _, cx| {
+                                if notify {
+                                    first_target.update(cx, |_, cx| cx.notify());
+                                }
+                            },
+                            |_, (), _, _| {},
+                        ))
+                        .child(cached_box(&first, 20.))
+                        .child(canvas(
+                            move |_, _, cx| {
+                                if notify {
+                                    early_target.update(cx, |_, cx| cx.notify());
+                                    second_target.update(cx, |_, cx| cx.notify());
+                                }
+                            },
+                            |_, (), _, _| {},
+                        ))
+                        .child(cached_box(&second, 20.))
+                        .child(cached_box(&idle, 20.))
+                        .into_any_element()
+                }))
+            }
+        });
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                tiles.each_ref().map(|tile| tile.read(cx).renders)
+            })
+            .unwrap()
+        };
+        assert_eq!(draw(cx), [1, 1, 1, 1]);
+
+        notify_during_prepaint.set(true);
+        assert_eq!(
+            draw(cx),
+            [1, 2, 2, 1],
+            "обе порции уведомлений обновляют кэши, до которых дошёл prepaint"
+        );
+
+        // Уведомление раннего соседа должно пережить обработку второй порции.
+        let [early, _, _, idle] = draw(cx);
+        assert_eq!(early, 2, "ранний сосед обновляется в следующем кадре");
+        assert_eq!(idle, 1, "чистый кэш сохраняется между кадрами");
     }
 
     #[gpui::test]
