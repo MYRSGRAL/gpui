@@ -425,7 +425,13 @@ impl MetalRenderer {
         };
         if self.custom.blur[linear as usize].is_none() {
             let pipeline = |fragment: &str| {
-                fullscreen_pipeline(&self.device, &self.library, "blur_vertex", fragment, format)
+                fullscreen_pipeline(
+                    &self.device,
+                    &self.pipelines.library,
+                    "blur_vertex",
+                    fragment,
+                    format,
+                )
             };
             self.custom.blur[linear as usize] = Some(BlurPipelines {
                 reduce: pipeline("blur_reduce_fragment")?,

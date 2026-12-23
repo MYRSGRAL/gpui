@@ -397,7 +397,10 @@ pub struct ShapedGlyph {
 struct LineCluster {
     index: usize,
     advance: Pixels,
-    glyphs: SmallVec<[(FontId, ShapedGlyph); 1]>,
+    /// The row it is painted in and its writing direction, once the rows are known.
+    placement: Option<(usize, WritingDirection)>,
+    start: WrapBoundary,
+    left: Pixels,
 }
 
 impl LineLayout {
@@ -1076,56 +1079,76 @@ impl LineLayout {
 
     /// The clusters in paint order.
     fn clusters(&self) -> Vec<LineCluster> {
-        let mut clusters: Vec<LineCluster> = Vec::new();
-        let mut left = Pixels::ZERO;
-        for run in &self.runs {
-            for glyph in &run.glyphs {
-                if clusters.last().is_none_or(|last| last.index != glyph.index) {
-                    if let Some(last) = clusters.last_mut() {
-                        last.advance = glyph.position.x - left;
+        let count = self.runs.iter().map(|run| run.glyphs.len()).sum();
+        let mut clusters: Vec<LineCluster> = Vec::with_capacity(count);
+        for (run_ix, run) in self.runs.iter().enumerate() {
+            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+                if let Some(last) = clusters.last_mut() {
+                    if last.index == glyph.index {
+                        continue;
                     }
-                    left = glyph.position.x;
-                    clusters.push(LineCluster {
-                        index: glyph.index,
-                        advance: Pixels::ZERO,
-                        glyphs: SmallVec::new(),
-                    });
+                    last.advance = glyph.position.x - last.left;
                 }
-                if let Some(cluster) = clusters.last_mut() {
-                    let mut glyph = glyph.clone();
-                    glyph.position.x -= left;
-                    cluster.glyphs.push((run.font_id, glyph));
-                }
+                clusters.push(LineCluster {
+                    index: glyph.index,
+                    start: WrapBoundary { run_ix, glyph_ix },
+                    left: glyph.position.x,
+                    advance: Pixels::ZERO,
+                    placement: None,
+                });
             }
         }
         if let Some(last) = clusters.last_mut() {
-            last.advance = self.width - left;
+            last.advance = self.width - last.left;
         }
         clusters
     }
 
-    /// This line with `clusters` painted from left to right.
+    /// This line with `clusters` painted from left to right. Runs also end with a row and where
+    /// the direction changes, so that a run still tells the direction of its clusters.
     fn with_clusters<'a>(&self, clusters: impl IntoIterator<Item = &'a LineCluster>) -> Self {
         let mut runs: Vec<ShapedRun> = Vec::new();
         let mut width = Pixels::ZERO;
-        for LineCluster {
-            index: _,
-            advance,
-            glyphs,
-        } in clusters
-        {
-            for (font_id, glyph) in glyphs {
-                let mut glyph = glyph.clone();
-                glyph.position.x += width;
-                match runs.last_mut() {
-                    Some(run) if run.font_id == *font_id => run.glyphs.push(glyph),
-                    Some(_) | None => runs.push(ShapedRun {
-                        font_id: *font_id,
-                        glyphs: ShapedGlyphs::from_vec(vec![glyph]),
-                    }),
+        let mut previous = None;
+        for cluster in clusters {
+            let mut continues =
+                std::mem::replace(&mut previous, cluster.placement) == cluster.placement;
+            let mut start = cluster.start.glyph_ix;
+            'cluster: for run in &self.runs[cluster.start.run_ix..] {
+                for original in &run.glyphs[start..] {
+                    if original.index != cluster.index {
+                        break 'cluster;
+                    }
+                    let mut glyph = original.clone();
+                    glyph.position.x -= cluster.left;
+                    glyph.position.x += width;
+                    match runs.last_mut() {
+                        Some(last) if continues && last.font_id == run.font_id => {
+                            last.glyphs.push(glyph)
+                        }
+                        Some(_) | None => {
+                            let mut glyphs = ShapedGlyphs::from_vec(vec![glyph]);
+                            // A single cluster has no order of its own to tell the direction by.
+                            glyphs.order = match cluster.placement {
+                                Some((_, WritingDirection::LeftToRight)) => {
+                                    GlyphIndexOrder::Ascending
+                                }
+                                Some((_, WritingDirection::RightToLeft)) => {
+                                    GlyphIndexOrder::Descending
+                                }
+                                None => GlyphIndexOrder::Constant,
+                            };
+                            runs.push(ShapedRun {
+                                font_id: run.font_id,
+                                glyphs,
+                            });
+                        }
+                    }
+                    continues = true;
                 }
+                start = 0;
             }
-            width += *advance;
+            width += cluster.advance;
         }
         Self {
             font_size: self.font_size,
@@ -1159,10 +1182,27 @@ impl LineLayout {
             })
             .collect();
         let from_the_right = self.starts_from_the_right();
+        let is_trailing =
+            |row: usize, index: usize| text_ends.get(row).is_some_and(|&end| index >= end);
+        let line_clusters = line_clusters(self);
+        for cluster in &mut clusters {
+            let row = row_of(cluster.index);
+            let direction = if is_trailing(row, cluster.index) {
+                if from_the_right {
+                    WritingDirection::RightToLeft
+                } else {
+                    WritingDirection::LeftToRight
+                }
+            } else {
+                // The neighbors of a cluster can be in other rows.
+                cluster_writing_direction(&line_clusters, cluster.index)
+                    .unwrap_or(WritingDirection::LeftToRight)
+            };
+            cluster.placement = Some((row, direction));
+        }
         clusters.sort_by_key(|cluster| {
             let row = row_of(cluster.index);
-            let is_trailing = text_ends.get(row).is_some_and(|&end| cluster.index >= end);
-            match (is_trailing, from_the_right) {
+            match (is_trailing(row, cluster.index), from_the_right) {
                 (false, _) => (row, 1, 0),
                 (true, false) => (row, 2, cluster.index),
                 (true, true) => (row, 0, usize::MAX - cluster.index),
@@ -4225,6 +4265,27 @@ impl LineLayoutCache {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
+        let (layout, ()) =
+            self.layout_wrapped_line_and_text(text, font_size, runs, wrap_width, max_lines, |_| ());
+        layout
+    }
+
+    /// Like [`Self::layout_wrapped_line`], but also returns the result of `read_text`, which is
+    /// given the text from the line's cache key. A caller that has no [`SharedString`] of its own
+    /// can clone that one instead of copying `text`.
+    pub(super) fn layout_wrapped_line_and_text<Text, R>(
+        &self,
+        text: Text,
+        font_size: Pixels,
+        runs: &[FontRun],
+        wrap_width: Option<Pixels>,
+        max_lines: Option<usize>,
+        read_text: impl FnOnce(&SharedString) -> R,
+    ) -> (Arc<WrappedLineLayout>, R)
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
         let _font_generation = self.clear_if_font_generation_changed();
         let lookup = CacheKeyRef {
             text: text.as_ref(),
@@ -4248,13 +4309,14 @@ impl LineLayoutCache {
             if let Some((key, line)) = state.lines.lookup(&unwrapped, recording, |line| {
                 Arc::strong_count(&line.layout) == 1
             }) {
-                return line.wrapped_layout(&key.text, wrap_width, max_lines);
+                let layout = line.wrapped_layout(&key.text, wrap_width, max_lines);
+                return (layout, read_text(&key.text));
             }
         }
-        if let Some((_, layout)) = state.wrapped_lines.lookup(&lookup, recording, |_| true) {
-            return layout.clone();
+        if let Some((key, layout)) = state.wrapped_lines.lookup(&lookup, recording, |_| true) {
+            return (layout.clone(), read_text(&key.text));
         }
-        let (layout, key) = self.with_line(
+        let (layout, text, key) = self.with_line(
             &mut state,
             text,
             font_size,
@@ -4262,6 +4324,7 @@ impl LineLayoutCache {
             None,
             |line, key, line_cached| {
                 let layout = line.wrapped_layout(&key.text, wrap_width, max_lines);
+                let text = read_text(&key.text);
                 let key = (line_cached && has_room).then(|| CacheKey {
                     text: key.text.clone(),
                     font_size: key.font_size,
@@ -4271,7 +4334,7 @@ impl LineLayoutCache {
                     force_width: key.force_width,
                     used: AtomicBool::new(false),
                 });
-                (layout, key)
+                (layout, text, key)
             },
         );
 
@@ -4282,7 +4345,7 @@ impl LineLayoutCache {
         {
             state.wrapped_lines.insert(key, layout.clone());
         }
-        layout
+        (layout, text)
     }
 
     pub(super) fn layout_line<Text>(
@@ -5014,6 +5077,45 @@ mod tests {
         let state = text_system.line_layout_cache.state.borrow();
         let (key, _) = state.lines.entries.iter().next().unwrap();
         assert_eq!(key.text.as_ptr(), text.as_ptr());
+    }
+
+    #[test]
+    fn hard_lines_share_their_text_with_the_layout_cache() {
+        let mut system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let assert_shared = |system: &WindowTextSystem, text: &'static str| {
+            let runs = [TextRun {
+                len: text.len(),
+                ..Default::default()
+            }];
+            let shape = |width| {
+                system
+                    .shape_text(text.into(), px(14.), &runs, Some(px(width)), None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect_vec()
+            };
+            let lines = shape(100.);
+            for width in [100., 50.] {
+                system.finish_frame();
+                for (line, again) in lines.iter().zip_eq(shape(width)) {
+                    assert_eq!(line.as_ptr(), again.as_ptr());
+                }
+            }
+        };
+        // Each line is long enough to be stored on the heap rather than inline.
+        assert_shared(
+            &system,
+            "let sum = add(first, second);\nlet product = multiply(sum, 2);",
+        );
+        // This leaves room for two more lines, but not for their wrapped layouts.
+        system.line_layout_cache.byte_budget =
+            2 * system.line_layout_cache.state.borrow().retained_bytes;
+        assert_shared(
+            &system,
+            "let rest = remainder(sum, 2);\nlet ratio = divide(first, second);",
+        );
     }
 
     #[test]
@@ -6058,6 +6160,48 @@ mod tests {
     }
 
     #[test]
+    fn reordering_keeps_the_offset_of_a_mark_across_font_runs() {
+        let run = |font_id, glyphs| ShapedRun {
+            font_id: FontId(font_id),
+            glyphs: ShapedGlyphs::from_vec(glyphs),
+        };
+        let mut mark = glyph_at(9.25, 3);
+        mark.position.y = px(-2.5);
+        let line = LineLayout {
+            len: "aאב".len(),
+            width: px(32.),
+            runs: vec![
+                run(0, vec![glyph_at(0., 0), glyph_at(10., 3)]),
+                run(1, Vec::new()),
+                run(2, vec![mark, glyph_at(11.5, 3), glyph_at(22., 1)]),
+            ],
+            ..Default::default()
+        };
+        let layout = wrapped(line, "aאב", px(12.), None);
+        let positions = layout
+            .unwrapped_layout
+            .runs
+            .iter()
+            .flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .map(move |glyph| (run.font_id, glyph.index, glyph.position))
+            })
+            .collect_vec();
+        assert_eq!(
+            positions,
+            [
+                (FontId(0), 0, point(px(0.), px(0.))),
+                (FontId(2), 1, point(px(10.), px(0.))),
+                (FontId(0), 3, point(px(20.), px(0.))),
+                (FontId(2), 3, point(px(19.25), px(-2.5))),
+                (FontId(2), 3, point(px(21.5), px(0.))),
+            ]
+        );
+        assert_eq!(layout.source_breaks().collect_vec(), [1, 3]);
+    }
+
+    #[test]
     fn rows_of_mixed_direction_follow_the_text() {
         for (text, painted, width, rows, starts, right_to_left) in [
             // A right-to-left paragraph with a number in it.
@@ -6138,6 +6282,59 @@ mod tests {
                     assert_eq!(row_at(WrapAffinity::Downstream), row as f32);
                     assert_eq!(row_at(WrapAffinity::Upstream), (row - above) as f32);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_mixed_lines_keep_the_direction_of_their_letters() {
+        // A right-to-left paragraph with a number, whose letters come from a fallback font.
+        let text = "אבג 12 דהו זחט";
+        let painted = [21, 19, 17, 16, 14, 12, 10, 9, 7, 8, 6, 4, 2, 0];
+        let line = || {
+            let mut layout = make_layout(Vec::new());
+            layout.runs.clear();
+            for (i, index) in painted.into_iter().enumerate() {
+                let font_id = FontId(usize::from(
+                    !text[index..].starts_with(|c: char| c.is_ascii()),
+                ));
+                if layout.runs.last().is_none_or(|run| run.font_id != font_id) {
+                    layout.runs.push(ShapedRun {
+                        font_id,
+                        glyphs: ShapedGlyphs::default(),
+                    });
+                }
+                let run = layout.runs.last_mut().unwrap();
+                run.glyphs.push(glyph_at(i as f32 * 10., index));
+            }
+            layout.len = text.len();
+            layout.width = px(painted.len() as f32 * 10.);
+            layout
+        };
+        let letters = || text.char_indices().filter(|(_, c)| !c.is_ascii());
+
+        for (width, rows) in [(140., 1), (70., 2), (40., 4), (10., 14)] {
+            let wrapped = wrapped(line(), text, px(width), None);
+            assert_eq!(wrapped.row_count(), rows);
+            for (index, letter) in letters() {
+                assert_eq!(
+                    wrapped.run_direction_for_index(index),
+                    Some(WritingDirection::RightToLeft),
+                    "{letter} in {rows} rows"
+                );
+            }
+            // The caret after the last letter is on its left.
+            assert_eq!(
+                wrapped.position_for_index(text.len(), px(16.)),
+                Some(point(px(0.), px(16.) * (rows - 1) as f32))
+            );
+            if rows == 2 {
+                assert_eq!(
+                    walk_visual(17, VisualCaretDirection::Left, |index, direction| {
+                        wrapped.visual_index_from(index, direction, 1, WrapAffinity::Downstream)
+                    }),
+                    [17, 19, 21, 23]
+                );
             }
         }
     }

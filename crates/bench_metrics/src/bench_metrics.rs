@@ -1907,6 +1907,16 @@ struct MetricSamples {
     values: Vec<f64>,
 }
 
+impl MetricSamples {
+    fn summary(&self) -> Option<(f64, f64, f64)> {
+        let mut sorted = self.values.clone();
+        sorted.sort_by(f64::total_cmp);
+        let (&min, &max) = sorted.first().zip(sorted.last())?;
+        let median = sorted[(sorted.len() - 1) / 2].midpoint(sorted[sorted.len() / 2]);
+        Some((min, median, max))
+    }
+}
+
 impl MetricReport {
     /// Creates an empty report.
     pub fn new() -> Self {
@@ -2016,12 +2026,9 @@ impl MetricReport {
     /// Prints one line per metric, each prefixed with `indent`, to stderr.
     pub fn print(&self, indent: &str) {
         for samples in self.samples.borrow().iter() {
-            let mut sorted = samples.values.clone();
-            sorted.sort_by(f64::total_cmp);
-            let Some((&min, &max)) = sorted.first().zip(sorted.last()) else {
+            let Some((min, median, max)) = samples.summary() else {
                 continue;
             };
-            let median = sorted[sorted.len() / 2];
             match &samples.formatter {
                 Some(metric) => {
                     let mut scaled = [median, min, max];
@@ -2034,13 +2041,13 @@ impl MetricReport {
                         "{indent}{} per iteration: median {median:.3} {unit} (min {min:.3}, max \
                          {max:.3}, samples {})",
                         samples.name,
-                        sorted.len()
+                        samples.values.len()
                     );
                 }
                 None => eprintln!(
                     "{indent}{}: median {median:.3} (min {min:.3}, max {max:.3}, samples {})",
                     samples.name,
-                    sorted.len()
+                    samples.values.len()
                 ),
             }
         }
@@ -2106,6 +2113,26 @@ mod tests {
 
     #[global_allocator]
     static ALLOCATOR: CountingAllocator = CountingAllocator::new(std::alloc::System);
+
+    #[test]
+    fn report_median_uses_both_middle_samples_for_even_counts() {
+        let samples = |values: &[f64]| MetricSamples {
+            name: "work",
+            formatter: None,
+            values: values.to_vec(),
+        };
+        assert_eq!(
+            samples(&[9.0, 3.0, 1.0, 7.0]).summary(),
+            Some((1.0, 5.0, 9.0))
+        );
+        assert_eq!(samples(&[9.0, 3.0, 1.0]).summary(), Some((1.0, 3.0, 9.0)));
+        assert_eq!(samples(&[3.0]).summary(), Some((3.0, 3.0, 3.0)));
+        assert_eq!(samples(&[]).summary(), None);
+        assert_eq!(
+            samples(&[f64::MAX, f64::MAX]).summary(),
+            Some((f64::MAX, f64::MAX, f64::MAX)),
+        );
+    }
 
     #[test]
     #[ignore = "bench infrastructure; run by hand with --ignored"]

@@ -33,6 +33,7 @@ use std::{
     collections::VecDeque,
     fmt::Debug,
     hash::{Hash, Hasher},
+    marker::PhantomData,
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -721,7 +722,16 @@ impl Scene {
         {
             return false;
         }
-        self.record_composite_content(clipped_bounds);
+        // An effect can read outside its clip. Keep those reads in the draw order,
+        // but only its output contributes to the group's scratch target.
+        let output_bounds = if let Primitive::Custom(custom) = &primitive
+            && let Some(effect) = custom.effect()
+        {
+            clipped_bounds.intersect(&effect.clip.bounds)
+        } else {
+            clipped_bounds
+        };
+        self.record_composite_content(output_bounds);
 
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last() {
@@ -996,8 +1006,6 @@ impl Scene {
         occluders
     }
 
-    /// Removes primitives strictly behind and completely contained within a later
-    /// opaque, unrounded, borderless solid quad (inset by 1 px for edge safety).
     fn cull_occluded(&mut self) {
         const MIN_INDEXED_PASSES: usize = 256;
         const FULL_SCANS_BEFORE_INDEX: usize = 16;
@@ -1388,7 +1396,7 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
     ),
     allow(dead_code)
 )]
-enum PrimitiveKind {
+pub(crate) enum PrimitiveKind {
     Shadow,
     #[default]
     Quad,
@@ -1473,24 +1481,12 @@ impl<C> PaintOperations<C> {
     pub(crate) fn push_primitive(&mut self, primitive: Primitive) {
         match primitive {
             Primitive::MonochromeSprite(sprite) => {
-                let index = self.monochrome_sprites.len() as u32;
                 self.monochrome_sprites.push(sprite);
-                if let Some(PaintOperation::MonochromeSprites(run)) = self.operations.last_mut() {
-                    run.end = index + 1;
-                } else {
-                    self.operations
-                        .push(PaintOperation::MonochromeSprites(SpriteRun::one(index)));
-                }
+                MonochromeSprite::end_run(self, 1);
             }
             Primitive::SubpixelSprite(sprite) => {
-                let index = self.subpixel_sprites.len() as u32;
                 self.subpixel_sprites.push(sprite);
-                if let Some(PaintOperation::SubpixelSprites(run)) = self.operations.last_mut() {
-                    run.end = index + 1;
-                } else {
-                    self.operations
-                        .push(PaintOperation::SubpixelSprites(SpriteRun::one(index)));
-                }
+                SubpixelSprite::end_run(self, 1);
             }
             primitive => self.operations.push(PaintOperation::Primitive(primitive)),
         }
@@ -1558,15 +1554,105 @@ pub(crate) struct SpriteRun {
 }
 
 impl SpriteRun {
-    fn one(index: u32) -> Self {
+    fn as_range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+/// A sprite that [`PaintOperations`] keeps in runs.
+pub(crate) trait GlyphSprite: Into<Primitive> {
+    const KIND: PrimitiveKind;
+
+    fn clipped_bounds(&self) -> Bounds<ScaledPixels>;
+
+    fn storage<C>(operations: &mut PaintOperations<C>) -> &mut Vec<Self>;
+
+    /// Adds the last `count` sprites of the storage to the paint order.
+    fn end_run<C>(operations: &mut PaintOperations<C>, count: usize);
+}
+
+macro_rules! impl_glyph_sprite {
+    ($sprite:ident, $sprites:ident, $run:ident) => {
+        impl GlyphSprite for $sprite {
+            const KIND: PrimitiveKind = PrimitiveKind::$sprite;
+
+            #[inline(always)]
+            fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+                debug_assert!(self.transformation.is_unit());
+                clip_bounds(&self.bounds, &self.content_mask.bounds)
+            }
+
+            #[inline(always)]
+            fn storage<C>(operations: &mut PaintOperations<C>) -> &mut Vec<Self> {
+                &mut operations.$sprites
+            }
+
+            #[inline(always)]
+            fn end_run<C>(operations: &mut PaintOperations<C>, count: usize) {
+                let end = operations.$sprites.len() as u32;
+                if let Some(PaintOperation::$run(run)) = operations.operations.last_mut() {
+                    run.end = end;
+                } else {
+                    let start = end - count as u32;
+                    operations
+                        .operations
+                        .push(PaintOperation::$run(SpriteRun { start, end }));
+                }
+            }
+        }
+    };
+}
+
+impl_glyph_sprite!(MonochromeSprite, monochrome_sprites, MonochromeSprites);
+impl_glyph_sprite!(SubpixelSprite, subpixel_sprites, SubpixelSprites);
+
+/// Appends sprites to a record, and joins them to its paint order and open layer when dropped.
+pub(crate) struct SpriteRecorder<'a, S: GlyphSprite, C> {
+    operations: &'a mut PaintOperations<C>,
+    layer: Option<&'a mut OpenLayer>,
+    bounds: Bounds<ScaledPixels>,
+    count: usize,
+    sprite: PhantomData<S>,
+}
+
+impl<'a, S: GlyphSprite, C> SpriteRecorder<'a, S, C> {
+    pub(crate) fn new(
+        operations: &'a mut PaintOperations<C>,
+        layer: Option<&'a mut OpenLayer>,
+    ) -> Self {
         Self {
-            start: index,
-            end: index + 1,
+            operations,
+            layer,
+            bounds: Bounds::default(),
+            count: 0,
+            sprite: PhantomData,
         }
     }
 
-    fn as_range(self) -> Range<usize> {
-        self.start as usize..self.end as usize
+    #[inline(always)]
+    pub(crate) fn push(&mut self, sprite: S) {
+        let clipped_bounds = sprite.clipped_bounds();
+        if clipped_bounds.size.width.0 <= 0. || clipped_bounds.size.height.0 <= 0. {
+            return;
+        }
+        self.bounds = if self.count == 0 {
+            clipped_bounds
+        } else {
+            union_bounds(&self.bounds, &clipped_bounds)
+        };
+        S::storage(self.operations).push(sprite);
+        self.count += 1;
+    }
+}
+
+impl<S: GlyphSprite, C> Drop for SpriteRecorder<'_, S, C> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            S::end_run(self.operations, self.count);
+            if let Some(layer) = &mut self.layer {
+                layer.record_bounds(S::KIND, self.bounds);
+            }
+        }
     }
 }
 
@@ -1652,9 +1738,17 @@ impl OpenLayer {
         if !self.flat {
             return;
         }
-        let kind = primitive.kind();
         if primitive.is_barrier() {
             self.flat = false;
+            return;
+        }
+        self.record_bounds(primitive.kind(), clipped_bounds);
+    }
+
+    /// Records primitives of one kind, none of which is a barrier.
+    #[inline(always)]
+    fn record_bounds(&mut self, kind: PrimitiveKind, clipped_bounds: Bounds<ScaledPixels>) {
+        if !self.flat {
             return;
         }
         self.bounds = if self.is_empty {
@@ -2654,10 +2748,6 @@ impl Occluder {
         }
         if quad.background.tag != crate::color::BackgroundTag::Solid
             || quad.background.solid.a < 1.0
-            || quad.corner_radii.top_left.0 > 0.0
-            || quad.corner_radii.top_right.0 > 0.0
-            || quad.corner_radii.bottom_right.0 > 0.0
-            || quad.corner_radii.bottom_left.0 > 0.0
             || quad.border_widths.top.0 > 0.0
             || quad.border_widths.right.0 > 0.0
             || quad.border_widths.bottom.0 > 0.0
@@ -2666,16 +2756,29 @@ impl Occluder {
             return None;
         }
         // Intersect with content_mask and inset by 1 px so subpixel / AA edge pixels are never culled.
+        let corners = quad.corner_radii;
+        let radius = corners
+            .top_left
+            .max(corners.top_right)
+            .max(corners.bottom_left)
+            .max(corners.bottom_right)
+            .as_f32()
+            .max(0.);
+        let reach = match quad.corner_curve {
+            CornerCurve::Circular => radius,
+            CornerCurve::Continuous => radius * 1.53,
+        };
         let bounds = quad.bounds;
+        let (inset_x, inset_y) = if bounds.size.width >= bounds.size.height {
+            (reach, 0.)
+        } else {
+            (0., reach)
+        };
         let mask = quad.content_mask.bounds;
-        let left = bounds.origin.x.0.max(mask.origin.x.0) + 1.0;
-        let top = bounds.origin.y.0.max(mask.origin.y.0) + 1.0;
-        let right = (bounds.origin.x.0 + bounds.size.width.0)
-            .min(mask.origin.x.0 + mask.size.width.0)
-            - 1.0;
-        let bottom = (bounds.origin.y.0 + bounds.size.height.0)
-            .min(mask.origin.y.0 + mask.size.height.0)
-            - 1.0;
+        let left = (bounds.left().0 + inset_x).max(mask.left().0) + 1.;
+        let top = (bounds.top().0 + inset_y).max(mask.top().0) + 1.;
+        let right = (bounds.right().0 - inset_x).min(mask.right().0) - 1.;
+        let bottom = (bounds.bottom().0 - inset_y).min(mask.bottom().0) - 1.;
         let width = right - left;
         let height = bottom - top;
         // Skip tiny occluders so dense text scenes with many row fills avoid scanning them.
@@ -3456,11 +3559,78 @@ mod tests {
     }
 
     #[test]
-    fn rounded_bordered_and_translucent_quads_do_not_occlude() {
+    fn rounded_panel_culling_respects_corner_reach_and_backdrop_reads() {
+        let culled = |curve, read| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(test_quad(40., 2., 6., 6., 0.5));
+            if read {
+                scene.insert_primitive(effect_primitive(40.));
+            }
+            scene.insert_primitive(Quad {
+                corner_radii: Corners::all(ScaledPixels(32.)),
+                corner_curve: curve,
+                ..test_quad(0., 0., 200., 120., 1.)
+            });
+            scene.finish();
+            scene.culled_primitives()
+        };
+        assert_eq!(culled(CornerCurve::Circular, false), 1);
+        assert_eq!(culled(CornerCurve::Continuous, false), 0);
+        assert_eq!(culled(CornerCurve::Circular, true), 0);
+    }
+
+    #[test]
+    fn rounded_panels_cull_only_their_clipped_opaque_interior() {
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            for portrait in [false, true] {
+                let rect = |x, y, w, h, a| {
+                    if portrait {
+                        test_quad(y, x, h, w, a)
+                    } else {
+                        test_quad(x, y, w, h, a)
+                    }
+                };
+                let mut scene = Scene::default();
+                let mut cover = rect(10.25, 30.5, 400., 160., 1.);
+                cover.content_mask.bounds = rect(0., 48.5, 360., 160., 1.).bounds;
+                cover.corner_curve = curve;
+                cover.corner_radii.top_left = ScaledPixels(32.);
+                let outside = [
+                    rect(11.5, 50., 5., 5., 0.6),
+                    rect(80., 49., 10., 8., 0.4),
+                    rect(354., 90., 10., 6., 0.5),
+                ];
+                for quad in outside {
+                    scene.insert_primitive(quad);
+                }
+                scene.push_layer();
+                scene.insert_primitive(rect(80., 60., 80., 70., 0.5));
+                scene.push_layer();
+                scene.insert_primitive(rect(90., 66., 32., 24., 0.75));
+                scene.pop_layer();
+                scene.pop_layer();
+                scene.insert_primitive(cover);
+                let front = rect(105., 70., 40., 42., 0.9);
+                scene.insert_primitive(front);
+                scene.finish();
+
+                assert_eq!(scene.culled_primitives(), 2);
+                assert_eq!(scene.quads.len(), 5);
+                for kept in outside {
+                    assert!(scene.quads.iter().any(|q| q.bounds == kept.bounds));
+                }
+                assert_eq!(scene.quads[3].bounds, cover.bounds);
+                assert_eq!(scene.quads[4].bounds, front.bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_corners_borders_and_translucent_fills_do_not_occlude() {
         let mut scene = Scene::default();
         scene.insert_primitive(test_quad(50., 50., 40., 40., 0.5));
-        let mut rounded = test_quad(20., 20., 120., 120., 1.0);
-        rounded.corner_radii = Corners::all(ScaledPixels(4.));
+        let mut rounded = test_quad(48., 48., 120., 120., 1.0);
+        rounded.corner_radii = Corners::all(ScaledPixels(16.));
         scene.insert_primitive(rounded);
         let mut bordered = test_quad(20., 20., 120., 120., 1.0);
         bordered.border_widths = Edges::all(ScaledPixels(1.));
@@ -3473,7 +3643,7 @@ mod tests {
     }
 
     #[test]
-    fn quads_with_a_continuous_corner_do_not_occlude() {
+    fn continuous_corners_do_not_occlude_their_cutouts() {
         let culled = |radii: [f32; 4]| {
             let mut scene = Scene::default();
             for (x, y) in [(22., 22.), (128., 22.), (128., 128.), (22., 128.)] {
@@ -4405,6 +4575,7 @@ mod tests {
         scene.set_composite_recording(true);
         // Below the effect, in the part that it reads and doesn't draw over.
         scene.insert_primitive(quad(30., 10.));
+        scene.push_composite_group();
         scene.push_layer();
         scene.set_open_layer_clip(ContentMask {
             bounds: bounds(0., 20.),
@@ -4419,6 +4590,7 @@ mod tests {
             },
         ));
         scene.pop_layer();
+        scene.pop_composite_group();
         scene.insert_primitive(quad(25., 20.));
         scene.finish();
 
@@ -4427,6 +4599,12 @@ mod tests {
         let placed = custom.effect().expect("an effect");
         assert_eq!(placed.clip.bounds, bounds(0., 20.));
         assert_eq!(scene.quads.len(), 2, "what the effect reads was culled");
+        assert!(scene.quads[0].order <= custom.order && custom.order < scene.quads[1].order);
+        let [parent, child] = scene.composite_groups() else {
+            panic!("expected the two nested groups")
+        };
+        assert_eq!(child.content_bounds, placed.clip.bounds);
+        assert_eq!(parent.visible_bounds, placed.clip.bounds);
     }
 
     #[test]

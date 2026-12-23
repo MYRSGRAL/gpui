@@ -85,6 +85,8 @@ pub(crate) struct WebWindowInner {
     pub(crate) touch_tap_candidate: Cell<Option<(i32, Point<Pixels>)>>,
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
+    /// The next animation frame has to draw, even if GPUI has nothing new to show.
+    redraw_requested: Cell<bool>,
     raf_id: Cell<Option<i32>>,
     raf_function: RefCell<Option<js_sys::Function>>,
 }
@@ -225,6 +227,7 @@ impl WebWindow {
             touch_tap_candidate: Cell::new(None),
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
+            redraw_requested: Cell::new(false),
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
         });
@@ -463,7 +466,7 @@ impl WebWindowInner {
                 |callback| {
                     callback(RequestFrameOptions {
                         require_presentation: false,
-                        force_render: false,
+                        force_render: this.redraw_requested.take(),
                         signal_at: None,
                         signal_source: FrameRequestSource::NativeCallback,
                     })
@@ -951,10 +954,17 @@ impl PlatformWindow for WebWindow {
 
     fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
         let mut state = self.inner.state.borrow_mut();
+        let changed = state.background_appearance != background;
         state.background_appearance = background;
         state
             .renderer
             .update_transparency(background != WindowBackgroundAppearance::Opaque);
+        drop(state);
+        if changed {
+            // The canvas shows a frame drawn for the previous appearance.
+            self.inner.redraw_requested.set(true);
+            self.inner.wake_frame_loop();
+        }
     }
 
     fn minimize(&self) {

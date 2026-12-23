@@ -1380,12 +1380,12 @@ mod tests {
         let entity = cx.new(|_| StreamEmitter);
         cx.update(App::clear_accessed_entities);
         let mut events = cx.events(&entity);
-        assert!(cx.update(|app| app.entities.take_accessed().is_empty()));
+        assert!(!cx.update(|app| app.entities.has_accessed()));
         cx.update(|app| {
             entity.update(app, |_, cx| cx.emit(1));
             app.clear_accessed_entities();
         });
-        assert!(cx.update(|app| app.entities.take_accessed().is_empty()));
+        assert!(!cx.update(|app| app.entities.has_accessed()));
         assert_eq!(events.next().now_or_never(), Some(Some(1)));
     }
 

@@ -31,3 +31,40 @@ fn a_deserialized_refinement_may_omit_nested_fields() {
     assert_eq!(label.size, 16);
     assert_eq!(label.padding.left, 4);
 }
+
+#[derive(Clone, Refineable)]
+#[refineable(serde::Deserialize)]
+struct QualifiedLabel {
+    #[refineable]
+    padding: Padding,
+}
+
+#[test]
+fn qualified_deserialize_can_omit_a_nested_refinement() {
+    let patch: QualifiedLabelRefinement = serde_json::from_str("{}").unwrap();
+    let mut label = QualifiedLabel {
+        padding: Padding { left: 4 },
+    };
+    label.refine(&patch);
+    assert_eq!(label.padding.left, 4);
+}
+
+#[derive(Clone, Refineable)]
+#[refineable(::serde::Serialize)]
+struct Position {
+    x: u32,
+    y: u32,
+}
+
+#[test]
+fn qualified_serialize_omits_unspecified_fields() {
+    let position = Position { x: 0, y: 8 };
+    let refinement = position.subtract(&PositionRefinement {
+        x: Some(4),
+        y: Some(8),
+    });
+    assert_eq!(
+        serde_json::to_value(refinement).unwrap(),
+        serde_json::json!({ "x": 0 })
+    );
+}

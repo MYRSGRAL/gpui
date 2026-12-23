@@ -1,7 +1,8 @@
 #[cfg(debug_assertions)]
 use crate::BorderStyle;
 use crate::{
-    App, Bounds, Display, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad,
+    App, Bounds, Corners, Display, Edges, Fill, Hsla, Pixels, Point, ScaledPixels, Style, Window,
+    color::BackgroundTag, point, px, quad,
 };
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
@@ -76,7 +77,10 @@ impl Style {
             ));
         }
 
-        window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
+        if self.box_shadow.iter().any(|shadow| shadow.inset) {
+            let (bounds, corner_radii) = self.inside_border(bounds, corner_radii, window);
+            window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
+        }
 
         continuation(window, cx);
 
@@ -100,6 +104,40 @@ impl Style {
         }
     }
 
+    /// The area inside the border, where CSS draws inset shadows. The border is painted
+    /// last and would cover a shadow drawn under it.
+    fn inside_border(
+        &self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        window: &Window,
+    ) -> (Bounds<Pixels>, Corners<Pixels>) {
+        let border = self.border_widths.to_pixels(window.rem_size());
+        if !self.border_widths.any(|width| !width.is_zero()) {
+            return (bounds, corner_radii);
+        }
+
+        // Snapped like the border quad, so the two meet at every scale factor.
+        let outer = window.snap_bounds(bounds);
+        let widths = window.snap_border_widths(border);
+        let near = outer.origin + point(widths.left, widths.top);
+        let far = outer.bottom_right() - point(widths.right, widths.bottom);
+        let far = point(far.x.max(near.x), far.y.max(near.y));
+        let scale_factor = window.scale_factor();
+        let unscale = |point: Point<ScaledPixels>| point.map(|edge| px(edge.0 / scale_factor));
+        let inside = Bounds::from_corners(unscale(near), unscale(far));
+
+        let inner_radius = |radius: Pixels, x: Pixels, y: Pixels| (radius - x.max(y)).max(px(0.));
+        let corner_radii = Corners {
+            top_left: inner_radius(corner_radii.top_left, border.left, border.top),
+            top_right: inner_radius(corner_radii.top_right, border.right, border.top),
+            bottom_right: inner_radius(corner_radii.bottom_right, border.right, border.bottom),
+            bottom_left: inner_radius(corner_radii.bottom_left, border.left, border.bottom),
+        }
+        .clamp_radii_for_quad_size(inside.size);
+        (inside, corner_radii)
+    }
+
     fn is_border_visible(&self) -> bool {
         self.border_color
             .is_some_and(|color| !color.is_transparent())
@@ -109,7 +147,34 @@ impl Style {
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
-    use crate::{BoxShadow, TestAppContext, div, point, prelude::*, px, red, size};
+    use crate::{
+        Bounds, BoxShadow, Corners, TestAppContext, div, point, prelude::*, px, red, size,
+    };
+
+    #[gpui::test]
+    fn inset_shadow_lies_inside_the_border(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let ring = BoxShadow::new(px(0.), px(0.), red())
+                .spread_radius(px(2.))
+                .inset();
+            div()
+                .size(px(50.))
+                .border(px(4.))
+                .border_color(red())
+                .rounded(px(10.))
+                .shadow(vec![ring])
+        });
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let [shadow] = window.rendered_frame.scene.shadows.as_slice() else {
+                panic!("expected one shadow");
+            };
+            let inside = Bounds::new(point(px(4.), px(4.)), size(px(42.), px(42.)));
+            assert_eq!(shadow.bounds, inside.scale(scale));
+            assert_eq!(shadow.corner_radii, Corners::all(px(6.)).scale(scale));
+        });
+    }
 
     #[gpui::test]
     fn hidden_element_paints_no_shadow(cx: &mut TestAppContext) {

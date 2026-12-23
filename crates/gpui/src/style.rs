@@ -47,70 +47,26 @@ impl ObjectFit {
 
     /// Get the bounds of an image whose original display size is `image_size`.
     pub(crate) fn fit(&self, bounds: Bounds<Pixels>, image_size: Size<Pixels>) -> Bounds<Pixels> {
-        let image_ratio = image_size.width / image_size.height;
-        let bounds_ratio = bounds.size.width / bounds.size.height;
-
-        match self {
-            ObjectFit::Fill => bounds,
-            ObjectFit::Contain => {
-                let new_size = if bounds_ratio > image_ratio {
-                    size(
-                        image_size.width * (bounds.size.height / image_size.height),
-                        bounds.size.height,
-                    )
+        let new_size = match self {
+            ObjectFit::Fill => return bounds,
+            ObjectFit::None => return Bounds::new(bounds.origin, image_size),
+            ObjectFit::ScaleDown
+                if image_size.width <= bounds.size.width
+                    && image_size.height <= bounds.size.height =>
+            {
+                image_size
+            }
+            _ if image_size.width <= Pixels::ZERO || image_size.height <= Pixels::ZERO => {
+                Size::default()
+            }
+            ObjectFit::Contain | ObjectFit::ScaleDown | ObjectFit::Cover => {
+                let wider = if bounds.size.height == Pixels::ZERO {
+                    bounds.size.width > Pixels::ZERO
                 } else {
-                    size(
-                        bounds.size.width,
-                        image_size.height * (bounds.size.width / image_size.width),
-                    )
+                    bounds.size.width / bounds.size.height > image_size.width / image_size.height
                 };
 
-                Bounds {
-                    origin: point(
-                        bounds.origin.x + (bounds.size.width - new_size.width) / 2.0,
-                        bounds.origin.y + (bounds.size.height - new_size.height) / 2.0,
-                    ),
-                    size: new_size,
-                }
-            }
-            ObjectFit::ScaleDown => {
-                // Check if the image is larger than the bounds in either dimension.
-                if image_size.width > bounds.size.width || image_size.height > bounds.size.height {
-                    // If the image is larger, use the same logic as Contain to scale it down.
-                    let new_size = if bounds_ratio > image_ratio {
-                        size(
-                            image_size.width * (bounds.size.height / image_size.height),
-                            bounds.size.height,
-                        )
-                    } else {
-                        size(
-                            bounds.size.width,
-                            image_size.height * (bounds.size.width / image_size.width),
-                        )
-                    };
-
-                    Bounds {
-                        origin: point(
-                            bounds.origin.x + (bounds.size.width - new_size.width) / 2.0,
-                            bounds.origin.y + (bounds.size.height - new_size.height) / 2.0,
-                        ),
-                        size: new_size,
-                    }
-                } else {
-                    // If the image is smaller than or equal to the container, display it at its original size,
-                    // centered within the container.
-                    let original_size = size(image_size.width, image_size.height);
-                    Bounds {
-                        origin: point(
-                            bounds.origin.x + (bounds.size.width - original_size.width) / 2.0,
-                            bounds.origin.y + (bounds.size.height - original_size.height) / 2.0,
-                        ),
-                        size: original_size,
-                    }
-                }
-            }
-            ObjectFit::Cover => {
-                let new_size = if bounds_ratio > image_ratio {
+                if wider == matches!(self, ObjectFit::Cover) {
                     size(
                         bounds.size.width,
                         image_size.height * (bounds.size.width / image_size.width),
@@ -120,20 +76,16 @@ impl ObjectFit {
                         image_size.width * (bounds.size.height / image_size.height),
                         bounds.size.height,
                     )
-                };
-
-                Bounds {
-                    origin: point(
-                        bounds.origin.x + (bounds.size.width - new_size.width) / 2.0,
-                        bounds.origin.y + (bounds.size.height - new_size.height) / 2.0,
-                    ),
-                    size: new_size,
                 }
             }
-            ObjectFit::None => Bounds {
-                origin: bounds.origin,
-                size: image_size,
-            },
+        };
+
+        Bounds {
+            origin: point(
+                bounds.origin.x + (bounds.size.width - new_size.width) / 2.0,
+                bounds.origin.y + (bounds.size.height - new_size.height) / 2.0,
+            ),
+            size: new_size,
         }
     }
 }
@@ -1487,6 +1439,30 @@ mod tests {
         assert_eq!(
             Some(FontWeight::SEMIBOLD),
             style.text_style().unwrap().font_weight
+        );
+    }
+
+    #[test]
+    fn object_fit_handles_empty_images() {
+        let origin = point(px(10.), px(20.));
+        let bounds = Bounds::new(origin, size(px(100.), px(100.)));
+        let empty = Bounds::new(bounds.center(), Size::default());
+        let collapsed = Bounds::new(origin, Size::default());
+
+        for image in [
+            size(px(0.), px(0.)),
+            size(px(0.), px(50.)),
+            size(px(50.), px(0.)),
+            size(px(-1.), px(50.)),
+        ] {
+            assert_eq!(ObjectFit::Contain.fit(bounds, image), empty);
+            assert_eq!(ObjectFit::Cover.fit(bounds, image), empty);
+            assert_eq!(ObjectFit::ScaleDown.fit(collapsed, image), collapsed);
+        }
+        let narrow = size(px(0.), px(50.));
+        assert_eq!(
+            ObjectFit::ScaleDown.fit(bounds, narrow),
+            Bounds::new(point(px(60.), px(45.)), narrow)
         );
     }
 }

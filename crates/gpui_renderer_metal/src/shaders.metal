@@ -1397,9 +1397,8 @@ float4 background_color(PreparedBackground prepared, Background background,
       break;
     }
     case 2: {
-      float pattern_height_encoded = background.gradient_angle_or_pattern_height;
-      float pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
-      float pattern_interval = fmod(pattern_height_encoded, 65535.0) / 255.0;
+      float pattern_width = background.colors[0].percentage;
+      float pattern_interval = background.colors[1].percentage;
       float pattern_height = pattern_width + pattern_interval;
       // Only the rotated x coordinate is used, and multiplying by the
       // rotation reduces it to dot(v, float2(cos a, sin a)).

@@ -285,7 +285,7 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
         let cx = cx.to_async();
         move |action| {
             let app = cx.app.upgrade()?;
-            let cx = app.try_borrow_mut().ok()?;
+            let cx = app.try_borrow().ok()?;
             if let Some(handle) = cx.active_window() {
                 let window = cx.windows.get(handle.window_id())?.as_ref()?;
                 return Some(MenuCommandState {
@@ -370,6 +370,41 @@ mod tests {
             assert_eq!(state.enabled, index == 1);
             assert_eq!(state.binding.is_some(), index == 1);
         }
+    }
+
+    #[gpui::test]
+    fn menu_validation_allows_read_only_app_borrow(cx: &mut gpui::TestAppContext) {
+        use crate::{Context, FocusHandle, InteractiveElement, KeyBinding, Render, Window, div};
+        gpui::actions!(menu_borrow_tests, [Run]);
+
+        struct Pane(FocusHandle);
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                div().key_context("Root").track_focus(&self.0)
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("ctrl-r", Run, Some("Root"))]);
+            cx.set_menus([Menu::new("App").items([MenuItem::action("Run", Run)])]);
+        });
+        let window = cx.add_window(|_, cx| Pane(cx.focus_handle()));
+        window
+            .update(cx, |pane, window, cx| {
+                window.activate_window();
+                pane.0.focus(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let mut callback = cx.platform().menu_command_state.borrow_mut();
+        let validate = callback.as_mut().unwrap();
+        let app = cx.app.borrow();
+        assert!(validate(&Run).is_some());
+        drop(app);
+        let app = cx.app.borrow_mut();
+        assert!(validate(&Run).is_none());
+        drop(app);
     }
 
     #[gpui::test]

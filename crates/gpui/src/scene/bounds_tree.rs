@@ -20,6 +20,13 @@ const TIER_COUNT: usize = 3;
 const LARGE_TIER_MIN_FRACTION: f32 = 0.25;
 const MEDIUM_TIER_MIN_FRACTION: f32 = 0.0625;
 
+/// How many pages of a [`PaintOrderIndex`] a query may visit on average before
+/// the size tiers replace it.
+const MAX_PAINT_ORDER_VISITS: usize = 8;
+
+/// Enough levels of a [`PaintOrderIndex`] for more bounds than fit in memory.
+const MAX_PAINT_ORDER_LEVELS: usize = 16;
+
 /// Maps between `f32` bits and integers ordered exactly like
 /// [`f32::total_cmp`]. The mapping is its own inverse.
 ///
@@ -60,19 +67,22 @@ fn heuristic_center(min: i32, max: i32) -> f32 {
 
 /// A spatial tree optimized for finding the maximum key among intersecting bounds.
 ///
-/// This is a paged R-tree specifically designed for assigning z-order to
-/// overlapping UI elements. Each bounds has an ordering and a kind; bounds
-/// sharing an ordering are drawn in the order of their kinds.
+/// This is specifically designed for assigning z-order to overlapping UI elements.
+/// Each bounds has an ordering and a kind; bounds sharing an ordering are drawn in
+/// the order of their kinds.
 ///
-/// Every page stores its entries' bounds in structure-of-arrays lanes along with
+/// Bounds go to a [`PaintOrderIndex`], which is cheap to fill. If queries have to
+/// visit many of its pages, a paged R-tree replaces it for the rest of the frame.
+///
+/// Every page of the R-tree stores its entries' bounds in structure-of-arrays lanes along with
 /// their keys sorted ascending, so searches can scan from the highest key down and
 /// stop as soon as no remaining entry can improve on the best match. Within each
 /// size tier, all leaf pages are at the same depth.
 ///
 /// Bounds that can never affect a future query result are not stored: a new
 /// bounds contained in an intersecting bounds with an equal or greater key is
-/// dropped, and a stored bounds contained in a new bounds with an equal or greater
-/// key is overwritten by it.
+/// dropped, and in the R-tree a stored bounds contained in a new bounds with an
+/// equal or greater key is overwritten by it.
 ///
 /// Tiers, split axes and subtree choice only affect speed, never orderings.
 /// Search pruning requires each internal slot's key to equal its child's
@@ -85,9 +95,12 @@ pub(super) struct BoundsTree {
     pending_kind: PrimitiveKind,
     /// The next expected bounds once a second pass over the same geometry starts.
     next_repeat: Option<usize>,
+    paint_order: PaintOrderIndex,
+    /// Whether the bounds are in `tiers` and not in `paint_order`.
+    uses_tiers: bool,
     /// From largest to smallest bounds.
     tiers: [PageTree; TIER_COUNT],
-    /// The union of every stored bounds.
+    /// The union of every bounds in `tiers`.
     scene_bounds: Option<NodeBounds>,
     /// The bounds and key of a stored bounds with the greatest key, which answers
     /// any query that intersects it without searching.
@@ -554,6 +567,11 @@ fn highest_slot(mask: u8) -> usize {
 #[derive(Clone, Copy, Debug)]
 enum WinnerLocation {
     MaxLeaf,
+    Backdrop,
+    PaintOrder {
+        page_index: usize,
+        slot: usize,
+    },
     Leaf {
         tier: usize,
         page_index: usize,
@@ -564,6 +582,183 @@ enum WinnerLocation {
 struct SearchResult {
     key: Key,
     location: Option<WinnerLocation>,
+}
+
+/// Bounds in the order they were painted, eight to a page, below pages that hold
+/// the union and the greatest key of eight pages each.
+///
+/// Elements that are painted one after the other are usually close to each other,
+/// so the pages are compact without choosing a place for each bounds.
+#[derive(Debug, Default)]
+struct PaintOrderIndex {
+    /// A bounds that is kept out of the pages, until one that contains it takes
+    /// its place. This is usually the background of the window, which would
+    /// otherwise make every query visit its page.
+    backdrop: Option<(NodeBounds, Key)>,
+    /// The pages of single bounds, then each level above, up to a single page.
+    levels: Vec<PaintOrderLevel>,
+    /// The number of bounds in the pages.
+    len: usize,
+    /// How many pages the queries visited.
+    visits: usize,
+}
+
+#[derive(Debug, Default)]
+struct PaintOrderLevel {
+    pages: Vec<PaintOrderPage>,
+    retention: BufferRetention,
+}
+
+/// Unlike in a [`Page`], the keys aren't sorted.
+#[derive(Debug)]
+struct PaintOrderPage {
+    lanes: BoundsLanes,
+    keys: [Key; PAGE_CAPACITY],
+}
+
+impl PaintOrderPage {
+    /// A page whose slots intersect nothing.
+    fn new() -> Self {
+        Self {
+            lanes: BoundsLanes {
+                min_x: [i32::MAX; PAGE_CAPACITY],
+                min_y: [i32::MAX; PAGE_CAPACITY],
+                max_x: [i32::MIN; PAGE_CAPACITY],
+                max_y: [i32::MIN; PAGE_CAPACITY],
+            },
+            keys: [Key::MIN; PAGE_CAPACITY],
+        }
+    }
+
+    fn include(&mut self, slot: usize, bounds: &NodeBounds, key: Key) {
+        self.lanes.set(slot, self.lanes.get(slot).union(bounds));
+        self.keys[slot] = self.keys[slot].max(key);
+    }
+}
+
+impl PaintOrderIndex {
+    fn clear(&mut self) {
+        for PaintOrderLevel { pages, retention } in &mut self.levels {
+            let used = pages.len();
+            pages.clear();
+            shrink_vec(pages, retention, used);
+        }
+        self.backdrop = None;
+        self.len = 0;
+        self.visits = 0;
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.levels
+            .iter()
+            .map(|level| level.pages.capacity() * size_of::<PaintOrderPage>())
+            .sum()
+    }
+
+    fn is_scattered(&self) -> bool {
+        self.visits > (self.len + PAGE_CAPACITY) * MAX_PAINT_ORDER_VISITS
+    }
+
+    fn push(&mut self, bounds: NodeBounds, key: Key) {
+        // Every query that intersects the old backdrop also intersects a bounds
+        // that contains it, and that has a key at least as great.
+        if self
+            .backdrop
+            .as_ref()
+            .is_none_or(|(backdrop, max_key)| bounds.contains(backdrop) && key >= *max_key)
+        {
+            self.backdrop = Some((bounds, key));
+            return;
+        }
+
+        let mut index = self.len;
+        self.len += 1;
+        for depth in 0.. {
+            if depth == self.levels.len() {
+                self.levels.push(PaintOrderLevel::default());
+            }
+            let (below, level) = self.levels.split_at_mut(depth);
+            let pages = &mut level[0].pages;
+            let slot = index % PAGE_CAPACITY;
+            index /= PAGE_CAPACITY;
+            if pages.is_empty() {
+                let mut page = PaintOrderPage::new();
+                // A level starts once the one below has a second page.
+                if let Some(first) = below.last().map(|below| &below.pages[0]) {
+                    for slot in 0..PAGE_CAPACITY {
+                        page.include(0, &first.lanes.get(slot), first.keys[slot]);
+                    }
+                }
+                pages.push(page);
+            }
+            if index == pages.len() {
+                pages.push(PaintOrderPage::new());
+            }
+            pages[index].include(slot, &bounds, key);
+            if pages.len() == 1 {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn find_max_key(&mut self, query: &NodeBounds, max_key: Key) -> Option<(Key, WinnerLocation)> {
+        let mut best_key = Key::MIN;
+        let mut winner = None;
+        if let Some((backdrop, key)) = &self.backdrop
+            && backdrop.intersects(query)
+        {
+            best_key = *key;
+            winner = Some((*key, WinnerLocation::Backdrop));
+        }
+        let Some(top) = self
+            .levels
+            .iter()
+            .rposition(|level| !level.pages.is_empty())
+        else {
+            return winner;
+        };
+
+        let mut masks = [0u8; MAX_PAINT_ORDER_LEVELS];
+        let mut depth = top;
+        let mut page_index = 0;
+        let mut page = &self.levels[top].pages[0];
+        let mut mask = page.lanes.intersection_mask(query);
+        self.visits += 1;
+        loop {
+            while mask == 0 {
+                if depth == top {
+                    return winner;
+                }
+                depth += 1;
+                page_index /= PAGE_CAPACITY;
+                page = &self.levels[depth].pages[page_index];
+                mask = masks[depth];
+            }
+            // The latest bounds are usually on top.
+            let slot = highest_slot(mask);
+            mask &= !(1 << slot);
+            let key = page.keys[slot];
+            if key <= best_key {
+                continue;
+            }
+            if depth == 0 {
+                best_key = key;
+                winner = Some((key, WinnerLocation::PaintOrder { page_index, slot }));
+                if key == max_key {
+                    return winner;
+                }
+                continue;
+            }
+            masks[depth] = mask;
+            depth -= 1;
+            page_index = page_index * PAGE_CAPACITY + slot;
+            page = &self.levels[depth].pages[page_index];
+            mask = page.lanes.intersection_mask(query);
+            self.visits += 1;
+        }
+    }
 }
 
 /// Области чтения фона. Нужны только на время отсечения.
@@ -816,6 +1011,8 @@ impl BoundsTree {
         if self.max_leaf.is_none() {
             self.clear_pending();
         }
+        self.paint_order.clear();
+        self.uses_tiers = false;
         for tier in &mut self.tiers {
             tier.clear();
         }
@@ -845,6 +1042,7 @@ impl BoundsTree {
             .iter()
             .map(PageTree::allocated_bytes)
             .sum::<usize>()
+            + self.paint_order.allocated_bytes()
             + self.insert_path.capacity() * size_of::<PathStep>()
             + self.search_stack.capacity() * size_of::<(usize, u8)>()
     }
@@ -983,16 +1181,40 @@ impl BoundsTree {
         if is_new_max {
             self.max_leaf = Some((new_bounds, key));
         }
-        let scene_bounds = match &self.scene_bounds {
-            None => new_bounds,
-            Some(scene_bounds) => scene_bounds.union(&new_bounds),
-        };
-        self.scene_bounds = Some(scene_bounds);
-        let tier = Self::tier_for(&new_bounds, &scene_bounds);
-        self.tiers[tier].insert(new_bounds, key, &mut self.insert_path);
-        self.frame_peak_insert_path = self.frame_peak_insert_path.max(self.insert_path.len());
+        if self.uses_tiers {
+            self.insert_into_tier(new_bounds, key);
+        } else {
+            self.paint_order.push(new_bounds, key);
+            if self.paint_order.is_scattered() {
+                self.move_to_tiers();
+            }
+        }
 
         ordering
+    }
+
+    #[cold]
+    fn move_to_tiers(&mut self) {
+        self.uses_tiers = true;
+        if let Some((bounds, key)) = self.paint_order.backdrop {
+            self.insert_into_tier(bounds, key);
+        }
+        for index in 0..self.paint_order.len {
+            let page = &self.paint_order.levels[0].pages[index / PAGE_CAPACITY];
+            let slot = index % PAGE_CAPACITY;
+            self.insert_into_tier(page.lanes.get(slot), page.keys[slot]);
+        }
+    }
+
+    fn insert_into_tier(&mut self, bounds: NodeBounds, key: Key) {
+        let scene_bounds = match &self.scene_bounds {
+            None => bounds,
+            Some(scene_bounds) => scene_bounds.union(&bounds),
+        };
+        self.scene_bounds = Some(scene_bounds);
+        let tier = Self::tier_for(&bounds, &scene_bounds);
+        self.tiers[tier].insert(bounds, key, &mut self.insert_path);
+        self.frame_peak_insert_path = self.frame_peak_insert_path.max(self.insert_path.len());
     }
 
     fn tier_for(bounds: &NodeBounds, scene_bounds: &NodeBounds) -> usize {
@@ -1013,6 +1235,15 @@ impl BoundsTree {
                 .max_leaf
                 .as_ref()
                 .is_some_and(|(bounds, _)| bounds.contains(inner)),
+            WinnerLocation::Backdrop => self
+                .paint_order
+                .backdrop
+                .as_ref()
+                .is_some_and(|(bounds, _)| bounds.contains(inner)),
+            WinnerLocation::PaintOrder { page_index, slot } => self.paint_order.levels[0].pages
+                [page_index]
+                .lanes
+                .slot_contains(slot, inner),
             WinnerLocation::Leaf {
                 tier,
                 page_index,
@@ -1031,6 +1262,9 @@ impl BoundsTree {
             return Some((*global_max_key, WinnerLocation::MaxLeaf));
         }
         let global_max_key = *global_max_key;
+        if !self.uses_tiers {
+            return self.paint_order.find_max_key(query, global_max_key);
+        }
 
         let mut best = SearchResult {
             key: Key::MIN,
@@ -1235,8 +1469,8 @@ mod tests {
             tree.pending.is_empty() || tree.max_leaf.is_none(),
             "{label}"
         );
-        let mut stored_count = tree.pending.len();
-        let mut max_key = None;
+        let (paint_order_count, mut max_key) = assert_paint_order_invariants(tree, label);
+        let mut stored_count = tree.pending.len() + paint_order_count;
         for (tier_index, tier) in tree.tiers.iter().enumerate() {
             let label = format!("{label} tier {tier_index}");
             stored_count += assert_tier_invariants(tier, &label);
@@ -1256,8 +1490,60 @@ mod tests {
             max_key,
             "{label}"
         );
-        if max_key.is_none() {
+        if !tree.uses_tiers {
             assert!(tree.scene_bounds.is_none(), "{label}");
+        }
+    }
+
+    /// Returns the number of bounds outside of the tiers and their greatest key.
+    fn assert_paint_order_invariants(tree: &BoundsTree, label: &str) -> (usize, Option<Key>) {
+        if tree.uses_tiers {
+            return (0, None);
+        }
+        let index = &tree.paint_order;
+        let mut max_key = index.backdrop.as_ref().map(|(_, key)| *key);
+        let mut expected_pages = index.len.div_ceil(PAGE_CAPACITY);
+        for (depth, level) in index.levels.iter().enumerate() {
+            assert_eq!(level.pages.len(), expected_pages, "{label} level {depth}");
+            for (page_index, page) in level.pages.iter().enumerate() {
+                max_key = cmp::max(max_key, page.keys.iter().copied().max());
+                let Some(parent) = index
+                    .levels
+                    .get(depth + 1)
+                    .and_then(|parents| parents.pages.get(page_index / PAGE_CAPACITY))
+                else {
+                    assert!(level.pages.len() <= 1, "{label} level {depth}");
+                    continue;
+                };
+                let slot = page_index % PAGE_CAPACITY;
+                assert_eq!(Some(parent.keys[slot]), page.keys.iter().copied().max());
+                let used = if depth == 0 {
+                    (index.len - page_index * PAGE_CAPACITY).min(PAGE_CAPACITY)
+                } else {
+                    (index.levels[depth - 1].pages.len() - page_index * PAGE_CAPACITY)
+                        .min(PAGE_CAPACITY)
+                };
+                for child in 0..used {
+                    assert!(
+                        covers(&parent.lanes.get(slot), &page.lanes.get(child)),
+                        "{label} level {depth}"
+                    );
+                }
+            }
+            expected_pages = if expected_pages > 1 {
+                expected_pages.div_ceil(PAGE_CAPACITY)
+            } else {
+                0
+            };
+        }
+        (index.len + usize::from(index.backdrop.is_some()), max_key)
+    }
+
+    /// A tree that doesn't wait for scattered bounds before it uses the tiers.
+    fn tree_with_tiers() -> BoundsTree {
+        BoundsTree {
+            uses_tiers: true,
+            ..BoundsTree::default()
         }
     }
 
@@ -1348,6 +1634,8 @@ mod tests {
             .map(|page| page.len())
             .sum::<usize>()
             + tree.pending.len()
+            + tree.paint_order.len
+            + usize::from(tree.paint_order.backdrop.is_some())
     }
 
     fn tree_height(tree: &BoundsTree) -> usize {
@@ -1493,6 +1781,36 @@ mod tests {
             .collect()
     }
 
+    /// Panes with a background, rows of short bounds and a few that span several
+    /// rows, then a menu above them, each painted from top to bottom.
+    fn panes_scenario(rng: &mut impl Rng) -> Vec<Bounds<ScaledPixels>> {
+        let mut items = vec![bounds(0.0, 0.0, 3_000.0, 2_000.0)];
+        for (left, top, width, height) in [
+            (0.0, 0.0, 500.0, 2_000.0),
+            (500.0, 0.0, 1_500.0, 2_000.0),
+            (2_000.0, 0.0, 1_000.0, 2_000.0),
+            (700.0, 300.0, 600.0, 700.0),
+        ] {
+            items.push(bounds(left, top, width, height));
+            for row in 0..(height / 20.0) as usize {
+                let row_top = top + row as f32 * 20.0;
+                if rng.random_ratio(1, 8) {
+                    items.push(bounds(left, row_top, width, 20.0));
+                }
+                let mut x = left + 4.0;
+                while x < left + width - 100.0 {
+                    let word = rng.random_range(10.0..90.0);
+                    items.push(bounds(x, row_top + 2.0, word, 16.0));
+                    x += word + rng.random_range(-2.0..60.0);
+                }
+                if rng.random_ratio(1, 16) {
+                    items.push(bounds(left + 30.0, row_top - 30.0, 80.0, 70.0));
+                }
+            }
+        }
+        items
+    }
+
     fn with_kinds(
         items: &[Bounds<ScaledPixels>],
         mode: KindMode,
@@ -1513,6 +1831,7 @@ mod tests {
             let label = format!("{name} {mode:?} seed {seed}");
             let items = with_kinds(items, mode, &mut rng);
             assert_matches_oracle(&mut BoundsTree::default(), &items, &label);
+            assert_matches_oracle(&mut tree_with_tiers(), &items, &label);
         }
     }
 
@@ -1554,6 +1873,23 @@ mod tests {
     fn test_oracle_overlay() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
         assert_scenario_matches_oracle("overlay", &overlay_scenario(&mut rng), 7);
+    }
+
+    #[test]
+    fn test_oracle_panes() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(14);
+        let items = panes_scenario(&mut rng);
+        assert_scenario_matches_oracle("panes", &items, 14);
+        assert!(!uses_tiers_for(&items));
+        assert!(uses_tiers_for(&random_scenario(&mut rng)));
+    }
+
+    fn uses_tiers_for(items: &[Bounds<ScaledPixels>]) -> bool {
+        let mut tree = BoundsTree::default();
+        for item in items {
+            tree.insert(*item, PrimitiveKind::Quad, PrimitiveKind::Shadow);
+        }
+        tree.uses_tiers
     }
 
     #[test]
@@ -1614,7 +1950,7 @@ mod tests {
         }
         assert_eq!(stored_count(&incrementing), 1);
 
-        let mut disjoint = BoundsTree::default();
+        let mut disjoint = tree_with_tiers();
         for item_index in 0..ITEM_COUNT {
             let item = bounds(item_index as f32 * 10.0, 0.0, 5.0, 5.0);
             assert_eq!(disjoint.insert(item, quad, shadow), 1);
@@ -1664,6 +2000,7 @@ mod tests {
             })
             .collect();
         assert_matches_oracle(&mut BoundsTree::default(), &items, "touching");
+        assert_matches_oracle(&mut tree_with_tiers(), &items, "touching");
     }
 
     #[test]
@@ -1703,11 +2040,9 @@ mod tests {
                     (item, kind, max_shared_kind)
                 })
                 .collect();
-            assert_matches_oracle(
-                &mut BoundsTree::default(),
-                &items,
-                &format!("negative sizes {mode:?}"),
-            );
+            let label = format!("negative sizes {mode:?}");
+            assert_matches_oracle(&mut BoundsTree::default(), &items, &label);
+            assert_matches_oracle(&mut tree_with_tiers(), &items, &label);
         }
     }
 
@@ -1727,6 +2062,7 @@ mod tests {
             })
             .collect();
         assert_matches_oracle(&mut BoundsTree::default(), &items, "negative coordinates");
+        assert_matches_oracle(&mut tree_with_tiers(), &items, "negative coordinates");
     }
 
     #[test]
@@ -1829,11 +2165,9 @@ mod tests {
                     (item, kind, max_shared_kind)
                 })
                 .collect();
-            assert_matches_oracle(
-                &mut BoundsTree::default(),
-                &items,
-                &format!("scaled pixels edge values {mode:?}"),
-            );
+            let label = format!("scaled pixels edge values {mode:?}");
+            assert_matches_oracle(&mut BoundsTree::default(), &items, &label);
+            assert_matches_oracle(&mut tree_with_tiers(), &items, &label);
         }
     }
 

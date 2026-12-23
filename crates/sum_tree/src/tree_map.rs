@@ -113,10 +113,15 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
 
     pub fn remove_range(&mut self, start: &impl MapSeekTarget<K>, end: &impl MapSeekTarget<K>) {
         let start = MapSeekTargetAdaptor(start);
-        let end = MapSeekTargetAdaptor(end);
         let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
         let mut new_tree = cursor.slice(&start, Bias::Left);
-        cursor.seek(&end, Bias::Left);
+        let Some(first) = cursor.item() else {
+            return;
+        };
+        if end.cmp_cursor(&first.key).is_le() {
+            return;
+        }
+        cursor.seek_forward(&MapSeekTargetAdaptor(end), Bias::Left);
         new_tree.append(cursor.suffix(), ());
         drop(cursor);
         self.0 = new_tree;
@@ -501,6 +506,33 @@ mod tests {
     }
 
     #[test]
+    fn test_remove_range() {
+        let mut map = TreeMap::from_ordered_entries([(1, 'a'), (3, 'b'), (5, 'c')]);
+        for (start, end) in [(5, 2), (3, 3), (4, 3), (0, 1), (6, 2), (6, 8)] {
+            map.remove_range(&start, &end);
+            assert_eq!(
+                map.iter().collect::<Vec<_>>(),
+                [(&1, &'a'), (&3, &'b'), (&5, &'c')]
+            );
+            assert_eq!(map.get(&3), Some(&'b'));
+            assert_eq!(map.closest(&4), Some((&3, &'b')));
+        }
+
+        map.remove_range(&1, &5);
+        assert_eq!(map.iter().collect::<Vec<_>>(), [(&5, &'c')]);
+        map.remove_range(&0, &6);
+        map.remove_range(&5, &2);
+        assert!(map.is_empty());
+
+        let mut map = TreeMap::from_ordered_entries([(1, ()), (3, ()), (10, ())]);
+        map.remove_range(&7, &5);
+        assert_eq!(
+            map.iter().collect::<Vec<_>>(),
+            [(&1, &()), (&3, &()), (&10, &())]
+        );
+    }
+
+    #[test]
     fn test_remove_between_and_path_successor() {
         use std::path::{Path, PathBuf};
 
@@ -526,6 +558,10 @@ mod tests {
         map.insert(PathBuf::from("b/a/a/a/b"), 4);
         map.insert(PathBuf::from("c"), 5);
         map.insert(PathBuf::from("c/a"), 6);
+
+        let original = map.clone();
+        map.remove_range(&PathBuf::from("c"), &PathDescendants(&PathBuf::from("a")));
+        assert_eq!(map, original);
 
         map.remove_range(
             &PathBuf::from("b/a"),

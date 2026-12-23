@@ -56,6 +56,7 @@ impl GroupTargetPool {
             self.free.append(&mut self.live);
         }
         self.last_frame.clear();
+        let mut available = self.free.len();
         for group in groups {
             if group.hidden {
                 continue;
@@ -64,21 +65,29 @@ impl GroupTargetPool {
             else {
                 continue;
             };
-            let target = if let Some(index) = self.free.iter().position(|target| {
+            let id = if let Some(index) = self.free[..available].iter().position(|target| {
                 target.texture.width() == width && target.texture.height() == height
             }) {
-                self.free.swap_remove(index)
+                available -= 1;
+                self.free.swap(index, available);
+                self.free[available].id
             } else {
-                self.create_target(device, format, width, height)
+                0
             };
-            self.last_frame.push(GroupTargetFrame {
-                id: target.id,
-                width: target.texture.width(),
-                height: target.texture.height(),
-            });
+            self.last_frame.push(GroupTargetFrame { id, width, height });
+        }
+        self.free.drain(..available);
+        for index in 0..self.last_frame.len() {
+            let frame = self.last_frame[index];
+            let target = if frame.id == 0 {
+                let target = self.create_target(device, format, frame.width, frame.height);
+                self.last_frame[index].id = target.id;
+                target
+            } else {
+                self.free.pop().expect("reserved group target")
+            };
             self.live.push(target);
         }
-        self.free.clear();
         Ok(())
     }
 
@@ -240,6 +249,46 @@ mod tests {
             group_target_extent(bounds(9000., 8.), 8192),
             Some((8192, 8))
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn resizing_groups_preserves_matches_after_misses_in_paint_order() -> anyhow::Result<()> {
+        let (context, format) = crate::WgpuContext::new_headless()?;
+        let mut pool = GroupTargetPool::new();
+        let group = |width| CompositeGroup {
+            clip: None,
+            opacity: 0.75,
+            content_bounds: bounds(width, 10.),
+            visible_bounds: bounds(width, 10.),
+            hidden: false,
+            depth: 1,
+            parent: None,
+        };
+        let draw = |pool: &mut GroupTargetPool, widths: &[f32]| -> anyhow::Result<Vec<u64>> {
+            let groups: Vec<_> = widths.iter().copied().map(group).collect();
+            pool.prepare(&context.device, format, 8192, &groups)?;
+            let ids: Vec<_> = pool.live.iter().map(|target| target.id).collect();
+            assert_eq!(pool.cached_target_count(), groups.len());
+            assert!(
+                ids.iter()
+                    .copied()
+                    .eq(pool.last_frame().iter().map(|entry| entry.id))
+            );
+            Ok(ids)
+        };
+        let old = draw(&mut pool, &[12., 24., 36., 48.])?;
+        let new = draw(&mut pool, &[60., 36., 72., 12., 36.])?;
+        assert_eq!(new[1], old[2]);
+        assert_eq!(new[3], old[0]);
+        for i in [0, 2, 4] {
+            assert!(!old.contains(&new[i]));
+        }
+        let mut unique = new;
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 5);
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]

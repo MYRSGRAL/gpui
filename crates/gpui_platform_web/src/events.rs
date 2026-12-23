@@ -226,6 +226,7 @@ impl WebWindowInner {
                     return;
                 };
                 this.state.borrow_mut().mouse_position = position;
+                this.report_pointer_modifiers(modifiers_from_mouse_event(&event, this.is_mac));
                 if this.touch_tap_candidate.get().is_none() {
                     this.touch_tap_candidate
                         .set(Some((event.pointer_id(), position)));
@@ -299,6 +300,7 @@ impl WebWindowInner {
                     return;
                 };
                 this.state.borrow_mut().mouse_position = position;
+                this.report_pointer_modifiers(modifiers_from_mouse_event(&event, this.is_mac));
                 let completes_tap = match this.touch_tap_candidate.get() {
                     Some((pointer_id, _)) if pointer_id == event.pointer_id() => {
                         this.touch_tap_candidate.set(None);

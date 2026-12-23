@@ -554,8 +554,21 @@ impl IosWindowState {
             timestamp: touch_sampled_at(touch),
         };
         self.handle_keyboard_dismiss_touch(&event);
-        self.input_callback
-            .with(|callback| callback(PlatformInput::Touch(event)));
+        let phase = event.phase;
+        let claimed = self
+            .input_callback
+            .with(|callback| callback(PlatformInput::Touch(event)))
+            .is_some_and(|result| result.default_prevented);
+        // An element that claims the drag owns its movement, also downwards.
+        if phase == TouchPhase::Started
+            && claimed
+            && self
+                .keyboard_dismiss_touch
+                .get()
+                .is_some_and(|touch| touch.id == id)
+        {
+            self.keyboard_dismiss_touch.set(None);
+        }
     }
 
     /// Reports modifiers that changed since the last event, which touch events don't carry.

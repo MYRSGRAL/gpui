@@ -711,7 +711,7 @@ fn wrapping_and_truncation_measure_combined_characters_as_shaped() -> Result<()>
 /// cut Arabic text long before it fills its width.
 #[test]
 fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
-    use gpui::TruncateFrom;
+    use gpui::{TruncateFrom, rgb};
 
     let platform = text_system_with_ibm_plex()?;
     platform.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
@@ -728,7 +728,46 @@ fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
         font: font.clone(),
         ..Default::default()
     }];
+    let split_runs: Vec<_> = text
+        .chars()
+        .map(|letter| TextRun {
+            len: letter.len_utf8(),
+            ..runs[0].clone()
+        })
+        .collect();
+    let background_runs: Vec<_> = split_runs
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, run)| TextRun {
+            background_color: Some(if index % 2 == 0 {
+                rgb(0x000000).into()
+            } else {
+                rgb(0xffffff).into()
+            }),
+            ..run
+        })
+        .collect();
+    let empty_runs: Vec<_> = split_runs
+        .iter()
+        .flat_map(|run| {
+            [
+                run.clone(),
+                TextRun {
+                    len: 0,
+                    color: rgb(0xff0000).into(),
+                    ..run.clone()
+                },
+            ]
+        })
+        .collect();
+    let variants = [
+        ("одинаковый стиль", &split_runs),
+        ("разные фоны", &background_runs),
+        ("пустые участки", &empty_runs),
+    ];
     let mut wrapper = text_system.line_wrapper(font, size);
+    let mut mismatches = Vec::new();
     for width in [px(100.), px(140.), px(180.)] {
         for (truncate_from, cuts) in [
             (TruncateFrom::Start, 1),
@@ -737,6 +776,15 @@ fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
         ] {
             let (truncated, truncated_runs) =
                 wrapper.truncate_line(text.clone(), width, "…", &runs, truncate_from);
+            for (name, split) in variants {
+                let (actual, _) =
+                    wrapper.truncate_line(text.clone(), width, "…", split, truncate_from);
+                if actual != truncated {
+                    mismatches.push(format!(
+                        "{name}, {truncate_from:?}, {width}: {actual:?} вместо {truncated:?}"
+                    ));
+                }
+            }
             let shaped = window_text_system.shape_line(truncated, size, &truncated_runs, None);
             // The widest letter of the text needs about an em, and a cut can leave out a space.
             assert!(
@@ -750,7 +798,17 @@ fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
 
     let width = px(100.);
     let (truncated, truncated_runs) =
-        wrapper.truncate_wrapped_line(text, width, 2, "…", &runs, TruncateFrom::End);
+        wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", &runs, TruncateFrom::End);
+    for (name, split) in variants {
+        let (actual, _) =
+            wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", split, TruncateFrom::End);
+        if actual != truncated {
+            mismatches.push(format!(
+                "{name}, две строки, {width}: {actual:?} вместо {truncated:?}"
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     let shaped =
         window_text_system.shape_text(truncated, size, &truncated_runs, Some(width), None)?;
     let rows = shaped[0].rows().map(|row| row.width()).collect::<Vec<_>>();

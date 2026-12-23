@@ -9,12 +9,14 @@ impl WaylandWindow {
         id: u64,
         globals: Globals,
         client: WaylandClientStatePtr,
+        kind: WindowKind,
+        parent: Option<WaylandWindowStatePtr>,
     ) -> Self {
         let bounds = Bounds::new(Point::default(), size(px(800.), px(600.)));
         let params = WindowParams {
             window_bounds: WindowBounds::Windowed(bounds),
             titlebar: None,
-            kind: WindowKind::Normal,
+            kind,
             is_movable: true,
             app_owns_titlebar_drag: false,
             is_resizable: true,
@@ -28,11 +30,12 @@ impl WaylandWindow {
         };
         let surface = globals.compositor.create_surface(&globals.qh, ());
         let surface_state =
-            WaylandSurfaceState::new(&surface, &globals, &params, None, None, None).unwrap();
+            WaylandSurfaceState::new(&surface, &globals, &params, parent.clone(), None, None)
+                .unwrap();
         let frame_ping = globals.frame_ping.clone();
         let state = WaylandWindowState {
             surface_state,
-            parent: None,
+            parent,
             children: FxHashMap::default(),
             surface,
             title: String::new(),

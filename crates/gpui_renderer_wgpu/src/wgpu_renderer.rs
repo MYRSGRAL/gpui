@@ -251,6 +251,28 @@ struct InstanceAllocation {
     first_instance: u32,
 }
 
+struct InstanceUpload<'a> {
+    offset: &'a mut u64,
+    frame_bytes: Option<u64>,
+    staging: Option<wgpu::QueueWriteBufferView>,
+}
+
+impl InstanceUpload<'_> {
+    fn staging_size(
+        offset: u64,
+        first: u64,
+        frame: Option<u64>,
+        capacity: u64,
+    ) -> Option<NonZeroU64> {
+        let bytes = frame?;
+        if offset == 0 && bytes > first && bytes <= capacity {
+            NonZeroU64::new(bytes)
+        } else {
+            None
+        }
+    }
+}
+
 struct InstanceBindings {
     quads: InstanceBinding,
     quad_range: Range<usize>,
@@ -2321,8 +2343,11 @@ impl WgpuRendererCore {
                     .iter()
                     .any(gpui::EffectStep::reads_frame)
             });
-        self.effects
-            .begin_frame(&self.resources.device, reads_frame.then_some(frame_texture));
+        self.effects.begin_frame(
+            &self.resources.device,
+            effects_on,
+            reads_frame.then_some(frame_texture),
+        );
         for scissor in scissors {
             self.encode_scene(
                 &mut encoder,
@@ -2975,43 +3000,49 @@ impl WgpuRendererCore {
         slices: InstanceSlices<'_>,
         single_scissor: bool,
     ) -> Result<InstanceBindings> {
-        self.prepare_instance_data_for_frame(path_scratch, &slices)?;
-        Ok(InstanceBindings {
-            quads: self.write_instance_binding(
-                "quads_bind_group",
-                instance_offset,
-                slices.quads,
-            )?,
+        let frame_bytes = self.frame_instance_data_bytes_for_slices(path_scratch, &slices);
+        self.prepare_instance_data_for_frame(frame_bytes)?;
+        let mut upload = InstanceUpload {
+            offset: instance_offset,
+            frame_bytes,
+            staging: None,
+        };
+        let bindings = InstanceBindings {
+            quads: self.write_instance_binding("quads_bind_group", &mut upload, slices.quads)?,
             quad_range: slices.quad_base..slices.quad_base + slices.quads.len(),
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
-                instance_offset,
+                &mut upload,
                 slices.shadows,
             )?,
-            path_tiles: self.write_path_tiles(path_scratch, instance_offset)?,
+            path_tiles: self.write_path_tiles(path_scratch, &mut upload)?,
             shared_paths,
             underlines: self.write_instance_binding(
                 "underlines_bind_group",
-                instance_offset,
+                &mut upload,
                 slices.underlines,
             )?,
             monochrome_sprites: self.write_instance_binding(
                 "monochrome_sprites_bind_group",
-                instance_offset,
+                &mut upload,
                 slices.monochrome_sprites,
             )?,
             subpixel_sprites: self.write_instance_binding(
                 "subpixel_sprites_bind_group",
-                instance_offset,
+                &mut upload,
                 slices.subpixel_sprites,
             )?,
             polychrome_sprites: self.write_instance_binding(
                 "polychrome_sprites_bind_group",
-                instance_offset,
+                &mut upload,
                 slices.polychrome_sprites,
             )?,
             single_scissor,
-        })
+        };
+        if let Some(staging) = &upload.staging {
+            debug_assert_eq!(*upload.offset, staging.len() as u64);
+        }
+        Ok(bindings)
     }
 
     fn create_texture_bind_group(
@@ -3218,13 +3249,8 @@ impl WgpuRendererCore {
         self.advance_primitive_offset(offset, slices.polychrome_sprites)
     }
 
-    fn prepare_instance_data_for_frame(
-        &mut self,
-        path_scratch: &PathScratch,
-        slices: &InstanceSlices<'_>,
-    ) -> Result<()> {
-        let Some(required_bytes) = self.frame_instance_data_bytes_for_slices(path_scratch, slices)
-        else {
+    fn prepare_instance_data_for_frame(&mut self, frame_bytes: Option<u64>) -> Result<()> {
+        let Some(required_bytes) = frame_bytes else {
             self.low_instance_usage_frames = 0;
             self.peak_low_instance_bytes = 0;
             return Ok(());
@@ -3277,19 +3303,20 @@ impl WgpuRendererCore {
 
     fn write_instance_data<T>(
         &mut self,
-        instance_offset: &mut u64,
+        upload: &mut InstanceUpload<'_>,
         instances: &[T],
     ) -> Result<InstanceAllocation> {
         let data = unsafe { Self::instance_bytes(instances) };
         let stride = (std::mem::size_of::<T>() as u64).max(1);
         let (alignment, allocation_size) =
             self.instance_allocation_layout(stride, data.len() as u64);
-        let mut offset = (*instance_offset).next_multiple_of(alignment);
+        let previous = *upload.offset;
+        let mut offset = previous.next_multiple_of(alignment);
         if offset + allocation_size > self.instance_data_capacity {
             self.grow_instance_data(allocation_size)?;
             offset = 0;
         }
-        *instance_offset = offset + allocation_size;
+        *upload.offset = offset + allocation_size;
 
         let first_instance = if self.uses_texture_instance_data {
             u32::try_from(offset / stride).context("instance index exceeds u32 range")?
@@ -3300,7 +3327,24 @@ impl WgpuRendererCore {
         let resources = self.resources();
         if !data.is_empty() {
             match &resources.instance_data {
-                InstanceData::Storage(buffer) => resources.queue.write_buffer(buffer, offset, data),
+                InstanceData::Storage(buffer) => {
+                    if let Some(size) = InstanceUpload::staging_size(
+                        previous,
+                        allocation_size,
+                        upload.frame_bytes.take(),
+                        self.instance_data_capacity,
+                    ) {
+                        upload.staging = resources.queue.write_buffer_with(buffer, 0, size);
+                    }
+                    if let Some(staging) = &mut upload.staging {
+                        let start = offset as usize;
+                        staging
+                            .slice(start..start + data.len())
+                            .copy_from_slice(data);
+                    } else {
+                        resources.queue.write_buffer(buffer, offset, data);
+                    }
+                }
                 InstanceData::Texture { .. } => {
                     Self::write_instance_texture(resources, offset, data)
                 }
@@ -3330,13 +3374,13 @@ impl WgpuRendererCore {
     fn write_instance_binding<T>(
         &mut self,
         label: &'static str,
-        instance_offset: &mut u64,
+        upload: &mut InstanceUpload<'_>,
         instances: &[T],
     ) -> Result<InstanceBinding> {
         if instances.is_empty() {
             return Ok(InstanceBinding::default());
         }
-        let allocation = self.write_instance_data(instance_offset, instances)?;
+        let allocation = self.write_instance_data(upload, instances)?;
         let resources = self.resources();
         // Draw ranges limit the shader's reads. A shorter array at the same offset
         // still fits the bound range. Texture bindings always cover the whole view.
@@ -3372,7 +3416,7 @@ impl WgpuRendererCore {
     fn write_path_tiles(
         &mut self,
         path_scratch: &PathScratch,
-        instance_offset: &mut u64,
+        upload: &mut InstanceUpload<'_>,
     ) -> Result<PathTileBinding> {
         if path_scratch.tiles.is_empty() {
             return Ok(PathTileBinding::default());
@@ -3380,19 +3424,19 @@ impl WgpuRendererCore {
         // All three arrays are bound together, so they must not be split by a
         // grow partway through.
         let end_offset = self
-            .advance_path_offset(*instance_offset, path_scratch)
+            .advance_path_offset(*upload.offset, path_scratch)
             .context("path tile instance data size overflowed")?;
         if end_offset > self.instance_data_capacity {
             let from_zero = self
                 .advance_path_offset(0, path_scratch)
                 .context("path tile instance data size overflowed")?;
             self.grow_instance_data(from_zero)?;
-            *instance_offset = 0;
+            *upload.offset = 0;
         }
 
-        let paints = self.write_instance_data(instance_offset, &path_scratch.paints)?;
-        let curves = self.write_instance_data(instance_offset, &path_scratch.curves)?;
-        let tiles = self.write_instance_data(instance_offset, &path_scratch.tiles)?;
+        let paints = self.write_instance_data(upload, &path_scratch.paints)?;
+        let curves = self.write_instance_data(upload, &path_scratch.curves)?;
+        let tiles = self.write_instance_data(upload, &path_scratch.tiles)?;
 
         let resources = self.resources();
         let bind_group = if self.uses_texture_instance_data {
@@ -4527,6 +4571,79 @@ mod tests {
     };
     #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn stage_only_multi_array_writes_that_fit_in_the_current_buffer() {
+        let size = |offset, first, frame| {
+            InstanceUpload::staging_size(offset, first, frame, 65536).map(NonZeroU64::get)
+        };
+        assert_eq!(size(0, 160, Some(160)), None);
+        assert_eq!(size(0, 160, Some(320)), Some(320));
+        assert_eq!(size(0, 160, Some(65536)), Some(65536));
+        assert_eq!(size(0, 160, Some(65540)), None);
+        assert_eq!(size(256, 160, Some(320)), None);
+        assert_eq!(size(0, 160, None), None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_writes_separate_arrays_at_their_aligned_offsets() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(24, 8);
+        let mut quads = Scene::default();
+        quads.insert_primitive(composite_quad(0., 0., 8., 8.));
+        quads.finish();
+        let mut lines = Scene::default();
+        let bounds = composite_quad(12., 1., 10., 4.).bounds;
+        lines.insert_primitive(gpui::Underline {
+            order: Default::default(),
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: gpui::hsla(0.35, 1., 0.5, 1.),
+            thickness: gpui::ScaledPixels(4.),
+            wave_thickness: gpui::ScaledPixels(4.),
+            wavy: Default::default(),
+        });
+        lines.finish();
+        let core = &mut renderer.core;
+        let first = core.advance_instance_offset(0, &quads.quads).unwrap();
+        let total = core
+            .advance_instance_offset(first, &lines.underlines)
+            .unwrap();
+        let mut offset = 0;
+        {
+            let mut upload = InstanceUpload {
+                offset: &mut offset,
+                frame_bytes: Some(total),
+                staging: None,
+            };
+            core.write_instance_data(&mut upload, &quads.quads)?;
+            assert_eq!(upload.staging.is_some(), !core.uses_texture_instance_data);
+            core.write_instance_data(&mut upload, &lines.underlines)?;
+            if let Some(view) = &upload.staging {
+                assert_eq!(view.len() as u64, total);
+            }
+        }
+        assert_eq!(offset, total);
+
+        let left = renderer.render_scene_to_image(&quads, size)?;
+        let right = renderer.render_scene_to_image(&lines, size)?;
+        assert!(right.pixels().iter().any(|pixel| pixel[1] > 200));
+        for count in [1, 3, 511, 1] {
+            let mut mixed = Scene::default();
+            for _ in 0..count {
+                mixed.insert_primitive(composite_quad(0., 0., 8., 8.));
+            }
+            mixed.insert_primitive(lines.underlines[0]);
+            mixed.finish();
+            let image = renderer.render_scene_to_image(&mixed, size)?;
+            for (ix, pixel) in image.pixels().iter().enumerate() {
+                let reference = if ix % 24 < 12 { &left } else { &right };
+                assert_eq!(*pixel, reference.pixels()[ix]);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn instance_texture_write_groups_complete_rows() {

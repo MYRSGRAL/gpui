@@ -1625,9 +1625,12 @@ fn disable_submenu_item(item: &NSMenuItem) {
     }
 }
 
-fn set_menu_shortcut(item: &NSMenuItem, binding: Option<&KeyBinding>) {
+fn menu_key_equivalent(binding: Option<&KeyBinding>) -> (Retained<NSString>, NSEventModifierFlags) {
     let mut mask = NSEventModifierFlags::empty();
-    let key = if let Some([stroke]) = binding.map(KeyBinding::keystrokes) {
+    // The mask below has no fn, so such a shortcut would claim the key without it.
+    let key = if let Some([stroke]) = binding.map(KeyBinding::keystrokes)
+        && !stroke.modifiers().function
+    {
         let modifiers = stroke.modifiers();
         mask.set(NSEventModifierFlags::Command, modifiers.platform);
         mask.set(NSEventModifierFlags::Control, modifiers.control);
@@ -1637,6 +1640,11 @@ fn set_menu_shortcut(item: &NSMenuItem, binding: Option<&KeyBinding>) {
     } else {
         NSString::from_str("")
     };
+    (key, mask)
+}
+
+fn set_menu_shortcut(item: &NSMenuItem, binding: Option<&KeyBinding>) {
+    let (key, mask) = menu_key_equivalent(binding);
     if item.keyEquivalent() != key || item.keyEquivalentModifierMask() != mask {
         item.setKeyEquivalent(&key);
         item.setKeyEquivalentModifierMask(mask);
@@ -1783,5 +1791,27 @@ mod menu_action_tests {
         assert!(actions.get(9).is_none());
         assert!(actions.get(DOCK_TAG_BASE).is_none());
         assert!(actions.get(-1).is_none());
+    }
+
+    #[test]
+    fn menu_shortcuts_with_fn_do_not_claim_the_plain_key() {
+        use super::menu_key_equivalent;
+        use gpui::KeyBinding;
+        use objc2_app_kit::NSEventModifierFlags;
+
+        let equivalent = |keystroke| {
+            let binding = KeyBinding::new(keystroke, gpui::NoAction, None);
+            let (key, mask) = menu_key_equivalent(Some(&binding));
+            (key.to_string(), mask)
+        };
+
+        assert_eq!(
+            equivalent("cmd-f"),
+            ("f".to_owned(), NSEventModifierFlags::Command)
+        );
+        assert_eq!(
+            equivalent("fn-f"),
+            (String::new(), NSEventModifierFlags::empty())
+        );
     }
 }

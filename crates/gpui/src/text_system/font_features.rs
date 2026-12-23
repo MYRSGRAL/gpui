@@ -215,12 +215,12 @@ impl FontFeatures {
         match &self.0 {
             FontFeaturesRepr::Empty => None,
             FontFeaturesRepr::Single([(feature, value)]) => {
-                (*feature == FontFeatureTag::CALT).then_some(*value == 1)
+                (*feature == FontFeatureTag::CALT).then_some(*value != 0)
             }
             FontFeaturesRepr::Shared(features) => features
                 .iter()
-                .find(|(feature, _)| *feature == FontFeatureTag::CALT)
-                .map(|(_, value)| *value == 1),
+                .rfind(|(feature, _)| *feature == FontFeatureTag::CALT)
+                .map(|(_, value)| *value != 0),
         }
     }
 }
@@ -414,7 +414,7 @@ impl JsonSchema for FontFeatures {
         json_schema!({
             "type": "object",
             "patternProperties": {
-                "[0-9a-zA-Z]{4}$": {
+                "^[0-9a-zA-Z]{4}$": {
                     "type": ["boolean", "integer"],
                     "minimum": 0,
                     "maximum": u32::MAX,
@@ -529,5 +529,66 @@ mod tests {
             features.tag_value_list().hash(&mut h2);
             assert_eq!(h1.finish(), h2.finish());
         }
+    }
+
+    #[test]
+    fn json_schema_anchors_feature_tag_pattern() {
+        let schema = schemars::schema_for!(FontFeatures);
+        let patterns = schema
+            .get("patternProperties")
+            .and_then(|value| value.as_object())
+            .expect("FontFeatures schema should define patternProperties");
+        let keys: Vec<&str> = patterns.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["^[0-9a-zA-Z]{4}$"]);
+        assert_eq!(
+            schema.get("additionalProperties"),
+            Some(&serde_json::Value::Bool(false))
+        );
+    }
+
+    #[test]
+    fn is_calt_enabled_treats_any_nonzero_value_as_enabled() {
+        let single = FontFeatures::new([(FontFeatureTag::CALT, 2)]);
+        assert_eq!(single.is_calt_enabled(), Some(true));
+
+        let single_json: FontFeatures = serde_json::from_str(r#"{"calt": 2}"#).unwrap();
+        assert_eq!(single_json.is_calt_enabled(), Some(true));
+
+        let tnum = FontFeatureTag::expect_valid(*b"tnum");
+        let shared = FontFeatures::new([(tnum, 1), (FontFeatureTag::CALT, 2)]);
+        assert_eq!(shared.is_calt_enabled(), Some(true));
+    }
+
+    #[test]
+    fn is_calt_enabled_uses_last_duplicate_entry() {
+        let off_then_on = FontFeatures::new([(FontFeatureTag::CALT, 0), (FontFeatureTag::CALT, 1)]);
+        assert_eq!(off_then_on.is_calt_enabled(), Some(true));
+
+        let on_then_off = FontFeatures::new([(FontFeatureTag::CALT, 1), (FontFeatureTag::CALT, 0)]);
+        assert_eq!(on_then_off.is_calt_enabled(), Some(false));
+
+        let off_then_two =
+            FontFeatures::new([(FontFeatureTag::CALT, 0), (FontFeatureTag::CALT, 2)]);
+        assert_eq!(off_then_two.is_calt_enabled(), Some(true));
+
+        let tnum = FontFeatureTag::expect_valid(*b"tnum");
+        let two_tnum_off = FontFeatures::new([
+            (FontFeatureTag::CALT, 2),
+            (tnum, 1),
+            (FontFeatureTag::CALT, 0),
+        ]);
+        assert_eq!(two_tnum_off.is_calt_enabled(), Some(false));
+
+        let json_off_then_on: FontFeatures =
+            serde_json::from_str(r#"{"calt": false, "calt": true}"#).unwrap();
+        assert_eq!(json_off_then_on.is_calt_enabled(), Some(true));
+
+        let json_on_then_off: FontFeatures =
+            serde_json::from_str(r#"{"calt": 1, "calt": 0}"#).unwrap();
+        assert_eq!(json_on_then_off.is_calt_enabled(), Some(false));
+
+        let json_off_then_two: FontFeatures =
+            serde_json::from_str(r#"{"calt": false, "calt": 2}"#).unwrap();
+        assert_eq!(json_off_then_two.is_calt_enabled(), Some(true));
     }
 }

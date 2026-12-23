@@ -45,6 +45,37 @@ fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
+/// Shapes a text whose hard lines are all cached, as when an element measures it again.
+#[gpui::bench(inputs = [16usize, 256], input_name = "hard_lines", group = "LineLayout")]
+fn hard_lines(count: &usize, cx: &mut BenchAppContext) {
+    let window = WindowTextSystem::new(cx.read(|app| app.text_system().clone()));
+    let text = SharedString::from(
+        (0..*count)
+            .map(|i| format!("{i:03} the quick brown fox jumps over the lazy dog"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let shape = || {
+        window
+            .shape_text(text.clone(), px(12.), &runs, Some(px(600.)), None)
+            .unwrap()
+    };
+    let first = shape();
+    assert_eq!(first.len(), *count);
+    cx.bench_iter(|_| {
+        let lines = black_box(shape());
+        assert!(Arc::ptr_eq(
+            &first[count - 1].unwrapped_layout,
+            &lines[count - 1].unwrapped_layout
+        ));
+    });
+}
+
 #[gpui::bench(inputs = ["ascii", "accented", "combining", "cjk", "cold-ascii", "cold-accented", "cold-combining", "cold-cjk", "cold-label", "cold-arabic", "cold-hebrew"], input_name = "reflow", group = "LineLayout")]
 fn reflow(case: &&str, cx: &mut BenchAppContext) {
     let system = cx.read(|app| app.text_system().clone());
@@ -90,6 +121,43 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
             previous = breaks;
             black_box(lines);
         }
+    };
+    batch();
+    cx.bench_iter(|_| batch());
+}
+
+#[gpui::bench(inputs = ["message", "rtl", "ltr", "marks"], input_name = "reflow_bidi", group = "LineLayout")]
+fn reflow_bidi(case: &&str, cx: &mut BenchAppContext) {
+    let (unit, copies) = match *case {
+        "message" => ("מחיר המוצר הוא 100 שקלים בלבד עד סוף החודש", 1),
+        "rtl" => ("שלום לכולם 1234 שלום לכולם  ", 96),
+        "ltr" => ("Before אבגדה after 12 items  ", 96),
+        "marks" => ("مَرْحَبًا بِالْعَالَمِ 1234  ", 96),
+        _ => unreachable!(),
+    };
+    let system = cx.read(|app| app.text_system().clone());
+    let text = SharedString::from(unit.repeat(copies));
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let batch = || {
+        let window = WindowTextSystem::new(system.clone());
+        let source = window.layout_line(&text, px(16.), &runs, None);
+        for step in 0..32 {
+            let width = px(80. + step as f32 * if copies == 1 { 2. } else { 16. });
+            let shaped = window
+                .shape_text(text.clone(), px(16.), &runs, Some(width), None)
+                .unwrap();
+            assert!(shaped[0].row_count() > 1);
+            assert!(!Arc::ptr_eq(&source, &shaped[0].unwrapped_layout));
+            black_box(shaped);
+        }
+        assert!(Arc::ptr_eq(
+            &source,
+            &window.layout_line(&text, px(16.), &runs, None)
+        ));
     };
     batch();
     cx.bench_iter(|_| batch());
@@ -775,7 +843,9 @@ fn rtl_caret(case: &&str, cx: &mut BenchAppContext) {
 gpui::bench_group!(
     benches,
     cache_hits,
+    hard_lines,
     reflow,
+    reflow_bidi,
     mixed_scripts,
     paint,
     selection,

@@ -168,6 +168,7 @@ impl Effects {
     pub(super) fn begin_frame(
         &mut self,
         device: &wgpu::Device,
+        has_effects: bool,
         frame_to_read: Option<&wgpu::Texture>,
     ) {
         self.frame += 1;
@@ -183,6 +184,9 @@ impl Effects {
         }
         self.images
             .retain(|_, image| image.owner.strong_count() > 0);
+        if !has_effects {
+            self.trim(None);
+        }
         if let Some(frame) = frame_to_read {
             self.ensure_snapshot(device, frame);
         } else {
@@ -259,12 +263,11 @@ impl Effects {
         for index in runs.iter().flat_map(|run| &run.pool_indices) {
             self.pool[*index].in_use = false;
         }
-        self.trim();
+        self.trim(Some(self.run));
         result
     }
 
-    /// Drops the textures unused for longest, down to `pool_bytes_limit`, keeping those of the latest run.
-    fn trim(&mut self) {
+    fn trim(&mut self, protected_run: Option<u64>) {
         let mut bytes: u64 = self
             .pool
             .iter()
@@ -275,7 +278,7 @@ impl Effects {
                 .pool
                 .iter()
                 .enumerate()
-                .filter(|(_, pooled)| pooled.last_run != self.run && !pooled.in_use)
+                .filter(|(_, pooled)| !pooled.in_use && Some(pooled.last_run) != protected_run)
                 .min_by_key(|(_, pooled)| pooled.last_run);
             let Some((index, _)) = oldest else {
                 break;
@@ -1504,6 +1507,35 @@ mod tests {
         let len_before = renderer.core.effects.pool.len();
         renderer.render_scene(&rotation_scene([64, 64]), size())?;
         assert_eq!(renderer.core.effects.pool.len(), len_before);
+        Ok(())
+    }
+
+    #[test]
+    fn effect_pool_returns_to_budget_on_the_first_frame_without_effects() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        renderer.core.effects.pool_bytes_limit = 64 * 64 * 4;
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        for x in [0., 32.] {
+            paint(
+                &mut scene,
+                test_effects::channel_rotation([x, 0., 32., 64.], SIZE),
+                64.,
+            );
+        }
+        scene.finish();
+
+        renderer.render_scene(&scene, size())?;
+        assert_eq!(renderer.core.effects.pool.len(), 2);
+        renderer.render_scene(&Scene::default(), size())?;
+        assert_eq!(renderer.core.effects.pool.len(), 1);
+        let retained = renderer.core.effects.pool[0].texture.clone();
+
+        let image = renderer.render_scene_to_image(&scene, size())?;
+        let pool = &renderer.core.effects.pool;
+        assert!(pool.iter().any(|pooled| pooled.texture == retained));
+        assert_eq!(pixel(&image, 16, 32), BLUE);
+        assert_eq!(pixel(&image, 48, 32), BLUE);
         Ok(())
     }
 

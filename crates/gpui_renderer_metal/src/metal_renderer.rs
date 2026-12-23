@@ -37,7 +37,16 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, rc::Rc, slice, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr,
+    rc::{Rc, Weak},
+    slice,
+    sync::Arc,
+};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -161,6 +170,23 @@ pub enum FrameEvent {
 
 pub type FrameObserver = Arc<dyn Fn(FrameEvent) + Send + Sync>;
 
+struct MetalPipelines {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    clear_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+}
+
 pub struct MetalRenderer {
     pub observer: Option<FrameObserver>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -177,19 +203,7 @@ pub struct MetalRenderer {
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Holds the offscreen passes encoded since the last frame, for the next one to continue.
     offscreen: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
-    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    clear_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
-    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    pipelines: Rc<MetalPipelines>,
     /// The last used comes first.
     depth_textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -310,6 +324,68 @@ impl MetalRenderer {
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Result<Self> {
+        // Shared memory can be used only if CPU and GPU share the same memory space.
+        // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
+        // iOS does not support managed resources. Its simulator may report a
+        // non-unified host GPU even though resources must still use shared storage.
+        let is_unified_memory = cfg!(target_os = "ios") || device.hasUnifiedMemory();
+        // Only Apple GPUs can create shared-storage textures on macOS.
+        // https://developer.apple.com/documentation/metal/mtlgpufamily
+        let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
+
+        let pipelines = MetalPipelines::for_device(&device)?;
+        let command_queue = device.newCommandQueue().context("creating command queue")?;
+        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
+        let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
+        let core_video_texture_cache = new_core_video_texture_cache(&device)?;
+
+        Ok(Self {
+            observer: None,
+            device,
+            layer,
+            custom: Default::default(),
+            effects: Default::default(),
+            presents_with_transaction: false,
+            is_apple_gpu,
+            is_unified_memory,
+            opaque,
+            shows_native_views: false,
+            command_queue,
+            offscreen: None,
+            pipelines,
+            depth_textures: Vec::new(),
+            instance_buffer_pool,
+            offscreen_instance_pool: None,
+            sprite_atlas,
+            core_video_texture_cache,
+            has_cached_surfaces: false,
+            drawable_damage: Vec::new(),
+            partial_instance_scratch: PartialInstanceScratch::default(),
+            last_drawable_size: None,
+            #[cfg(any(test, feature = "headless-renderer"))]
+            headless_render_target: None,
+            group_targets: GroupTargetPool::new(),
+        })
+    }
+}
+
+impl MetalPipelines {
+    fn for_device(device: &ProtocolObject<dyn MTLDevice>) -> Result<Rc<Self>> {
+        thread_local! {
+            static LAST: RefCell<Weak<MetalPipelines>> = const { RefCell::new(Weak::new()) };
+        }
+        if let Some(pipelines) = LAST.with_borrow(Weak::upgrade)
+            && ptr::eq(&*pipelines.device, device)
+        {
+            return Ok(pipelines);
+        }
+
+        let pipelines = Rc::new(Self::new(device.retain())?);
+        LAST.set(Rc::downgrade(&pipelines));
+        Ok(pipelines)
+    }
+
+    fn new(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Result<Self> {
         #[cfg(feature = "runtime_shaders")]
         let library = device
             .newLibraryWithSource_options_error(
@@ -323,15 +399,6 @@ impl MetalRenderer {
                 SHADERS_METALLIB,
             ))
             .context("loading Metal library")?;
-
-        // Shared memory can be used only if CPU and GPU share the same memory space.
-        // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
-        // iOS does not support managed resources. Its simulator may report a
-        // non-unified host GPU even though resources must still use shared storage.
-        let is_unified_memory = cfg!(target_os = "ios") || device.hasUnifiedMemory();
-        // Only Apple GPUs can create shared-storage textures on macOS.
-        // https://developer.apple.com/documentation/metal/mtlgpufamily
-        let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
 
         let path_tiles_pipeline_state = build_pipeline_state(
             &device,
@@ -428,24 +495,8 @@ impl MetalRenderer {
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
-        let command_queue = device.newCommandQueue().context("creating command queue")?;
-        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
-        let core_video_texture_cache = new_core_video_texture_cache(&device)?;
-
         Ok(Self {
-            observer: None,
             device,
-            layer,
-            custom: Default::default(),
-            effects: Default::default(),
-            presents_with_transaction: false,
-            is_apple_gpu,
-            is_unified_memory,
-            opaque,
-            shows_native_views: false,
-            command_queue,
-            offscreen: None,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
             quads_pipeline_state,
@@ -459,21 +510,11 @@ impl MetalRenderer {
             library,
             depth_write_state,
             depth_test_state,
-            depth_textures: Vec::new(),
-            instance_buffer_pool,
-            offscreen_instance_pool: None,
-            sprite_atlas,
-            core_video_texture_cache,
-            has_cached_surfaces: false,
-            drawable_damage: Vec::new(),
-            partial_instance_scratch: PartialInstanceScratch::default(),
-            last_drawable_size: None,
-            #[cfg(any(test, feature = "headless-renderer"))]
-            headless_render_target: None,
-            group_targets: GroupTargetPool::new(),
         })
     }
+}
 
+impl MetalRenderer {
     pub fn layer(&self) -> Option<&CAMetalLayer> {
         self.layer.as_deref()
     }
@@ -1126,7 +1167,7 @@ impl MetalRenderer {
         if let Some(scissor) = scissor {
             command_encoder.setScissorRect(scissor);
             let clear = [0.0f32, 0.0f32, 0.0f32, alpha as f32];
-            command_encoder.setRenderPipelineState(&self.clear_pipeline_state);
+            command_encoder.setRenderPipelineState(&self.pipelines.clear_pipeline_state);
             // SAFETY: Metal copies the 16-byte float4 matching clear_rect_fragment buffer(0).
             unsafe {
                 command_encoder.setFragmentBytes_length_atIndex(
@@ -1162,7 +1203,7 @@ impl MetalRenderer {
             &instance_bindings,
             &command_encoder,
         );
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        command_encoder.setDepthStencilState(Some(&self.pipelines.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -1275,7 +1316,8 @@ impl MetalRenderer {
                                 &instance_bindings,
                                 &command_encoder,
                             );
-                            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                            command_encoder
+                                .setDepthStencilState(Some(&self.pipelines.depth_test_state));
                         }
                         custom::draw(
                             run,
@@ -1371,8 +1413,8 @@ impl MetalRenderer {
         }
         let run = quad_count - range.end..quad_count - range.start;
         let quad_count_value = quad_count as u32;
-        command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
-        command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+        command_encoder.setRenderPipelineState(&self.pipelines.opaque_quads_pipeline_state);
+        command_encoder.setDepthStencilState(Some(&self.pipelines.depth_write_state));
         // SAFETY: The scene's quads and the copied count match the shader layouts and slots.
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
@@ -1413,7 +1455,8 @@ impl MetalRenderer {
             |view| damage_intersects_clipped(damage, view.bounds, &view.content_mask),
             |run| {
                 if !bound {
-                    command_encoder.setRenderPipelineState(&self.native_views_pipeline_state);
+                    command_encoder
+                        .setRenderPipelineState(&self.pipelines.native_views_pipeline_state);
                     // SAFETY: The SurfaceBounds instances match the shader layout and slot.
                     // Metal retains the buffer, and writer.finish publishes its writes.
                     unsafe {
@@ -1448,7 +1491,7 @@ impl MetalRenderer {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.path_tiles_pipeline_state);
         // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1499,7 +1542,7 @@ impl MetalRenderer {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(&self.shadows_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.shadows_pipeline_state);
         // SAFETY: The scene's shadow range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1535,7 +1578,7 @@ impl MetalRenderer {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(&self.quads_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.quads_pipeline_state);
         // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1571,7 +1614,7 @@ impl MetalRenderer {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(&self.underlines_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.underlines_pipeline_state);
         // SAFETY: The scene's underline range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1615,7 +1658,7 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.monochrome_sprites_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.monochrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1666,7 +1709,7 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.pipelines.polychrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1720,7 +1763,7 @@ impl MetalRenderer {
                 continue;
             }
             if !bound {
-                command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+                command_encoder.setRenderPipelineState(&self.pipelines.surfaces_pipeline_state);
                 // SAFETY: The SurfaceBounds instances match the shader layout and slot.
                 // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
                 unsafe {
@@ -2693,6 +2736,31 @@ mod tests {
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
         kCVPixelBufferMetalCompatibilityKey,
     };
+
+    #[test]
+    fn renderers_on_one_device_share_pipelines_until_the_last_renderer_drops() -> Result<()> {
+        let first = MetalRenderer::new_headless(Default::default())?;
+        let pipelines = Rc::downgrade(&first.pipelines);
+        let mut second =
+            MetalRenderer::new_internal(first.device.clone(), None, true, Default::default())?;
+        assert!(Rc::ptr_eq(&first.pipelines, &second.pipelines));
+        assert!(!Rc::ptr_eq(first.sprite_atlas(), second.sprite_atlas()));
+        assert!(!ptr::eq(&*first.command_queue, &*second.command_queue));
+        drop(first);
+
+        let scene = make_quad_scene(&[(0., 0., 16., 16., gpui::red())]);
+        let frame =
+            second.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .all(|pixel| *pixel == [0, 0, 255, 255])
+        );
+        drop(second);
+        assert!(pipelines.upgrade().is_none());
+        Ok(())
+    }
 
     #[test]
     fn small_instance_buffers_grow_and_reuse_the_larger_allocation() -> Result<()> {

@@ -71,6 +71,52 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
 }
 
 #[test]
+fn handled_side_button_messages_return_true() -> anyhow::Result<()> {
+    use gpui::NavigationDirection::{Back, Forward};
+    use windows::Win32::System::SystemServices::MK_XBUTTON2;
+
+    let (events, results) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                match event {
+                    PlatformInput::MouseDown(e) => events.borrow_mut().push((e.button, true)),
+                    PlatformInput::MouseUp(e) => events.borrow_mut().push((e.button, false)),
+                    _ => {}
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: true,
+                }
+            }
+        })));
+        let mut results = Vec::new();
+        for (button, flag) in [(XBUTTON1, MK_XBUTTON1), (XBUTTON2, MK_XBUTTON2)] {
+            let id = (button as usize) << 16;
+            for (msg, flags) in [(WM_XBUTTONDOWN, flag.0 as usize), (WM_XBUTTONUP, 0)] {
+                // SAFETY: Only scalar mouse messages go to this test's own HWND.
+                let result = unsafe { SendMessageW(hwnd, msg, Some(WPARAM(id | flags)), None) };
+                results.push(result.0);
+            }
+        }
+        (events.take(), results)
+    })?;
+    assert_eq!(
+        events,
+        [
+            (MouseButton::Navigate(Back), true),
+            (MouseButton::Navigate(Back), false),
+            (MouseButton::Navigate(Forward), true),
+            (MouseButton::Navigate(Forward), false),
+        ]
+    );
+    assert_eq!(results, [1, 1, 1, 1]);
+    Ok(())
+}
+
+#[test]
 fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
     let back = (XBUTTON1 as usize) << 16;
     let (left, right, x1) = (
@@ -124,6 +170,42 @@ fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
             })?;
         assert_eq!(captured, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn returning_to_the_same_position_delivers_one_mouse_move() -> anyhow::Result<()> {
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+
+    let moves = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let moves = moves.clone();
+            move |event| {
+                match event {
+                    PlatformInput::MouseMove(e) => moves.borrow_mut().push(Some(e.position)),
+                    PlatformInput::MouseExited(_) => moves.borrow_mut().push(None),
+                    _ => {}
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        let position = LPARAM(16 | (32 << 16));
+        // SAFETY: The test owns this hidden window. No message carries pointers.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(position));
+        }
+        moves.take()
+    })?;
+    assert!(
+        matches!(moves.as_slice(), [Some(first), None, Some(last)] if first == last),
+        "{moves:?}"
+    );
     Ok(())
 }
 
@@ -266,6 +348,56 @@ fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
 }
 
 #[test]
+fn title_bar_reports_the_back_and_forward_buttons() -> anyhow::Result<()> {
+    use gpui::NavigationDirection::{Back, Forward};
+
+    let events = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                events.borrow_mut().extend(match event {
+                    PlatformInput::MouseDown(event) => Some(("down", event.button)),
+                    PlatformInput::MouseUp(event) => Some(("up", event.button)),
+                    _ => None,
+                });
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        for (message, button) in [
+            (WM_NCXBUTTONDOWN, XBUTTON1),
+            (WM_NCXBUTTONUP, XBUTTON1),
+            (WM_NCXBUTTONDBLCLK, XBUTTON1),
+            (WM_NCXBUTTONUP, XBUTTON1),
+            (WM_NCXBUTTONDOWN, XBUTTON2),
+            (WM_NCXBUTTONUP, XBUTTON2),
+        ] {
+            let flags = WPARAM(HTCAPTION as usize | (button as usize) << 16);
+            // SAFETY: The messages target the live test window and carry only integers.
+            unsafe { SendMessageW(hwnd, message, Some(flags), Some(LPARAM(0x0010_0010))) };
+        }
+        events.take()
+    })?;
+    let [back, forward] = [Back, Forward].map(MouseButton::Navigate);
+    assert_eq!(
+        events,
+        [
+            ("down", back),
+            ("up", back),
+            ("down", back),
+            ("up", back),
+            ("down", forward),
+            ("up", forward),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> anyhow::Result<()> {
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {
@@ -404,6 +536,47 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
 }
 
 #[test]
+fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let text = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut commits) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit(send)),
+                )));
+            for (ch, count) in [('a', 1), ('ж', 3), ('😀', 2), ('b', 0)] {
+                for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                    // SAFETY: The test owns this window. WM_CHAR carries a UTF-16 unit and flags.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_CHAR,
+                            Some(WPARAM(unit as usize)),
+                            Some(LPARAM((0x1e << 16) | count)),
+                        );
+                    }
+                }
+            }
+            let mut text = String::new();
+            while let Ok(commit) = commits.try_recv() {
+                text.push_str(&commit);
+            }
+            text
+        },
+    )?;
+    assert_eq!(text, "aжжж😀😀b");
+    Ok(())
+}
+
+#[test]
 fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
     let text = inspect_window_on(
@@ -503,6 +676,162 @@ impl InputHandler for Commit {
     }
 }
 
+#[test]
+fn ime_cancellation_only_removes_marked_text() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR};
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (clears, missing, composing, committed, combined) = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let edit = |flags: u32, text: Option<&str>, marked: Option<Range<usize>>| {
+                let (send, mut edits) = mpsc::unbounded();
+                // The field either still marks "kana" or has ended composition
+                // and selected "ABC" before the IME clears its text.
+                let repeat_cancel = text == Some("") && marked.is_none();
+                let field = TextInput {
+                    send,
+                    text: "kanaABCDE".encode_utf16().collect(),
+                    selected: if marked.is_some() { 4..4 } else { 4..7 },
+                    marked,
+                };
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                // Supply IMM's response independently of installed input methods.
+                let handled = inner.handle_ime_composition_inner(
+                    LPARAM(flags as isize),
+                    |kind| {
+                        assert_ne!(kind.0 & flags, 0);
+                        if kind == GCS_COMPSTR && flags & GCS_RESULTSTR.0 != 0 {
+                            return Some(Vec::new());
+                        }
+                        text.map(|text| text.encode_utf16().collect())
+                    },
+                    || None,
+                );
+                if repeat_cancel {
+                    inner.handle_msg(hwnd, WM_IME_COMPOSITION, WPARAM(0), LPARAM(0));
+                }
+                inner.handle_msg(hwnd, WM_CHAR, WPARAM('Ж' as usize), LPARAM(1));
+                let mut changes = Vec::new();
+                while let Ok(change) = edits.try_recv() {
+                    changes.push(change);
+                }
+                (handled, changes)
+            };
+            (
+                [0, GCS_COMPSTR.0]
+                    .map(|flags| [Some(0..4), None].map(|marked| edit(flags, Some(""), marked))),
+                edit(GCS_COMPSTR.0, None, None),
+                edit(GCS_COMPSTR.0, Some("新"), None),
+                edit(GCS_RESULTSTR.0, Some("新"), None),
+                edit(GCS_RESULTSTR.0 | GCS_COMPSTR.0, Some("新"), Some(0..4)),
+            )
+        },
+    )?;
+    for [active, ended] in clears {
+        assert_eq!(active.0, Some(0));
+        assert_eq!(active.1, ["ABCDE", "ЖABCDE"]);
+        assert_eq!(ended.0, Some(0));
+        assert_eq!(ended.1, ["kanaЖDE"]);
+    }
+    assert_eq!(missing.0, None);
+    assert_eq!(missing.1, ["kanaЖDE"]);
+    assert_eq!(composing.0, Some(0));
+    assert_eq!(composing.1, ["kana新DE", "kanaЖDE"]);
+    assert_eq!(committed.0, Some(0));
+    assert_eq!(committed.1, ["kana新DE", "kana新ЖDE"]);
+    assert_eq!(combined.0, Some(0));
+    assert_eq!(combined.1, ["新ABCDE", "新ЖABCDE"]);
+    Ok(())
+}
+
+struct TextInput {
+    send: mpsc::UnboundedSender<String>,
+    text: Vec<u16>,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+}
+
+impl InputHandler for TextInput {
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        let range = range
+            .or(self.marked.take())
+            .unwrap_or(self.selected.clone());
+        let end = range.start + text.encode_utf16().count();
+        self.text.splice(range, text.encode_utf16());
+        self.selected = end..end;
+        let _ = self
+            .send
+            .unbounded_send(String::from_utf16(&self.text).unwrap());
+    }
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.selected.clone(),
+            reversed: false,
+        })
+    }
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+        self.marked.clone()
+    }
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        None
+    }
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.replace_text_in_range(range, text, window, cx);
+        let end = self.selected.end;
+        self.marked = (!text.is_empty()).then(|| end - text.encode_utf16().count()..end);
+    }
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
+        self.marked = None;
+    }
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 /// Drags `global` over the window, then drops it there or leaves, depending on `drop`.
 /// Returns the effect that each step answered and the input events that the window got.
 fn drag_over_window(
@@ -560,6 +889,37 @@ fn drag_over_window(
     }
     inner.state.callbacks.input.set(previous);
     Ok((effects, events.take()))
+}
+
+#[test]
+fn drags_with_an_empty_file_list_are_refused() -> anyhow::Result<()> {
+    use windows::Win32::{
+        System::Memory::{GlobalLock, GlobalUnlock},
+        UI::Shell::DROPFILES,
+    };
+
+    let (effects, events) = with_custom_title_bar(|_, hwnd, _, platform| -> anyhow::Result<_> {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let size = std::mem::size_of::<DROPFILES>();
+        // SAFETY: The zeroed allocation holds the header and two terminating
+        // UTF-16 zeros. We finish writing the header before unlocking it.
+        let files = unsafe {
+            let global = Owned::new(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size + 4)?);
+            let ptr = GlobalLock(*global);
+            anyhow::ensure!(!ptr.is_null(), "GlobalLock returned null");
+            ptr.cast::<DROPFILES>().write(DROPFILES {
+                pFiles: size as u32,
+                fWide: true.into(),
+                ..Default::default()
+            });
+            GlobalUnlock(*global).ok();
+            global
+        };
+        Ok(drag_over_window(&inner, CF_HDROP, files, true)?)
+    })??;
+    assert_eq!(effects, [DROPEFFECT_NONE; 3]);
+    assert!(events.is_empty(), "{events:?}");
+    Ok(())
 }
 
 #[test]

@@ -187,7 +187,7 @@ impl Keymap {
             self.input_matches(keystrokes, context)
                 .0
                 .first()
-                .is_some_and(|(_, winner)| winner.action().partial_eq(action))
+                .is_some_and(|(_, winner)| std::ptr::eq(*winner, *binding))
                 && (1..keystrokes.len())
                     .all(|len| self.input_matches(&keystrokes[..len], context).1)
         })
@@ -1120,6 +1120,27 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected, "{:?}", action);
         }
+    }
+
+    #[test]
+    fn test_bindings_for_action_in_context_keeps_only_the_winning_binding() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-a", ActionAlpha, Some("Editor"))
+                .with_meta(KeyBindingMetaIndex(1)),
+            KeyBinding::new("ctrl-a", ActionAlpha, Some("Workspace")),
+            KeyBinding::new("ctrl-a", ActionAlpha, Some("Terminal")),
+        ]);
+        let context = [
+            KeyContext::parse("Workspace").unwrap(),
+            KeyContext::parse("Editor").unwrap(),
+        ];
+
+        let mut bindings = keymap.bindings_for_action_in_context(&ActionAlpha, &context);
+        assert_eq!(
+            bindings.next_back().unwrap().meta(),
+            Some(KeyBindingMetaIndex(1))
+        );
+        assert!(bindings.next().is_none());
     }
 
     #[test]

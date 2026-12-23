@@ -142,7 +142,7 @@ fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct EdgeConstraints {
     top_tiled: bool,
     #[allow(dead_code)]
@@ -162,6 +162,14 @@ struct EdgeConstraints {
 }
 
 impl EdgeConstraints {
+    fn from_reply(reply: &xproto::GetPropertyReply) -> Option<Option<Self>> {
+        if reply.value_len == 0 || reply.type_ == x11rb::NONE {
+            return Some(None);
+        }
+        let atom = reply.value32()?.next()?;
+        Some(Some(Self::from_atom(atom)))
+    }
+
     fn from_atom(atom: u32) -> Self {
         EdgeConstraints {
             top_tiled: (atom & (1 << 0)) != 0,
@@ -1223,14 +1231,13 @@ impl X11WindowStatePtr {
             ),
         )?;
 
-        if reply.value_len != 0 {
-            if let Ok(bytes) = reply.value[0..4].try_into() {
-                let atom = u32::from_ne_bytes(bytes);
-                let edge_constraints = EdgeConstraints::from_atom(atom);
-                state.edge_constraints.replace(edge_constraints);
-            } else {
-                log::error!("Failed to parse GTK_EDGE_CONSTRAINTS");
+        if let Some(edges) = EdgeConstraints::from_reply(&reply) {
+            if state.edge_constraints != edges {
+                state.edge_constraints = edges;
+                state.redraw_requested = true;
             }
+        } else {
+            log::error!("Failed to parse GTK_EDGE_CONSTRAINTS");
         }
 
         Ok(())
@@ -2396,9 +2403,7 @@ mod tests {
     use super::*;
     use gpui::{point, size};
 
-    #[test]
-    #[ignore = "requires an X11 display"]
-    fn hover_state_is_current_during_and_after_notification() {
+    fn x11_window() -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
         use crate::linux::{LinuxCommon, X11Connection};
         use gpui::{Empty, GraphicalEnvironment, WindowHandle};
 
@@ -2435,6 +2440,83 @@ mod tests {
             panic!("expected an XCB window");
         };
         let state = client.get_window(raw.window.get()).unwrap();
+        (window, state)
+    }
+
+    #[test]
+    fn edge_constraints_read_the_first_cardinal() {
+        let reply = xproto::GetPropertyReply {
+            format: 32,
+            type_: xproto::AtomEnum::CARDINAL.into(),
+            value_len: 1,
+            value: 65_u32.to_ne_bytes().to_vec(),
+            ..Default::default()
+        };
+        let edges = EdgeConstraints::from_reply(&reply).unwrap().unwrap();
+        assert!(edges.top_tiled && edges.left_tiled);
+        assert!(!edges.right_tiled && !edges.bottom_tiled);
+    }
+
+    #[test]
+    fn edge_constraints_clear_on_empty_or_missing_property() {
+        let mut reply = xproto::GetPropertyReply::default();
+        assert!(matches!(EdgeConstraints::from_reply(&reply), Some(None)));
+        reply.format = 32;
+        reply.type_ = xproto::AtomEnum::CARDINAL.into();
+        assert!(matches!(EdgeConstraints::from_reply(&reply), Some(None)));
+    }
+
+    #[test]
+    fn edge_constraints_reject_malformed_values() {
+        for (format, value_len, bytes) in [(8, 1, 1), (8, 4, 4), (16, 1, 2), (32, 1, 3)] {
+            let reply = xproto::GetPropertyReply {
+                format,
+                type_: xproto::AtomEnum::CARDINAL.into(),
+                value_len,
+                value: vec![1; bytes],
+                ..Default::default()
+            };
+            assert!(EdgeConstraints::from_reply(&reply).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn edge_constraints_follow_x11_property_changes() -> anyhow::Result<()> {
+        let (_window, state) = x11_window();
+        let atom = state.state.borrow().atoms._GTK_EDGE_CONSTRAINTS;
+        let xcb = &state.xcb;
+        let id = state.x_window;
+        let mode = xproto::PropMode::REPLACE;
+        let cardinal = xproto::AtomEnum::CARDINAL;
+        let read = || state.set_edge_constraints(state.state.borrow_mut());
+        let top_tiled = || {
+            state
+                .state
+                .borrow()
+                .edge_constraints
+                .as_ref()
+                .is_some_and(|edges| edges.top_tiled)
+        };
+
+        xcb.change_property32(mode, id, atom, cardinal, &[1])?
+            .check()?;
+        read()?;
+        assert!(top_tiled());
+        xcb.change_property8(mode, id, atom, cardinal, &[0])?
+            .check()?;
+        read()?;
+        assert!(top_tiled());
+        xcb.delete_property(id, atom)?.check()?;
+        read()?;
+        assert!(state.state.borrow().edge_constraints.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn hover_state_is_current_during_and_after_notification() {
+        let (window, state) = x11_window();
         let notifications = Rc::new(RefCell::new(Vec::new()));
         window.on_hover_status_change(Box::new({
             let window = Rc::downgrade(&window);

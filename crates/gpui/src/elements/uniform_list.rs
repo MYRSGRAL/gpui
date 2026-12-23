@@ -393,7 +393,14 @@ impl Element for UniformList {
         let item_height = PrecisePixels::from(longest_item_size.height);
         let content_height = item_height * self.item_count;
         let list_height = PrecisePixels::from(padded_bounds.size.height);
-        let max_scroll_offset = (content_height - list_height).max(PrecisePixels::ZERO);
+        // The list's own height is rounded to the precision of `Pixels`, so rows that fit can
+        // seem to overflow it by a tiny fraction of a pixel.
+        let overflow = content_height - list_height;
+        let max_scroll_offset = if overflow.round_to_hundredth() > PrecisePixels::ZERO {
+            overflow
+        } else {
+            PrecisePixels::ZERO
+        };
         let content_size = Size {
             width: content_width,
             height: Pixels::from(content_height),
@@ -768,10 +775,10 @@ impl InteractiveElement for UniformList {
 #[cfg(test)]
 mod test {
     use crate::{
-        AppContext, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, Pixels,
-        Render, ScrollStrategy, StatefulInteractiveElement, Styled, TestAppContext,
-        UniformListScrollHandle, VisualTestContext, Window, canvas, div, point, px, size,
-        uniform_list,
+        AppContext, Context, FocusHandle, InteractiveElement, IntoElement, ListSizingBehavior,
+        ParentElement, Pixels, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
+        TestAppContext, UniformListScrollHandle, VisualTestContext, Window, canvas, div, point, px,
+        size, uniform_list,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -1324,6 +1331,33 @@ mod test {
             assert_eq!(rows.first().map(|row| row.0), first);
             assert_eq!(handle.is_scrollable(), end.is_some());
             assert_eq!(handle.is_scrolled_to_end(), end);
+        }
+    }
+
+    #[gpui::test]
+    fn a_list_that_fits_is_not_scrollable_at_fractional_scale_factors(cx: &mut TestAppContext) {
+        struct FittingList(UniformListScrollHandle, usize);
+        impl Render for FittingList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                uniform_list("entries", self.1, |range, _, _| {
+                    range.map(|_| div().h(px(21.))).collect()
+                })
+                .with_sizing_behavior(ListSizingBehavior::Infer)
+                .track_scroll(&self.0)
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        for scale_factor in [1.25, 1.5, 1.75] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            for count in 1..40 {
+                let handle = UniformListScrollHandle::new();
+                cx.draw(point(px(0.), px(0.)), size(px(100.), px(1000.)), |_, cx| {
+                    cx.new(|_| FittingList(handle.clone(), count))
+                        .into_any_element()
+                });
+                assert!(!handle.is_scrollable(), "{count} rows at {scale_factor}x");
+            }
         }
     }
 

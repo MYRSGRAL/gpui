@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
+import { sep } from "node:path";
 import { test } from "node:test";
 import { releaseEntries } from "../src/lib/gpui-docs.mjs";
 
@@ -180,6 +181,13 @@ test("keeps the filterable example catalog and docs in one gallery", async () =>
   );
 });
 
+async function docsPagePaths(dist) {
+  const files = await readdir(new URL("docs/", dist), { recursive: true });
+  return files
+    .filter((path) => path.endsWith("index.html"))
+    .map((path) => `docs/${path.split(sep).join("/")}`);
+}
+
 test("builds the keyboard search dialog and a search index for book chapters", async () => {
   const dist = new URL("../dist/", import.meta.url);
   const chapter = await readFile(new URL("docs/index.html", dist), "utf8");
@@ -190,12 +198,9 @@ test("builds the keyboard search dialog and a search index for book chapters", a
   const index = JSON.parse(
     await readFile(new URL("pagefind/pagefind-entry.json", dist), "utf8"),
   );
-  const docs = new URL("docs/", dist);
-  const pages = await readdir(docs, { recursive: true });
+  const pages = await docsPagePaths(dist);
   const rendered = await Promise.all(
-    pages
-      .filter((path) => path.endsWith("index.html"))
-      .map((path) => readFile(new URL(path, docs), "utf8")),
+    pages.map((path) => readFile(new URL(path, dist), "utf8")),
   );
   const community = await readFile(
     new URL("community/index.html", dist),
@@ -215,13 +220,10 @@ test("builds the keyboard search dialog and a search index for book chapters", a
 
 test("shares one social card with page-specific metadata across the docs", async () => {
   const dist = new URL("../dist/", import.meta.url);
-  const docs = await readdir(new URL("docs/", dist), { recursive: true });
   const paths = [
     "index.html",
     "community/index.html",
-    ...docs
-      .filter((path) => path.endsWith("index.html"))
-      .map((path) => `docs/${path}`),
+    ...(await docsPagePaths(dist)),
   ];
   const image = "https://gpui.rs/og.png";
   const png = await readFile(new URL("og.png", dist));
@@ -261,16 +263,13 @@ test("shares one social card with page-specific metadata across the docs", async
 
 test("serves every docs page as Markdown at its URL plus .md", async () => {
   const dist = new URL("../dist/", import.meta.url);
-  const docs = await readdir(new URL("docs/", dist), { recursive: true });
-  const pages = docs
-    .filter((path) => path.endsWith("index.html"))
-    .map((path) => `/docs/${path.replace(/index\.html$/, "")}`);
+  const pages = await docsPagePaths(dist);
   const headers = await readFile(new URL("_headers", dist), "utf8");
 
-  for (const href of pages) {
-    const html = await readFile(new URL(`.${href}index.html`, dist), "utf8");
+  for (const page of pages) {
+    const html = await readFile(new URL(page, dist), "utf8");
     if (/<meta[^>]+http-equiv="refresh"/i.test(html)) continue;
-    const path = `${href.replace(/\/$/, "")}.md`;
+    const path = `/${page.replace(/\/index\.html$/, ".md")}`;
     const markdown = await readFile(new URL(`.${path}`, dist), "utf8");
     assert.match(markdown, /^# \S/, `${path} starts with its title`);
     assert.doesNotMatch(markdown, /^---$/m, `${path} has no front matter`);

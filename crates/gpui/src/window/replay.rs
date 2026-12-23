@@ -1,9 +1,9 @@
+use crate::app::AccessRecording;
 use crate::window::frame_records::FrameRecordId;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels,
     SharedString, Size, TextStyle, Window, WindowAppearance,
 };
-use gpui_util::collections::FxHashSet;
 
 /// What [`Window::prepaint_view`] leaves for [`Window::paint_view`].
 pub struct PrepaintedView {
@@ -28,7 +28,7 @@ struct ViewRecording {
     cache_key: Option<ViewCacheKey>,
     deferred_parent_depth: Option<u32>,
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
-    accessed_entities: FxHashSet<EntityId>,
+    accessed_entities: AccessRecording,
 }
 
 #[derive(PartialEq)]
@@ -197,16 +197,17 @@ impl Window {
                         .and_then(|recording| recording.cache_key.as_ref())
                         .is_none_or(|key| key.opacity_bits != window.element_opacity().to_bits());
                     if let Some(element) = element {
-                        let accessed_entities = window.record_paint(record, |window| {
-                            let ((), accessed_entities) =
-                                cx.detect_accessed_entities(|cx| element.paint(window, cx));
-                            accessed_entities
-                        });
-                        if let Some(recording) = recording {
-                            recording.accessed_entities.extend(accessed_entities);
-                            if opacity_changed {
-                                recording.cache_key = None;
+                        window.record_paint(record, |window| {
+                            let paint = |cx: &mut App| element.paint(window, cx);
+                            match &recording {
+                                Some(recording) => {
+                                    cx.extend_accessed_entities(&recording.accessed_entities, paint)
+                                }
+                                None => cx.detect_accessed_entities(paint).0,
                             }
+                        });
+                        if opacity_changed && let Some(recording) = recording {
+                            recording.cache_key = None;
                         }
                     } else {
                         window.reuse_paint_record(record);

@@ -25,6 +25,7 @@ pub(crate) const MAX_TEXTURE_SIZE: Size<DevicePixels> = Size {
 };
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+const SMALL_IMAGE_SIDE: i32 = 64;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 // Etagere folds gaps of this width or less into the last allocation on a shelf.
 const ITEM_SPLIT_THRESHOLD: i32 = 8;
@@ -314,6 +315,27 @@ impl MetalAtlasTextures {
         };
         let size = if dedicated {
             min_size.min(&MAX_TEXTURE_SIZE)
+        } else if is_image
+            && min_size.width.0 <= SMALL_IMAGE_SIDE
+            && min_size.height.0 <= SMALL_IMAGE_SIDE
+        {
+            let mut pages = texture_list
+                .textures
+                .iter()
+                .flatten()
+                .filter(|texture| !texture.dedicated && texture.is_image);
+            let full = DEFAULT_ATLAS_SIZE.height.0;
+            let height = match pages.next() {
+                None => DEDICATED_TEXTURE_THRESHOLD + SMALL_IMAGE_SIDE,
+                Some(page) if pages.next().is_none() && page.allocator.size().height < full => {
+                    full - page.allocator.size().height
+                }
+                _ => full,
+            };
+            Size {
+                height: DevicePixels(height),
+                ..DEFAULT_ATLAS_SIZE
+            }
         } else if !is_image
             && min_size.width.0 > ITEM_SPLIT_THRESHOLD
             && DEFAULT_ATLAS_SIZE.width.0 / min_size.width.0 % 2 == 0
@@ -553,6 +575,42 @@ mod tests {
     use gpui::{PlatformAtlas, point, size};
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLGPUFamily};
     use std::borrow::Cow;
+
+    #[test]
+    fn small_image_pages_keep_all_avatar_rows_across_page_reuse() {
+        let atlas = create_atlas();
+        let tile_size = size(DevicePixels(64), DevicePixels(64));
+        let insert = |i| insert_tile(&atlas, make_image_key(i, 0), tile_size).texture_id;
+        let height = |id| {
+            let texture = atlas.metal_texture(id).unwrap();
+            assert_eq!(texture.width(), 1024);
+            texture.height()
+        };
+        let first = insert(0);
+        let first_height = height(first);
+        assert!(first_height < 1024);
+        let first_count = 16 * (first_height / 64);
+        assert!(first_count >= 100);
+        for i in 1..first_count {
+            assert_eq!(insert(i), first);
+        }
+        let second = insert(first_count);
+        assert_ne!(first, second);
+        assert_eq!(first_height + height(second), 1024);
+        for i in first_count + 1..256 {
+            assert_eq!(insert(i), second);
+        }
+        for i in 0..first_count {
+            atlas.remove(&make_image_key(i, 0));
+        }
+        assert_eq!(atlas.texture_bytes(first), 0);
+        let replacement = insert(256);
+        assert_eq!(height(replacement), first_height);
+        for i in 257..256 + first_count {
+            assert_eq!(insert(i), replacement);
+        }
+        assert_eq!(height(insert(256 + first_count)), 1024);
+    }
 
     #[test]
     fn glyph_pages_keep_all_columns_and_grow_after_two_half_pages() {

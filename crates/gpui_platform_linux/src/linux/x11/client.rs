@@ -51,11 +51,11 @@ use super::{
 };
 
 use crate::linux::{
-    DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
-    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
+    ClickState, DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb,
+    cursor_style_to_icon_names, get_xkb_compose_state, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
     open_uri_internal, paths_from_uri_list,
-    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
+    platform::SCROLL_LINES,
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
@@ -65,10 +65,9 @@ use crate::linux::{
 
 use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px, size,
+    Keystroke, Modifiers, ModifiersChangedEvent, Pixels, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta,
+    Size, TouchPhase, WindowButtonLayout, WindowParams, WindowVisibility, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -238,10 +237,7 @@ pub(crate) struct X11ClientState {
     /// The environment this connection was made in, without its activation token.
     graphical_environment: GraphicalEnvironment,
 
-    pub(crate) last_click: Instant,
-    pub(crate) last_mouse_button: Option<MouseButton>,
-    pub(crate) last_location: Point<Pixels>,
-    pub(crate) current_count: usize,
+    click: ClickState,
     pub(crate) pinch_scale: f32,
 
     pub(crate) gpu_context: GpuContext,
@@ -578,12 +574,7 @@ impl X11Connection {
             xkbc::x11::state_new_from_device(&xkb_keymap, &xcb_connection, xkb_device_id)
         };
         let compose_state = get_xkb_compose_state(&xkb_context);
-        let layout_idx = xkb_state.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-        let layout_name = xkb_state
-            .get_keymap()
-            .layout_get_name(layout_idx)
-            .to_string();
-        let keyboard_layout = LinuxKeyboardLayout::new(layout_name.into());
+        let keyboard_layout = LinuxKeyboardLayout::from_xkb(&xkb_state);
 
         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
             .context("Failed to create resource database")?;
@@ -622,10 +613,7 @@ impl X11Connection {
                 last_capslock_changed_event: Capslock::default(),
                 loop_handle: handle.clone(),
                 common,
-                last_click: Instant::now(),
-                last_mouse_button: None,
-                last_location: Point::new(px(0.0), px(0.0)),
-                current_count: 0,
+                click: ClickState::default(),
                 pinch_scale: 1.0,
                 gpu_context: Rc::new(RefCell::new(None)),
                 compositor_gpu,
@@ -1431,9 +1419,7 @@ impl X11Client {
             }
             Event::XkbStateNotify(event) => {
                 let mut state = self.0.borrow_mut();
-                let old_layout = state.xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-                let new_layout = u32::from(event.group);
-                state.xkb.update_mask(
+                let changed = state.xkb.update_mask(
                     event.base_mods.into(),
                     event.latched_mods.into(),
                     event.locked_mods.into(),
@@ -1444,7 +1430,8 @@ impl X11Client {
                 drop(state);
                 self.report_modifiers_change();
 
-                if new_layout != old_layout {
+                // Layout changes also apply while another app has focus.
+                if changed & STATE_LAYOUT_EFFECTIVE != 0 {
                     self.handle_keyboard_layout_change();
                 }
             }
@@ -1545,29 +1532,18 @@ impl X11Client {
                 }
                 match button_or_scroll {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_elapsed = state.last_click.elapsed();
-                        if click_elapsed < DOUBLE_CLICK_INTERVAL
-                            && state
-                                .last_mouse_button
-                                .is_some_and(|prev_button| prev_button == button)
-                            && is_within_click_distance(state.last_location, position)
-                        {
-                            state.current_count += 1;
-                        } else {
-                            state.current_count = 1;
-                        }
-
-                        state.last_click = Instant::now();
-                        state.last_mouse_button = Some(button);
-                        state.last_location = position;
-                        let current_count = state.current_count;
+                        let window_id = window.state.borrow().handle.window_id();
+                        let click_count =
+                            state
+                                .click
+                                .press(window_id, button, position, Instant::now());
 
                         drop(state);
                         window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
                             button,
                             position,
                             modifiers,
-                            click_count: current_count,
+                            click_count,
                             first_mouse: false,
                         }));
                     }
@@ -1607,7 +1583,7 @@ impl X11Client {
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_count = state.current_count;
+                        let click_count = state.click.current_count;
                         drop(state);
                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
                             button,
@@ -1937,11 +1913,9 @@ impl X11Client {
 
     fn handle_keyboard_layout_change(&self) {
         let mut state = self.0.borrow_mut();
-        let layout_idx = state.xkb.serialize_layout(STATE_LAYOUT_EFFECTIVE);
-        let keymap = state.xkb.get_keymap();
-        let layout_name = keymap.layout_get_name(layout_idx);
-        if layout_name != state.keyboard_layout.name() {
-            state.keyboard_layout = LinuxKeyboardLayout::new(layout_name.to_string().into());
+        let layout = LinuxKeyboardLayout::from_xkb(&state.xkb);
+        if layout != state.keyboard_layout {
+            state.keyboard_layout = layout;
             let callback = state
                 .common
                 .borrow_mut()
@@ -3496,6 +3470,7 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux::platform::is_within_click_distance;
 
     #[test]
     fn refresh_rate_follows_the_monitor_showing_most_of_the_window() {

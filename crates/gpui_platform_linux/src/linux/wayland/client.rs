@@ -92,11 +92,10 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
-    SCROLL_LINES, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
-    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
-    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
-    paths_from_uri_list, read_fd_with_timeout, reveal_path_internal,
+    ClickState, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
+    apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
+    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
+    open_uri_internal, paths_from_uri_list, read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -257,7 +256,6 @@ pub(crate) struct Globals {
         Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
     pub(super) wm_base: xdg_wm_base::XdgWmBase,
     pub(super) shm: wl_shm::WlShm,
-    pub(super) seat: wl_seat::WlSeat,
     pub(super) viewporter: Option<wp_viewporter::WpViewporter>,
     fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub(super) decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
@@ -275,6 +273,25 @@ pub(crate) struct Globals {
 }
 
 impl Globals {
+    /// Creates the devices through which `seat` uses the clipboard, the primary selection and
+    /// drags.
+    fn get_selection_devices(
+        &self,
+        seat: &wl_seat::WlSeat,
+    ) -> (
+        Option<wl_data_device::WlDataDevice>,
+        Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    ) {
+        (
+            self.data_device_manager
+                .as_ref()
+                .map(|manager| manager.get_data_device(seat, &self.qh, ())),
+            self.primary_selection_manager
+                .as_ref()
+                .map(|manager| manager.get_device(seat, &self.qh, ())),
+        )
+    }
+
     pub(super) fn fractional_scale_manager(
         &self,
     ) -> Option<&wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> {
@@ -286,7 +303,6 @@ impl Globals {
         globals: GlobalList,
         executor: ForegroundExecutor,
         qh: QueueHandle<WaylandClientStatePtr>,
-        seat: wl_seat::WlSeat,
         frame_ping: Ping,
     ) -> anyhow::Result<Self> {
         let dialog_v = XdgWmDialogV1::interface().version;
@@ -312,7 +328,6 @@ impl Globals {
             shm: globals
                 .bind(&qh, 1..=1, ())
                 .context("Wayland compositor does not provide wl_shm")?,
-            seat,
             // Accept any xdg_wm_base version up to 6, which added the `suspended`
             // toplevel state; older compositors bind at their own version.
             wm_base: globals
@@ -535,6 +550,17 @@ impl WaylandClientState {
             .as_ref()
             .filter(|focused| focused.ptr_eq(window))
             .and(self.mouse_location)
+    }
+
+    /// What the held key `keycode` types when it repeats.
+    fn repeated_keystroke(&self, keycode: Keycode) -> Option<Keystroke> {
+        if let Some((composed, keystroke)) = &self.repeat.composed
+            && *composed == keycode
+        {
+            return Some(keystroke.clone());
+        }
+        let keymap_state = self.keymap_state.as_ref()?;
+        Some(keystroke_from_xkb(keymap_state, self.modifiers, keycode))
     }
 
     /// Takes the distance scrolled in a pointer frame, once its events are in.
@@ -795,18 +821,14 @@ impl HeldButtons {
     }
 }
 
-struct ClickState {
-    last_mouse_button: Option<MouseButton>,
-    last_click: Instant,
-    last_location: Point<Pixels>,
-    current_count: usize,
-}
-
 pub(crate) struct KeyRepeat {
     interval: Option<Duration>,
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+    /// The held key that started, continued or finished a compose sequence. Its code alone doesn't
+    /// tell what it typed.
+    composed: Option<(Keycode, Keystroke)>,
 }
 
 impl KeyRepeat {
@@ -951,6 +973,11 @@ impl WaylandClientStatePtr {
 
     pub(super) fn get_serial(&self, kind: SerialKind) -> Serial {
         self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
+    }
+
+    /// The seat that the user's input comes from. The compositor can replace it.
+    pub(super) fn seat(&self) -> wl_seat::WlSeat {
+        self.get_client().borrow().wl_seat.clone()
     }
 
     pub(super) fn activation_context(&self) -> Option<ActivationContext> {
@@ -1105,22 +1132,14 @@ impl WaylandClientStatePtr {
     fn handle_keyboard_layout_change(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        let changed = if let Some(keymap_state) = &state.keymap_state {
-            let layout_idx = keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
-            let keymap = keymap_state.get_keymap();
-            let layout_name = keymap.layout_get_name(layout_idx);
-            let changed = layout_name != state.keyboard_layout.name();
-            if changed {
-                state.keyboard_layout = LinuxKeyboardLayout::new(layout_name.to_string().into());
-            }
-            changed
-        } else {
-            let changed = &UNKNOWN_KEYBOARD_LAYOUT_NAME != state.keyboard_layout.name();
-            if changed {
-                state.keyboard_layout = LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME);
-            }
-            changed
+        let layout = match &state.keymap_state {
+            Some(keymap_state) => LinuxKeyboardLayout::from_xkb(keymap_state),
+            None => LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
         };
+        let changed = layout != state.keyboard_layout;
+        if changed {
+            state.keyboard_layout = layout;
+        }
 
         let callback = changed
             .then(|| {
@@ -1174,15 +1193,17 @@ impl WaylandClientState {
             log::error!("ignoring wl_seat below the required version");
             return;
         };
-        if let Some(wl_pointer) = self.wl_pointer.take() {
-            wl_pointer.release();
+        if let Some(data_device) = self.data_device.take() {
+            data_device.release();
         }
-        if let Some(wl_keyboard) = self.wl_keyboard.take() {
-            wl_keyboard.release();
+        if let Some(primary_selection) = self.primary_selection.take() {
+            primary_selection.destroy();
         }
         self.wl_seat.release();
         self.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
         self.wl_seat_global = Some(name);
+        (self.data_device, self.primary_selection) =
+            self.globals.get_selection_devices(&self.wl_seat);
     }
 
     fn hide_cursor_until_mouse_moves(&mut self) {
@@ -1406,14 +1427,8 @@ impl WaylandConnection {
         let (seat_global, seat) = seat.context("Wayland compositor does not provide wl_seat")?;
         let foreground_executor = common.borrow().foreground_executor.clone();
         let background_executor = foreground_executor.background_executor();
-        let globals = Globals::new(
-            globals,
-            foreground_executor,
-            qh.clone(),
-            seat.clone(),
-            frame_ping,
-        )
-        .context("failed to bind required Wayland globals")?;
+        let globals = Globals::new(globals, foreground_executor, qh.clone(), frame_ping)
+            .context("failed to bind required Wayland globals")?;
 
         if let Some(manager) = &globals.xdg_output_manager {
             for (id, output) in &wl_outputs {
@@ -1424,15 +1439,7 @@ impl WaylandConnection {
             }
         }
 
-        let data_device = globals
-            .data_device_manager
-            .as_ref()
-            .map(|data_device_manager| data_device_manager.get_data_device(&seat, &qh, ()));
-
-        let primary_selection = globals
-            .primary_selection_manager
-            .as_ref()
-            .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
+        let (data_device, primary_selection) = globals.get_selection_devices(&seat);
 
         let cursor = Cursor::new(&conn, &globals, 24);
 
@@ -1473,17 +1480,13 @@ impl WaylandConnection {
                 previous_drop: None,
             },
             external_drag: None,
-            click: ClickState {
-                last_click: Instant::now(),
-                last_mouse_button: None,
-                last_location: Point::default(),
-                current_count: 0,
-            },
+            click: ClickState::default(),
             repeat: KeyRepeat {
                 interval: Some(Duration::from_secs(1) / 16),
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
+                composed: None,
             },
             modifiers: Modifiers {
                 shift: false,
@@ -2012,7 +2015,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         globals: &GlobalListContents,
-        _: &Connection,
+        connection: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
@@ -2059,8 +2062,17 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                         .find(|global| global.interface == "wl_seat")
                         .map(|global| (global.name, global.version))
                 });
+                let seat = state.wl_seat.clone();
+                drop(state);
+                // The compositor sends nothing more to the devices of this seat.
+                let no_devices = wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(wl_seat::Capability::empty()),
+                };
+                <Self as Dispatch<_, _>>::event(this, &seat, no_devices, &(), connection, qh);
                 if let Some((name, version)) = other_seat {
-                    state.replace_seat(registry, name, version, qh);
+                    client
+                        .borrow_mut()
+                        .replace_seat(registry, name, version, qh);
                 }
             }
             wl_registry::Event::GlobalRemove { name } => {
@@ -2400,6 +2412,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     wl_keyboard.release();
                     // No key release will follow.
                     state.repeat.current_id += 1;
+                    state.repeat.composed = None;
                     state.modifiers = Modifiers::default();
                 }
             } else if state.wl_keyboard.is_none() {
@@ -2550,6 +2563,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
+                state.repeat.composed = None;
                 // Leaving lifts every key, and the client is not told about later releases.
                 state.modifiers = Modifiers::default();
                 state.restore_cursor_after_hide();
@@ -2578,9 +2592,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                 let mut layout_changed = false;
                 if let Some(mut keymap_state) = state.keymap_state.take() {
-                    let old_layout =
-                        keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
-                    keymap_state.update_mask(
+                    let changed = keymap_state.update_mask(
                         mods_depressed,
                         mods_latched,
                         mods_locked,
@@ -2588,7 +2600,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         0,
                         group,
                     );
-                    layout_changed = group != old_layout;
+                    layout_changed = changed & xkb::STATE_LAYOUT_EFFECTIVE != 0;
                     state.modifiers = modifiers_from_xkb(&keymap_state);
                     state.capslock = capslock_from_xkb(&keymap_state);
                     state.keymap_state = Some(keymap_state);
@@ -2688,6 +2700,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             state.compose_state = Some(compose);
                         }
+                        // Из одного кода клавиши нельзя восстановить составной символ
+                        // или незавершённую последовательность Compose.
+                        state.repeat.composed = matches!(
+                            compose_status,
+                            xkb::Status::Composing | xkb::Status::Composed
+                        )
+                        .then(|| (keycode, keystroke.clone()));
                         let WaylandClientState {
                             keymap_state,
                             repeat,
@@ -2696,13 +2715,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         if let Some(keymap) = keymap_state.as_ref()
                             && let Some(id) = repeat.start(keycode, keymap)
                         {
-                            // Из одного кода клавиши нельзя восстановить составной символ
-                            // или незавершённую последовательность Compose.
-                            let compose_key = matches!(
-                                compose_status,
-                                xkb::Status::Composing | xkb::Status::Composed
-                            )
-                            .then(|| keystroke.clone());
                             let this = this.clone();
                             state
                                 .loop_handle
@@ -2722,12 +2734,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         else {
                                             return TimeoutAction::Drop;
                                         };
-                                        let Some(keymap) = state.keymap_state.as_ref() else {
+                                        let Some(keystroke) = state.repeated_keystroke(keycode)
+                                        else {
                                             return TimeoutAction::Drop;
                                         };
-                                        let keystroke = compose_key.clone().unwrap_or_else(|| {
-                                            keystroke_from_xkb(keymap, state.modifiers, keycode)
-                                        });
                                         drop(state);
                                         focused_window.handle_input(PlatformInput::KeyDown(
                                             KeyDownEvent {
@@ -2752,8 +2762,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         }));
                     }
                     wl_keyboard::KeyState::Repeated if !keysym.is_modifier_key() => {
+                        let Some(keystroke) = state.repeated_keystroke(keycode) else {
+                            return;
+                        };
                         let input = PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
+                            keystroke,
                             is_held: true,
                             prefer_character_input: false,
                         });
@@ -2768,6 +2781,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         if state.repeat.current_keycode == Some(keycode) {
                             state.repeat.current_keycode = None;
                         }
+                        state
+                            .repeat
+                            .composed
+                            .take_if(|(composed, _)| *composed == keycode);
 
                         drop(state);
                         focused_window.handle_input(input);
@@ -3146,35 +3163,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 state = client.borrow_mut();
                             }
                         }
-                        let click_elapsed = state.click.last_click.elapsed();
-
-                        if click_elapsed < DOUBLE_CLICK_INTERVAL
-                            && state
-                                .click
-                                .last_mouse_button
-                                .is_some_and(|prev_button| prev_button == button)
-                            && is_within_click_distance(
-                                state.click.last_location,
-                                state.mouse_location.unwrap(),
-                            )
-                        {
-                            state.click.current_count += 1;
-                        } else {
-                            state.click.current_count = 1;
-                        }
-
-                        state.click.last_click = Instant::now();
-                        state.click.last_mouse_button = Some(button);
-                        state.click.last_location = state.mouse_location.unwrap();
-
                         state.held_buttons.press(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
+                            let position = state.mouse_location.unwrap();
+                            let click_count = state.click.press(
+                                window.handle().window_id(),
+                                button,
+                                position,
+                                Instant::now(),
+                            );
                             let input = PlatformInput::MouseDown(MouseDownEvent {
                                 button,
-                                position: state.mouse_location.unwrap(),
+                                position,
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count,
                                 first_mouse: state.enter_token.take().is_some(),
                             });
                             drop(state);
@@ -4000,6 +4003,92 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_seat_takes_its_pointer_off_the_window() {
+        let mut client = TestClient::connect();
+        let window = client.open_window();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("a pointer");
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 10.0,
+                surface_y: 10.0,
+            },
+        );
+        assert!(window.is_hovered());
+
+        remove_first_seat(&mut client);
+        assert!(!window.is_hovered());
+        assert!(client.state().wl_pointer.is_none());
+        client.wayland.set_cursor_style(CursorStyle::PointingHand);
+    }
+
+    #[test]
+    fn a_replaced_seat_takes_over_the_clipboard_and_window_moves() {
+        let mut client = TestClient::connect_with(
+            &[
+                RegistryEvent::Global(100, "wl_seat", 7),
+                RegistryEvent::Global(101, "wl_data_device_manager", 3),
+                RegistryEvent::Global(102, "zwp_primary_selection_device_manager_v1", 1),
+            ],
+            &[],
+        );
+        let window = client.open_window();
+
+        remove_first_seat(&mut client);
+        window.start_window_move();
+
+        let state = client.state();
+        let globals = &state.globals;
+        let clipboard = globals.data_device_manager.as_ref().expect("a clipboard");
+        let primary_selection = globals
+            .primary_selection_manager
+            .as_ref()
+            .expect("a primary selection");
+        let toplevel = window.0.toplevel().expect("a toplevel");
+        for (name, object, opcode) in [
+            (
+                "clipboard",
+                clipboard.id(),
+                wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE,
+            ),
+            (
+                "primary selection",
+                primary_selection.id(),
+                zwp_primary_selection_device_manager_v1::REQ_GET_DEVICE_OPCODE,
+            ),
+            ("window move", toplevel.id(), xdg_toplevel::REQ_MOVE_OPCODE),
+        ] {
+            let request = client.last_request(object.protocol_id(), opcode);
+            let seat = state.wl_seat.id().protocol_id();
+            assert!(
+                request
+                    .as_ref()
+                    .is_some_and(|arguments| arguments.contains(&seat)),
+                "{name}: {request:?} without the seat {seat}"
+            );
+        }
+    }
+
+    fn remove_first_seat(client: &mut TestClient) {
+        // The first object that a client creates.
+        const REGISTRY: u32 = 2;
+        client.emit(
+            REGISTRY,
+            wl_registry::EVT_GLOBAL_REMOVE_OPCODE,
+            &[FIRST_SEAT],
+        );
+    }
+
+    #[test]
     fn rotated_outputs_report_the_mode_on_its_side() {
         use wl_output::Transform;
 
@@ -4348,6 +4437,63 @@ mod tests {
     }
 
     #[test]
+    fn a_new_client_inset_moves_the_window_geometry() {
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+        use zxdg_toplevel_decoration_v1::Mode;
+
+        fn configure(client: &mut TestClient, window: &WaylandWindow, width: u32, height: u32) {
+            let toplevel = window.0.toplevel().expect("a toplevel").id();
+            let xdg_surface = window.0.xdg_surface().expect("an xdg_surface").id();
+            client.emit(
+                toplevel.protocol_id(),
+                xdg_toplevel::EVT_CONFIGURE_OPCODE,
+                &[width, height, 0],
+            );
+            client.emit(
+                xdg_surface.protocol_id(),
+                xdg_surface::EVT_CONFIGURE_OPCODE,
+                &[1],
+            );
+        }
+
+        let mut client = TestClient::connect_with(
+            &[RegistryEvent::Global(100, "zxdg_decoration_manager_v1", 1)],
+            &[],
+        );
+        let window = client.open_window();
+        let decoration_manager = client.state().globals.decoration_manager.clone();
+        let decoration = client
+            .last_request(
+                decoration_manager.expect("a manager").id().protocol_id(),
+                zxdg_decoration_manager_v1::REQ_GET_TOPLEVEL_DECORATION_OPCODE,
+            )
+            .expect("a decoration")[0];
+
+        // GPUI asks for server decorations, but the compositor leaves them to the window.
+        window.request_decorations(gpui::WindowDecorations::Server);
+        window.set_client_inset(px(0.));
+        client.emit(
+            decoration,
+            zxdg_toplevel_decoration_v1::EVT_CONFIGURE_OPCODE,
+            &[Mode::ClientSide.into()],
+        );
+        configure(&mut client, &window, 0, 0);
+        // The next frame draws a shadow.
+        window.set_client_inset(px(10.));
+
+        let xdg_surface = window.0.xdg_surface().expect("an xdg_surface").id();
+        let geometry = client.last_request(
+            xdg_surface.protocol_id(),
+            xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE,
+        );
+        assert_eq!(geometry, Some(vec![10, 10, 780, 580]));
+
+        // When the window is focused, the compositor repeats the size it knows.
+        configure(&mut client, &window, 780, 580);
+        assert_eq!(window.content_size(), size(px(800.), px(600.)));
+    }
+
+    #[test]
     fn windows_opened_from_a_popup_belong_to_the_window_below_it() {
         // A window with a menu open, and a submenu open from that menu.
         let popup_parent = |window: &&str| match *window {
@@ -4358,6 +4504,53 @@ mod tests {
         for focused in ["window", "menu", "submenu"] {
             assert_eq!(outside_popups(focused, popup_parent), "window", "{focused}");
         }
+    }
+
+    #[test]
+    fn a_resized_popup_gets_the_requested_size_with_its_shadow() {
+        use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_surface};
+
+        // Grants the size of the last positioner.
+        fn configure(client: &mut TestClient, popup: &WaylandWindow) {
+            let wm_base = client.state().globals.wm_base.id().protocol_id();
+            let xdg_surface = popup.0.xdg_surface().expect("an xdg_surface").id();
+            let xdg_surface = xdg_surface.protocol_id();
+            let positioner = client
+                .last_request(wm_base, xdg_wm_base::REQ_CREATE_POSITIONER_OPCODE)
+                .expect("a positioner")[0];
+            let size = client
+                .last_request(positioner, xdg_positioner::REQ_SET_SIZE_OPCODE)
+                .expect("the positioner's size");
+            let xdg_popup = client
+                .last_request(xdg_surface, xdg_surface::REQ_GET_POPUP_OPCODE)
+                .expect("an xdg_popup")[0];
+            client.emit(
+                xdg_popup,
+                xdg_popup::EVT_CONFIGURE_OPCODE,
+                &[0, 0, size[0], size[1]],
+            );
+            client.emit(xdg_surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+        }
+
+        let mut client = TestClient::connect();
+        let parent = client.open_window();
+        let options = gpui::popup::PopupOptions {
+            parent: parent.0.handle(),
+            anchor_rect: Bounds::new(point(px(200.), px(140.)), size(px(1.), px(1.))),
+            anchor: Default::default(),
+            gravity: Default::default(),
+            constraint_adjustment: Default::default(),
+            offset: Default::default(),
+            grab: false,
+        };
+        let mut popup =
+            client.open_window_of_kind(WindowKind::AnchoredPopup(options), Some(&parent));
+        configure(&mut client, &popup);
+
+        popup.set_client_inset(px(10.));
+        popup.resize(size(px(200.), px(100.)));
+        configure(&mut client, &popup);
+        assert_eq!(popup.content_size(), size(px(200.), px(100.)));
     }
 
     #[test]
@@ -4680,6 +4873,116 @@ mod tests {
                 ("é".to_owned(), Some("é".to_owned()), true, false),
             ],
         );
+    }
+
+    #[test]
+    fn composed_keys_the_compositor_repeats_keep_their_text() {
+        const APOSTROPHE: u32 = 48;
+        const E: u32 = 26;
+        const KEYMAP: &str = r#"xkb_keymap {
+            xkb_keycodes "gpui" { <AD03> = 26; <AC11> = 48; <COMP> = 135; };
+            xkb_types "gpui" { type "ONE_LEVEL" { modifiers = None; }; };
+            xkb_compat "gpui" { };
+            xkb_symbols "gpui" {
+                key <AD03> { [ e ] };
+                key <AC11> { [ apostrophe ] };
+                key <COMP> { [ Multi_key ] };
+            };
+        };"#;
+        const COMPOSE_KEY: u32 = 135;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let texts = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let texts = texts.clone();
+            move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    texts
+                        .borrow_mut()
+                        .push((event.keystroke.key_char, event.is_held));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(KEYMAP.as_bytes()),
+                size: KEYMAP.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::RepeatInfo { rate: 0, delay: 0 },
+        );
+        let enter = || {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Enter {
+                    serial: 1,
+                    surface: window.0.surface(),
+                    keys: Vec::new(),
+                },
+            )
+        };
+        enter();
+        let context = new_xkb_context().expect("xkb context");
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            "<Multi_key> <apostrophe> <e> : \"é\" eacute\n",
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table");
+        client.wayland.0.borrow_mut().compose_state = Some(xkb::compose::State::new(
+            &table,
+            xkb::compose::STATE_NO_FLAGS,
+        ));
+        let send_key = |keycode: u32, state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key: keycode - MIN_KEYCODE,
+                    state: WEnum::Value(state),
+                },
+            );
+            texts.take()
+        };
+        let text = |text: &str, is_held| [(Some(text.to_owned()), is_held)];
+
+        use wl_keyboard::KeyState::{Pressed, Released, Repeated};
+        for release in [true, false] {
+            send_key(COMPOSE_KEY, Pressed);
+            send_key(COMPOSE_KEY, Released);
+            // The sequence isn't finished, so holding its second key types nothing either.
+            assert_eq!(send_key(APOSTROPHE, Pressed), [(None, false)]);
+            assert_eq!(send_key(APOSTROPHE, Repeated), [(None, true)]);
+            send_key(APOSTROPHE, Released);
+            assert_eq!(send_key(E, Pressed), text("é", false));
+            assert_eq!(send_key(E, Repeated), text("é", true));
+            assert_eq!(send_key(E, Repeated), text("é", true));
+            if release {
+                send_key(E, Released);
+            } else {
+                client.send(
+                    &keyboard,
+                    wl_keyboard::Event::Leave {
+                        serial: 3,
+                        surface: window.0.surface(),
+                    },
+                );
+                enter();
+            }
+            // The next press went to an input method, which passes on only the repeats.
+            assert_eq!(send_key(E, Repeated), text("e", true));
+        }
     }
 
     #[test]

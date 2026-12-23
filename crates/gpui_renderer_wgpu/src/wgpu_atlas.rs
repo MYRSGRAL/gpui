@@ -28,6 +28,8 @@ const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
+// Etagere folds gaps of this height or less into the last allocation on a vertical shelf.
+const ITEM_SPLIT_THRESHOLD: i32 = 8;
 const MAX_UPLOAD_BAND_BYTES: usize = 4 * 1024 * 1024;
 const ROW_BYTES_ALIGNMENT: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
 const OPEN_SHELF_SLOTS: usize = 16;
@@ -46,6 +48,35 @@ const MAX_STAGED_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
+}
+
+fn allocator_options(vertical_shelves: bool) -> etagere::AllocatorOptions {
+    etagere::AllocatorOptions {
+        vertical_shelves,
+        ..etagere::DEFAULT_OPTIONS
+    }
+}
+
+/// Returns the part of a default page that whole images of this size fill, so that a page
+/// for equal images has no empty edge. It holds as many of them as a default page.
+fn page_of_whole_tiles(tile: Size<DevicePixels>) -> Size<DevicePixels> {
+    if tile.height.0 <= ITEM_SPLIT_THRESHOLD {
+        return DEFAULT_ATLAS_SIZE;
+    }
+    // Etagere makes a shelf wider than its tiles, and the rectangle includes that.
+    AtlasAllocator::with_options(
+        device_size_to_etagere(DEFAULT_ATLAS_SIZE),
+        &allocator_options(true),
+    )
+    .allocate(device_size_to_etagere(tile))
+    .map_or(DEFAULT_ATLAS_SIZE, |allocation| {
+        let cell = allocation.rectangle.size();
+        let whole = |page: DevicePixels, cell: i32| DevicePixels(page.0 / cell * cell);
+        Size {
+            width: whole(DEFAULT_ATLAS_SIZE.width, cell.width),
+            height: whole(DEFAULT_ATLAS_SIZE.height, cell.height),
+        }
+    })
 }
 
 fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
@@ -599,8 +630,9 @@ impl WgpuAtlasTextures {
         &self,
         kind: AtlasTextureKind,
         is_image: bool,
-        tile_width: DevicePixels,
+        tile_size: Size<DevicePixels>,
     ) -> Size<DevicePixels> {
+        let tile_width = tile_size.width;
         let mut pages = self.storage[kind]
             .textures
             .iter()
@@ -637,6 +669,16 @@ impl WgpuAtlasTextures {
                 ..DEFAULT_ATLAS_SIZE
             };
         }
+        if is_image
+            && self.storage[kind]
+                .textures
+                .iter()
+                .flatten()
+                .any(|texture| texture.is_image && texture.only_tile_size == Some(tile_size))
+        {
+            // Images of this size alone have filled a page, as in a grid of thumbnails.
+            return page_of_whole_tiles(tile_size);
+        }
         DEFAULT_ATLAS_SIZE
     }
 
@@ -656,7 +698,7 @@ impl WgpuAtlasTextures {
         let size = if dedicated {
             min_size.min(&max_atlas_size)
         } else {
-            self.packed_page_size(kind, is_image, min_size.width)
+            self.packed_page_size(kind, is_image, min_size)
                 .min(&max_atlas_size)
         };
         let format = match kind {
@@ -711,12 +753,10 @@ impl WgpuAtlasTextures {
             dedicated,
             is_image,
             byte_size,
+            only_tile_size: Some(min_size),
             allocator: AtlasAllocator::with_options(
                 device_size_to_etagere(size),
-                &etagere::AllocatorOptions {
-                    vertical_shelves: is_image && !dedicated,
-                    ..etagere::DEFAULT_OPTIONS
-                },
+                &allocator_options(is_image && !dedicated),
             ),
             format,
             texture,
@@ -1478,6 +1518,8 @@ struct WgpuAtlasTexture {
     generation: u64,
     dedicated: bool,
     is_image: bool,
+    /// The size of every tile added so far, or `None` once two sizes were mixed.
+    only_tile_size: Option<Size<DevicePixels>>,
     byte_size: usize,
     allocator: AtlasAllocator,
     texture: wgpu::Texture,
@@ -1536,6 +1578,9 @@ impl WgpuAtlasTexture {
                 size,
             },
         };
+        if self.only_tile_size != Some(size) {
+            self.only_tile_size = None;
+        }
         self.live_atlas_keys += 1;
         Some((tile, shelf_height))
     }
@@ -2312,6 +2357,73 @@ mod tests {
         assert_eq!(atlas.memory_stats().live_textures, 1);
         assert_eq!(atlas.memory_stats().image_bytes, 1024 * 1024 * 4);
         Ok(())
+    }
+
+    #[test]
+    fn pages_for_images_of_one_size_are_cut_to_whole_tiles() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let thumbnail = gpui::size(DevicePixels(356), DevicePixels(356));
+        let icon = gpui::size(DevicePixels(72), DevicePixels(72));
+        let pixels = vec![0x7f; 356 * 356 * 4];
+        let insert = |id, size: Size<DevicePixels>| {
+            let bytes = (size.width.0 * size.height.0 * 4) as usize;
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            });
+            atlas
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((size, Cow::Borrowed(&pixels[..bytes]))))
+                })?
+                .context("missing image")
+        };
+        let full_page = 1024 * 1024 * 4;
+        let cut_page = 768 * 712 * 4;
+
+        for id in 0..12 {
+            insert(id, thumbnail)?;
+            let expected = full_page + id / 4 * cut_page;
+            assert_eq!(atlas.memory_stats().image_bytes, expected, "tile {id}");
+        }
+
+        atlas.clear();
+        insert(0, thumbnail)?;
+        insert(1, icon)?;
+        for id in 2..5 {
+            insert(id, thumbnail)?;
+        }
+        assert_eq!(atlas.memory_stats().image_bytes, full_page);
+        insert(5, thumbnail)?;
+        assert_eq!(atlas.memory_stats().image_bytes, 2 * full_page);
+        Ok(())
+    }
+
+    #[test]
+    fn a_page_of_whole_tiles_holds_as_many_as_a_default_page() {
+        let capacity = |page: Size<DevicePixels>, tile: Size<DevicePixels>| {
+            let mut allocator = AtlasAllocator::with_options(
+                device_size_to_etagere(page),
+                &allocator_options(true),
+            );
+            std::iter::from_fn(|| allocator.allocate(device_size_to_etagere(tile))).count()
+        };
+        for height in (1..=24)
+            .chain((25..=512).step_by(13))
+            .chain([341, 342, 512])
+        {
+            for width in (1..=512).step_by(37).chain([341, 356, 512]) {
+                let tile = gpui::size(DevicePixels(width), DevicePixels(height));
+                let page = page_of_whole_tiles(tile);
+                assert_eq!(
+                    capacity(page, tile),
+                    capacity(DEFAULT_ATLAS_SIZE, tile),
+                    "{tile:?} in {page:?}"
+                );
+                assert!(page.width <= DEFAULT_ATLAS_SIZE.width);
+                assert!(page.height <= DEFAULT_ATLAS_SIZE.height);
+            }
+        }
     }
 
     #[test]

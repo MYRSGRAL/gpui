@@ -894,6 +894,26 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// The distance from the snapped bottom right corner to that of the margin box.
+    /// Negative margins don't shrink it, and an absolute element's margins don't count.
+    pub(crate) fn snapped_end_margin(&mut self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
+        let style = self.taffy.style(id.into()).expect(EXPECT_MESSAGE);
+        if style.position == taffy::style::Position::Absolute {
+            return Size::default();
+        }
+        let origin = self.absolute_layout(id, scale_factor).outer_origin;
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let far = origin + Point::from(Size::from(layout.size));
+        let span = |edge: f32, margin: f32| {
+            let end = round_half_toward_zero(edge + margin.max(0.));
+            Pixels((end - round_half_toward_zero(edge)) / scale_factor)
+        };
+        Size {
+            width: span(far.x, layout.margin.right),
+            height: span(far.y, layout.margin.bottom),
+        }
+    }
+
     /// Border widths are snapped to device pixels before layout, so they only need unscaling.
     pub(crate) fn snapped_border(&self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
         let border = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).border;

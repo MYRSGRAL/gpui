@@ -116,6 +116,11 @@ impl WindowsWindowInner {
             WM_NCMBUTTONDBLCLK | WM_NCMBUTTONDOWN => {
                 self.handle_nc_mouse_down_msg(handle, MouseButton::Middle, wparam, lparam)
             }
+            WM_NCXBUTTONDBLCLK | WM_NCXBUTTONDOWN => {
+                self.handle_xbutton_msg(handle, wparam, lparam, |this, handle, button, lparam| {
+                    this.handle_nc_mouse_down_msg(handle, button, wparam, lparam)
+                })
+            }
             WM_NCLBUTTONUP => {
                 self.handle_nc_mouse_up_msg(handle, MouseButton::Left, wparam, lparam)
             }
@@ -124,6 +129,11 @@ impl WindowsWindowInner {
             }
             WM_NCMBUTTONUP => {
                 self.handle_nc_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam)
+            }
+            WM_NCXBUTTONUP => {
+                self.handle_xbutton_msg(handle, wparam, lparam, |this, handle, button, lparam| {
+                    this.handle_nc_mouse_up_msg(handle, button, wparam, lparam)
+                })
             }
             WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
             WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
@@ -143,7 +153,7 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
-            WM_CHAR => self.handle_char_msg(wparam),
+            WM_CHAR => self.handle_char_msg(wparam, lparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
             WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
@@ -187,10 +197,10 @@ impl WindowsWindowInner {
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
-            minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
-                + boarder_offset.width_offset.get();
-            minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
-                + boarder_offset.height_offset.get();
+            // Rounded like the size a window is created and resized with.
+            let min_size = min_size.to_device_pixels(scale_factor);
+            minmax_info.ptMinTrackSize.x = min_size.width.0 + boarder_offset.width_offset.get();
+            minmax_info.ptMinTrackSize.y = min_size.height.0 + boarder_offset.height_offset.get();
         }
         Some(0)
     }
@@ -329,6 +339,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+        let was_hovered = self.state.hovered.get();
         self.start_tracking_mouse(handle, TME_LEAVE);
 
         let x = lparam.signed_loword() as f32;
@@ -352,8 +363,11 @@ impl WindowsWindowInner {
         // Suppress synthetic WM_MOUSEMOVE events that Windows fires when a window
         // repaints under the cursor (e.g. command palette opening). These are not
         // real mouse movements and should not move the editor cursor or clobber
-        // selections. A real move always has a different position OR a button held.
-        if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
+        // selections. After a leave, the first move can return to the same position.
+        if was_hovered
+            && pressed_button.is_none()
+            && new_position == self.state.mouse_position.get()
+        {
             return Some(1);
         }
         self.restore_cursor_after_hide();
@@ -474,8 +488,13 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
-        let input = self.parse_char_message(wparam)?;
+    fn handle_char_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let mut input = self.parse_char_message(wparam)?;
+        // Repeat the decoded character, keeping UTF-16 surrogate pairs together.
+        let repeats = usize::from(lparam.loword());
+        if repeats > 1 {
+            input = input.repeat(repeats);
+        }
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
@@ -665,7 +684,9 @@ impl WindowsWindowInner {
             XBUTTON2 => NavigationDirection::Forward,
             _ => return Some(1),
         };
-        handler(self, handle, MouseButton::Navigate(nav_dir), lparam)
+        // Unlike the other mouse buttons, WM_XBUTTONDOWN and WM_XBUTTONUP
+        // require TRUE when the window processes the message.
+        handler(self, handle, MouseButton::Navigate(nav_dir), lparam).map(|_| 1)
     }
 
     fn handle_mouse_wheel_msg(
@@ -860,47 +881,58 @@ impl WindowsWindowInner {
             return Some(0);
         }
         let ctx = ImeContext::get(handle)?;
-        self.handle_ime_composition_inner(*ctx, lparam)
+        self.handle_ime_composition_inner(
+            lparam,
+            |kind| parse_ime_composition_string(*ctx, kind),
+            || {
+                let pos = retrieve_composition_cursor_position(*ctx);
+                should_use_ime_cursor_position(*ctx, pos).then_some(pos)
+            },
+        )
     }
 
-    fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
+    pub(super) fn handle_ime_composition_inner(
+        &self,
+        lparam: LPARAM,
+        read_string: impl Fn(IME_COMPOSITION_STRING) -> Option<Vec<u16>>,
+        read_cursor: impl FnOnce() -> Option<usize>,
+    ) -> Option<isize> {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
             self.state.ime_composing.set(false);
-            // Japanese IME may send this message with lparam = 0, which indicates that
-            // there is no composition string.
+            // An IME can cancel after the field ended composition and selected
+            // other text. An empty replacement with no range would delete it.
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
+                if let Some(marked) = input_handler.marked_text_range() {
+                    input_handler.replace_text_in_range(Some(marked), "");
+                }
             })?;
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
                 self.state.ime_composing.set(false);
-                let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
+                let comp_result = read_string(GCS_RESULTSTR)?;
                 self.with_input_handler(|input_handler| {
                     input_handler
                         .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
                 })?;
             }
             if lparam & GCS_COMPSTR.0 > 0 {
-                let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
+                let comp_string = read_string(GCS_COMPSTR)?;
                 self.state.ime_composing.set(!comp_string.is_empty());
                 let caret_pos =
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
-                        let cursor_pos = retrieve_composition_cursor_position(ctx);
-                        let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
-                            cursor_pos
-                        } else {
-                            comp_string.len()
-                        };
+                        let pos = read_cursor().unwrap_or(comp_string.len());
                         pos..pos
                     });
                 self.with_input_handler(|input_handler| {
-                    input_handler.replace_and_mark_text_in_range(
-                        None,
-                        &String::from_utf16_lossy(&comp_string),
-                        caret_pos,
-                    );
+                    if !comp_string.is_empty() || input_handler.marked_text_range().is_some() {
+                        input_handler.replace_and_mark_text_in_range(
+                            None,
+                            &String::from_utf16_lossy(&comp_string),
+                            caret_pos,
+                        );
+                    }
                 })?;
             }
             if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {

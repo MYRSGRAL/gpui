@@ -1,19 +1,61 @@
 use super::*;
 use gpui::{CustomPass, PaintCustom};
-use wgpu::util::DeviceExt;
+use std::cell::Cell;
+use std::hash::{Hash, Hasher};
+use std::rc::Weak;
 
 type Source = &'static str;
-type Key = (Source, Source, Source, wgpu::TextureFormat);
+
+#[derive(PartialEq, Eq)]
+struct Key(Source, Source, wgpu::TextureFormat, Source);
+
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Compare the full WGSL on equality, but don't hash it on every draw.
+        (self.0, self.1, self.2, self.3.len()).hash(state);
+    }
+}
+
+struct CachedPipeline {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    #[cfg(not(target_family = "wasm"))]
+    inline_shape: Option<(usize, usize)>,
+}
+
+// Both bindings are uniforms. Keep the chunk mapped until its first draw,
+// then seal it for every scene that still references it.
+struct Chunk {
+    buffer: wgpu::Buffer,
+    next: Cell<Option<u64>>,
+}
+
+impl Chunk {
+    fn write(&self, offset: u64, bytes: &[u8]) -> Result<wgpu::BindingResource<'_>> {
+        let size = bytes.len() as u64;
+        self.buffer
+            .get_mapped_range_mut(offset..offset + size)?
+            .copy_from_slice(bytes);
+        Ok(wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.buffer,
+            offset,
+            size: NonZeroU64::new(size),
+        }))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Cache {
-    pipelines: FxHashMap<Key, wgpu::RenderPipeline>,
+    modules: FxHashMap<Source, wgpu::ShaderModule>,
+    pipelines: FxHashMap<Key, CachedPipeline>,
+    chunk: Weak<Chunk>,
     sampler: Option<wgpu::Sampler>,
     #[cfg(test)]
     sampler_creations: usize,
 }
 
 struct Draw {
+    chunk: Rc<Chunk>,
     pipeline: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
     count: u32,
@@ -142,28 +184,50 @@ impl WgpuRendererCore {
         );
         let device = &self.resources.device;
         let format = self.target_format;
-        let key = (pass.source, pass.vertex, pass.fragment, format);
-        // wgpu reports a bad shader or binding later, which would fail every frame. The web
-        // can't wait for the report here.
+        let key = Key(pass.vertex, pass.fragment, format, pass.source);
+        let cached = self.custom.pipelines.get(&key);
+        let uniforms = bytemuck::cast_slice::<_, u8>(pass.uniforms);
+        let vertices = bytemuck::cast_slice::<_, u8>(pass.vertices);
+        let alignment =
+            u64::from(device.limits().min_uniform_buffer_offset_alignment).max(wgpu::MAP_ALIGNMENT);
+        let vertex_offset = (uniforms.len() as u64).next_multiple_of(alignment);
+        let size = vertex_offset + vertices.len() as u64;
+        let current = self.custom.chunk.upgrade().filter(|chunk| {
+            chunk
+                .next
+                .get()
+                .is_some_and(|start| start + size <= chunk.buffer.size())
+        });
+
+        // Only a previously bound chunk and the exact validated buffer sizes
+        // leave no new resources or layout checks. Always validate textures.
         #[cfg(not(target_family = "wasm"))]
-        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let cached_pipeline = self.custom.pipelines.get(&key).cloned();
-        let pipeline = cached_pipeline.clone().unwrap_or_else(|| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(pass.fragment),
-                source: wgpu::ShaderSource::Wgsl(pass.source.into()),
+        let shape = input.is_none().then_some((uniforms.len(), vertices.len()));
+        #[cfg(not(target_family = "wasm"))]
+        let error_scope =
+            (current.is_none() || shape.is_none() || cached.and_then(|p| p.inline_shape) != shape)
+                .then(|| device.push_error_scope(wgpu::ErrorFilter::Validation));
+
+        let mut new_module = None;
+        let mut new_pipeline = None;
+        let pipeline = cached.unwrap_or_else(|| {
+            let module = self.custom.modules.get(pass.source).unwrap_or_else(|| {
+                new_module.insert(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(pass.fragment),
+                    source: wgpu::ShaderSource::Wgsl(pass.source.into()),
+                }))
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(pass.fragment),
                 layout: None,
                 vertex: wgpu::VertexState {
-                    module: &module,
+                    module,
                     entry_point: Some(pass.vertex),
                     buffers: &[],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &module,
+                    module,
                     entry_point: Some(pass.fragment),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
@@ -183,22 +247,35 @@ impl WgpuRendererCore {
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: None,
+            });
+            new_pipeline.insert(CachedPipeline {
+                layout: pipeline.get_bind_group_layout(0),
+                pipeline,
+                #[cfg(not(target_family = "wasm"))]
+                inline_shape: shape,
             })
         });
-        let buffer = |values: &[f32]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(pass.fragment),
-                contents: bytemuck::cast_slice(values),
-                usage: wgpu::BufferUsages::UNIFORM,
+
+        let chunk = current.unwrap_or_else(|| {
+            Rc::new(Chunk {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(pass.fragment),
+                    size: (8 * 1024).max(size),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                    mapped_at_creation: true,
+                }),
+                next: Cell::new(Some(0)),
             })
-        };
-        let uniforms = buffer(pass.uniforms);
-        let vertices;
+        });
+        let start = chunk.next.get().unwrap();
+        chunk
+            .next
+            .set(Some(start + size.next_multiple_of(alignment)));
         let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 4]> =
             smallvec::SmallVec::new();
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
-            resource: uniforms.as_entire_binding(),
+            resource: chunk.write(start, uniforms)?,
         });
         if let Some(view) = input {
             if self.custom.sampler.is_none() {
@@ -225,25 +302,33 @@ impl WgpuRendererCore {
             }
         }
         if !pass.vertices.is_empty() {
-            vertices = buffer(pass.vertices);
             entries.push(wgpu::BindGroupEntry {
                 binding: 3,
-                resource: vertices.as_entire_binding(),
+                resource: chunk.write(start + vertex_offset, vertices)?,
             });
         }
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(pass.fragment),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: &pipeline.layout,
             entries: &entries,
         });
+        drop(entries);
         #[cfg(not(target_family = "wasm"))]
-        if let Some(error) = gpui::block_on(error_scope.pop()) {
+        if let Some(scope) = error_scope
+            && let Some(error) = gpui::block_on(scope.pop())
+        {
             anyhow::bail!("invalid custom pass: {error}");
         }
-        if cached_pipeline.is_none() {
-            self.custom.pipelines.insert(key, pipeline.clone());
+        let pipeline = pipeline.pipeline.clone();
+        if let Some(module) = new_module {
+            self.custom.modules.insert(pass.source, module);
         }
+        if let Some(new_pipeline) = new_pipeline {
+            self.custom.pipelines.insert(key, new_pipeline);
+        }
+        self.custom.chunk = Rc::downgrade(&chunk);
         let data = Rc::new(Draw {
+            chunk,
             pipeline,
             group,
             count: pass.vertex_count,
@@ -296,6 +381,9 @@ pub(super) fn draw(
             depth,
             depth,
         );
+        if draw.chunk.next.take().is_some() {
+            draw.chunk.buffer.unmap();
+        }
         pass.set_pipeline(&draw.pipeline);
         pass.set_bind_group(0, &draw.group, &[]);
         pass.draw(0..draw.count, 0..1);
@@ -308,9 +396,7 @@ mod tests {
     use super::*;
     use gpui::{ContentMask, PlatformHeadlessRenderer as _, Scene};
 
-    #[test]
-    fn custom_pass_caches_linear_sampler_across_draws() -> anyhow::Result<()> {
-        const SOLID_SHADER: &str = "
+    const SOLID_SHADER: &str = "
             @group(0) @binding(0) var<uniform> color: vec4<f32>;
 
             @vertex
@@ -327,8 +413,71 @@ mod tests {
             fn fragment() -> @location(0) vec4<f32> {
                 return color;
             }
+
+            @group(0) @binding(3) var<uniform> factor: vec4<f32>;
+
+            @fragment
+            fn tinted() -> @location(0) vec4<f32> {
+                return color * factor;
+            }
         ";
 
+    #[test]
+    fn custom_passes_keep_inline_data_across_chunks_and_redraws() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let size = gpui::size(DevicePixels(128), DevicePixels(1));
+        for x in 0..128 {
+            let bounds = Bounds {
+                origin: gpui::point(ScaledPixels(x as f32), ScaledPixels(0.)),
+                size: gpui::size(ScaledPixels(1.), ScaledPixels(1.)),
+            };
+            let mut color = [0.; 64];
+            color[1] = (x % 2) as f32;
+            color[3] = 1.;
+            let pass = |fragment, uniforms, vertices| CustomPass {
+                bounds,
+                content_mask: ContentMask { bounds },
+                source: SOLID_SHADER,
+                vertex: "vertex",
+                fragment,
+                uniforms,
+                vertices,
+                vertex_count: 3,
+            };
+            if x == 2 {
+                assert!(
+                    renderer
+                        .paint_custom(&mut scene, pass("fragment", &[1.], &[]), None)
+                        .is_err()
+                );
+                assert!(
+                    renderer
+                        .paint_custom(&mut scene, pass("tinted", &color, &[]), None)
+                        .is_err()
+                );
+            }
+            let item = if x % 3 == 0 {
+                pass("tinted", &color, &[0., 0., 0., 1.])
+            } else {
+                pass("fragment", &color, &[])
+            };
+            renderer.paint_custom(&mut scene, item, None)?;
+        }
+        assert_eq!(renderer.core.custom.modules.len(), 1);
+        assert_eq!(renderer.core.custom.pipelines.len(), 2);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size)?;
+        for (x, pixel) in image.pixels().iter().enumerate() {
+            let green = if x % 2 == 1 && x % 3 != 0 { 255 } else { 0 };
+            assert_eq!(*pixel, [0, green, 0, 255]);
+        }
+        assert_eq!(renderer.render_scene_to_image(&scene, size)?, image);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_pass_caches_linear_sampler_across_draws() -> anyhow::Result<()> {
         const TEXTURED_SHADER: &str = "
             @group(0) @binding(0) var<uniform> tint: vec4<f32>;
             @group(0) @binding(1) var tex: texture_2d<f32>;

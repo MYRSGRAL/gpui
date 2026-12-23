@@ -3,11 +3,12 @@ use std::{
     io::{self, Read as _, Write as _},
     os::unix::net::UnixStream,
     rc::Rc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use calloop::EventLoop;
-use gpui::GraphicalEnvironment;
+use gpui::{GraphicalEnvironment, WindowKind};
 use wayland_client::{Connection, Dispatch, Proxy};
 
 use super::{WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow};
@@ -18,6 +19,16 @@ use crate::linux::LinuxCommon;
 pub(in crate::linux::wayland) struct TestClient {
     pub(super) wayland: WaylandConnection,
     event_loop: EventLoop<'static, ()>,
+    compositor: UnixStream,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+/// What the client asked the compositor for. The arguments are words of the message, so a string
+/// takes several of them.
+struct Request {
+    object: u32,
+    opcode: u16,
+    arguments: Vec<u32>,
 }
 
 /// What the compositor tells about its globals. The name of a global is a number.
@@ -51,7 +62,12 @@ impl TestClient {
         let event_loop = EventLoop::try_new().expect("event loop");
         let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
         let (client, server) = UnixStream::pair().expect("socket pair");
-        std::thread::spawn(move || announce_globals(server, at_start, later));
+        let compositor = server.try_clone().expect("the compositor's socket");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        std::thread::spawn({
+            let requests = requests.clone();
+            move || announce_globals(server, at_start, later, &requests)
+        });
         let wayland = WaylandConnection::attach(
             event_loop.handle(),
             Rc::new(RefCell::new(common)),
@@ -63,6 +79,8 @@ impl TestClient {
         Self {
             wayland,
             event_loop,
+            compositor,
+            requests,
         }
     }
 
@@ -75,10 +93,21 @@ impl TestClient {
 
     /// Opens a window that is never drawn. It must be dropped before the client.
     pub(in crate::linux::wayland) fn open_window(&self) -> WaylandWindow {
+        self.open_window_of_kind(WindowKind::Normal, None)
+    }
+
+    /// Like `open_window`, for example for a popup, which needs a parent.
+    pub(super) fn open_window_of_kind(
+        &self,
+        kind: WindowKind,
+        parent: Option<&WaylandWindow>,
+    ) -> WaylandWindow {
+        let parent = parent.map(|parent| parent.0.clone());
         let pointer = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
         let mut state = self.wayland.0.borrow_mut();
         let id = state.windows.len() as u64 + 1;
-        let window = WaylandWindow::without_renderer(id, state.globals.clone(), pointer);
+        let window =
+            WaylandWindow::without_renderer(id, state.globals.clone(), pointer, kind, parent);
         let surface_id = window.0.surface().id();
         state.windows.insert(surface_id, window.0.clone());
         window
@@ -118,6 +147,26 @@ impl TestClient {
             &queue,
         );
     }
+
+    /// Sends an event over the connection and lets the client handle it.
+    pub(super) fn emit(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
+        let arguments = arguments
+            .iter()
+            .flat_map(|argument| argument.to_ne_bytes())
+            .collect::<Vec<_>>();
+        send_event(&mut self.compositor, object, opcode.into(), &arguments).expect("event");
+        self.dispatch();
+    }
+
+    /// The arguments of the last such request that the compositor received.
+    pub(super) fn last_request(&self, object: u32, opcode: u16) -> Option<Vec<u32>> {
+        self.connection().roundtrip().expect("round trip");
+        let requests = self.requests.lock().expect("requests");
+        let request = requests
+            .iter()
+            .rfind(|request| (request.object, request.opcode) == (object, opcode))?;
+        Some(request.arguments.clone())
+    }
 }
 
 /// Answers `wl_display.get_registry` and `wl_display.sync` until the client disconnects.
@@ -125,6 +174,7 @@ fn announce_globals(
     mut socket: UnixStream,
     at_start: &[RegistryEvent],
     later: &[RegistryEvent],
+    requests: &Mutex<Vec<Request>>,
 ) -> io::Result<()> {
     const DISPLAY: u32 = 1;
     const SYNC: u32 = 0;
@@ -137,6 +187,14 @@ fn announce_globals(
         let size_and_opcode = read_word(&mut socket)?;
         let mut arguments = vec![0; (size_and_opcode >> 16) as usize - 8];
         socket.read_exact(&mut arguments)?;
+        requests.lock().expect("requests").push(Request {
+            object,
+            opcode: size_and_opcode as u16,
+            arguments: arguments
+                .chunks_exact(4)
+                .map(|word| u32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
+                .collect(),
+        });
         if object != DISPLAY {
             continue;
         }

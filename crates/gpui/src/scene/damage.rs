@@ -222,7 +222,7 @@ impl FrameDamage {
         let painted = if has_outside_content {
             Vec::new()
         } else {
-            painted_in_order(scene)
+            painted_in_order(scene, &self.painted)
         };
         if has_outside_content || self.target != Some(target) {
             self.target = (!has_outside_content).then_some(target);
@@ -260,9 +260,20 @@ impl FrameDamage {
     }
 }
 
-fn painted_in_order(scene: &Scene) -> Vec<Painted> {
+fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Vec<Painted> {
     let mut painted = Vec::with_capacity(scene.len());
     for batch in scene.batches() {
+        let mut push_sprite =
+            |key,
+             bounds: &Bounds<ScaledPixels>,
+             mask: &ContentMask<ScaledPixels>,
+             transformation: &TransformationMatrix| {
+                let region = match previous.get(painted.len()) {
+                    Some(last) if last.key == key => last.region,
+                    _ => sprite_region(bounds, mask, transformation),
+                };
+                painted.push(Painted { key, region });
+            };
         match batch {
             PrimitiveBatch::Shadows(range) => {
                 painted.extend(scene.shadows[range].iter().map(|shadow| Painted {
@@ -301,54 +312,57 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                     region: DamageRegion::painted(&underline.bounds, &underline.content_mask),
                 }))
             }
-            PrimitiveBatch::MonochromeSprites { range, .. } => painted.extend(
-                scene.monochrome_sprites[range]
-                    .iter()
-                    .map(|sprite| Painted {
-                        key: key(
-                            4,
-                            &MonochromeSprite {
-                                order: 0,
-                                ..*sprite
-                            },
-                        ),
-                        region: sprite_region(
-                            &sprite.bounds,
-                            &sprite.content_mask,
-                            &sprite.transformation,
-                        ),
-                    }),
-            ),
+            PrimitiveBatch::MonochromeSprites { range, .. } => {
+                for sprite in &scene.monochrome_sprites[range] {
+                    let key = key(
+                        4,
+                        &MonochromeSprite {
+                            order: 0,
+                            ..*sprite
+                        },
+                    );
+                    push_sprite(
+                        key,
+                        &sprite.bounds,
+                        &sprite.content_mask,
+                        &sprite.transformation,
+                    );
+                }
+            }
             PrimitiveBatch::SubpixelSprites { range, .. } => {
-                painted.extend(scene.subpixel_sprites[range].iter().map(|sprite| Painted {
-                    key: key(
+                for sprite in &scene.subpixel_sprites[range] {
+                    let key = key(
                         5,
                         &SubpixelSprite {
                             order: 0,
                             ..*sprite
                         },
-                    ),
-                    region: sprite_region(
+                    );
+                    push_sprite(
+                        key,
                         &sprite.bounds,
                         &sprite.content_mask,
                         &sprite.transformation,
-                    ),
-                }))
+                    );
+                }
             }
-            PrimitiveBatch::PolychromeSprites { range, .. } => painted.extend(
-                scene.polychrome_sprites[range]
-                    .iter()
-                    .map(|sprite| Painted {
-                        key: key(
-                            6,
-                            &PolychromeSprite {
-                                order: 0,
-                                ..*sprite
-                            },
-                        ),
-                        region: DamageRegion::painted(&sprite.bounds, &sprite.content_mask),
-                    }),
-            ),
+            PrimitiveBatch::PolychromeSprites { range, .. } => {
+                for sprite in &scene.polychrome_sprites[range] {
+                    let key = key(
+                        6,
+                        &PolychromeSprite {
+                            order: 0,
+                            ..*sprite
+                        },
+                    );
+                    push_sprite(
+                        key,
+                        &sprite.bounds,
+                        &sprite.content_mask,
+                        &TransformationMatrix::unit(),
+                    );
+                }
+            }
             // Their content can change while the scene stays the same.
             PrimitiveBatch::Customs(_)
             | PrimitiveBatch::Surfaces(_)
@@ -677,6 +691,82 @@ mod tests {
         }
         scene.finish();
         damage.advance(&scene, &AtlasChanges::default(), target, buffer_count)
+    }
+
+    #[test]
+    fn changing_a_glyph_replaces_the_previous_region_even_at_the_same_index() {
+        use crate::{AtlasTextureId, AtlasTextureKind, TileId, size};
+
+        let glyph = |index, cell, x| {
+            let bounds = quad(x, 10.).bounds;
+            MonochromeSprite {
+                order: 0,
+                animation: Default::default(),
+                tile: AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index,
+                        kind: AtlasTextureKind::Monochrome,
+                    },
+                    tile_id: TileId(cell),
+                    bounds: Bounds::new(
+                        point(DevicePixels(cell as i32 * 16), DevicePixels(0)),
+                        size(DevicePixels(16), DevicePixels(16)),
+                    ),
+                    padding: 0,
+                },
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: crate::black(),
+                transformation: TransformationMatrix::unit(),
+            }
+        };
+        let mut changed = glyph(1, 1, 40.);
+        changed.content_mask.bounds = Bounds::new(
+            point(ScaledPixels(36.), ScaledPixels(4.)),
+            size(ScaledPixels(24.), ScaledPixels(32.)),
+        );
+        changed.transformation =
+            TransformationMatrix::unit().translate(point(ScaledPixels(2.), ScaledPixels(0.)));
+        let frame = |sprite: MonochromeSprite| {
+            let mut scene = Scene::default();
+            for entry in [glyph(0, 0, 2.), sprite, glyph(1, 2, 70.)] {
+                scene.insert_primitive(entry);
+            }
+            scene.finish();
+            scene
+        };
+        let original = frame(glyph(1, 1, 20.));
+        let shifted = frame(changed);
+        let mut history = FrameDamage::default();
+        let mut writes = AtlasChanges::default();
+        history.advance(&original, &writes, TARGET, 1);
+        assert!(
+            history
+                .advance(&original, &writes, TARGET, 1)
+                .bounds
+                .is_empty()
+        );
+        assert_eq!(
+            history.advance(&shifted, &writes, TARGET, 1).bounds,
+            region(19, 3, 61, 37)
+        );
+        assert!(
+            history
+                .advance(&shifted, &writes, TARGET, 1)
+                .bounds
+                .is_empty()
+        );
+        writes.add(changed.tile.texture_id, changed.tile.bounds);
+        assert_eq!(
+            history.advance(&shifted, &writes, TARGET, 1).bounds,
+            region(35, 3, 61, 37)
+        );
+        assert_eq!(
+            history
+                .advance(&original, &AtlasChanges::default(), TARGET, 1)
+                .bounds,
+            region(19, 3, 61, 37)
+        );
     }
 
     #[test]

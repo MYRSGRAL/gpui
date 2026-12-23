@@ -70,7 +70,8 @@ impl Default for CharWidthCache {
 struct RunFonts {
     /// One wrapper for each font other than the wrapper's own.
     wrappers: SmallVec<[LineWrapperHandle; 1]>,
-    /// The end of each run and the index of its wrapper, or `None` for the wrapper's own font.
+    /// Конец каждого участка формирования глифов и индекс его обёртки.
+    /// `None` означает основной шрифт.
     runs: SmallVec<[(usize, Option<usize>); 1]>,
 }
 
@@ -808,9 +809,19 @@ impl LineWrapper {
     fn run_fonts(&self, runs: &[TextRun]) -> RunFonts {
         let mut fonts = RunFonts::default();
         let mut end = 0;
-        for run in runs {
+        let mut previous = None;
+        for run in runs.iter().filter(|run| run.len > 0) {
             end += run.len;
             let font_id = self.text_system.resolve_font(&run.font);
+            if let Some((previous_run, previous_font_id)) = previous
+                && font_id == previous_font_id
+                && run.same_shaping_style(previous_run)
+                && let Some((previous_end, _)) = fonts.runs.last_mut()
+            {
+                *previous_end = end;
+                continue;
+            }
+            previous = Some((run, font_id));
             let wrapper_ix = (font_id != self.font_id).then(|| {
                 let known = fonts
                     .wrappers

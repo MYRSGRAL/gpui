@@ -1,4 +1,9 @@
-use std::{os::windows::ffi::OsStrExt as _, path::Path, sync::LazyLock};
+use std::{
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt as _, OsStringExt as _},
+    path::Path,
+    sync::LazyLock,
+};
 
 use anyhow::Result;
 use itertools::Itertools;
@@ -278,7 +283,7 @@ fn order_images(
 
 pub(crate) fn with_file_names<F>(hdrop: HDROP, mut f: F)
 where
-    F: FnMut(String),
+    F: FnMut(OsString),
 {
     let file_count = unsafe { DragQueryFileW(hdrop, DRAGDROP_GET_FILES_COUNT, None) };
     for file_index in 0..file_count {
@@ -289,10 +294,7 @@ where
             log::error!("unable to read file name of dragged file");
             continue;
         }
-        match String::from_utf16(&buffer[0..filename_length]) {
-            Ok(file_name) => f(file_name),
-            Err(e) => log::error!("dragged file name is not UTF-16: {}", e),
-        }
+        f(OsString::from_wide(&buffer[..ret as usize]));
     }
 }
 

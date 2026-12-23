@@ -8,7 +8,12 @@ use std::{
     sync::Arc,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
+use std::{
+    ffi::OsString,
+    fs::File,
+    os::fd::AsFd,
+    time::{Duration, Instant},
+};
 #[cfg(feature = "wayland")]
 use std::{io::Read as _, os::fd::AsRawFd};
 
@@ -42,7 +47,7 @@ use gpui::{
     Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{BackgroundExecutor, Pixels, Point, px};
+use gpui::{BackgroundExecutor, MouseButton, Pixels, Point, WindowId, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -50,9 +55,9 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 // Values match the defaults on GTK.
 // Taken from https://github.com/GNOME/gtk/blob/main/gtk/gtksettings.c#L320
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
-pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
+const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1279,6 +1284,50 @@ pub(super) fn reveal_path_internal(
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+#[derive(Default)]
+pub(super) struct ClickState {
+    last_press: Option<MousePress>,
+    pub(super) current_count: usize,
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+struct MousePress {
+    window: WindowId,
+    button: MouseButton,
+    position: Point<Pixels>,
+    time: Instant,
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+impl ClickState {
+    pub(super) fn press(
+        &mut self,
+        window: WindowId,
+        button: MouseButton,
+        position: Point<Pixels>,
+        time: Instant,
+    ) -> usize {
+        if self.last_press.as_ref().is_some_and(|last| {
+            last.window == window
+                && last.button == button
+                && time.duration_since(last.time) < DOUBLE_CLICK_INTERVAL
+                && is_within_click_distance(last.position, position)
+        }) {
+            self.current_count += 1;
+        } else {
+            self.current_count = 1;
+        }
+        self.last_press = Some(MousePress {
+            window,
+            button,
+            position,
+            time,
+        });
+        self.current_count
+    }
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
     let diff = a - b;
     diff.x.abs() <= DOUBLE_CLICK_DISTANCE && diff.y.abs() <= DOUBLE_CLICK_DISTANCE
@@ -1683,7 +1732,7 @@ pub(super) fn keystroke_from_xkb(
         // we only include the shift for upper-case letters by convention,
         // so don't include for numbers and symbols, but do include for
         // tab/enter, etc.
-        if key.chars().count() == 1 && key.to_lowercase() == key.to_uppercase() {
+        if crate::linux::shift_is_part_of_key(&key) {
             modifiers.shift = false;
         }
     }
@@ -2094,6 +2143,36 @@ mod tests {
             state.feed(Keysym::c);
             assert_eq!(state.utf8().as_deref(), Some(expected), "{vars:?}");
         }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn changing_windows_starts_a_new_click_sequence() {
+        let mut clicks = ClickState::default();
+        let a = WindowId::from(1);
+        let b = WindowId::from(2);
+        let position = Point::new(px(20.), px(40.));
+        let now = Instant::now();
+
+        let counts =
+            [a, b, b, a, a, a].map(|window| clicks.press(window, MouseButton::Left, position, now));
+        assert_eq!(counts, [1, 1, 2, 1, 2, 3]);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn consecutive_clicks_require_the_same_button_nearby_and_in_time() {
+        let mut clicks = ClickState::default();
+        let window = WindowId::from(1);
+        let here = Point::new(px(20.), px(40.));
+        let there = Point::new(px(60.), px(40.));
+        let now = Instant::now();
+
+        assert_eq!(clicks.press(window, MouseButton::Left, here, now), 1);
+        assert_eq!(clicks.press(window, MouseButton::Right, here, now), 1);
+        assert_eq!(clicks.press(window, MouseButton::Right, there, now), 1);
+        let later = now + DOUBLE_CLICK_INTERVAL;
+        assert_eq!(clicks.press(window, MouseButton::Right, there, later), 1);
     }
 
     #[test]

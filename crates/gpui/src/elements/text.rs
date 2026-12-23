@@ -1620,15 +1620,29 @@ impl Element for InteractiveText {
             |interactive_state, window| {
                 let interactive_state = interactive_state.get_or_insert_default();
                 if let Some(click_listener) = self.click_listener.take() {
-                    let mouse_position = window.mouse_position();
-                    if let Some(ix) = text_layout.source_index_for_position(mouse_position)
-                        && self
-                            .clickable_ranges
-                            .iter()
-                            .any(|range| range.contains(&ix))
-                    {
+                    let clickable_ranges: Rc<[Range<usize>]> =
+                        mem::take(&mut self.clickable_ranges).into();
+                    let is_over_link = {
+                        let text_layout = text_layout.clone();
+                        let clickable_ranges = clickable_ranges.clone();
+                        move |window: &Window| {
+                            text_layout
+                                .source_index_for_position(window.mouse_position())
+                                .is_some_and(|ix| {
+                                    clickable_ranges.iter().any(|range| range.contains(&ix))
+                                })
+                        }
+                    };
+                    let painted_over_link = is_over_link(window);
+                    if painted_over_link {
                         window.set_cursor_style(crate::CursorStyle::PointingHand, hitbox)
                     }
+                    // `hovered_index` misses text that moved under a still pointer.
+                    window.on_hover_input(move |window, cx| {
+                        if is_over_link(window) != painted_over_link {
+                            cx.notify(current_view);
+                        }
+                    });
 
                     window.on_mouse_event({
                         let hitbox = hitbox.clone();
@@ -1654,7 +1668,6 @@ impl Element for InteractiveText {
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
                         let mouse_down = interactive_state.mouse_down.clone();
-                        let clickable_ranges = mem::take(&mut self.clickable_ranges);
                         let mut captured_mouse_down = None;
                         move |event: &MouseUpEvent, phase, window, cx| {
                             if event.button != MouseButton::Left {
@@ -3208,6 +3221,67 @@ mod tests {
         assert_eq!(*links.hovers.borrow(), [Some(3)]);
         cx.simulate_mouse_move(next, None, Default::default());
         assert_eq!(*links.hovers.borrow(), [Some(3), None]);
+    }
+
+    #[crate::test]
+    fn interactive_text_link_cursor_follows_the_pointer_after_scrolling(cx: &mut TestAppContext) {
+        use crate::{
+            AppContext as _, CursorStyle, InteractiveElement as _, ScrollDelta, ScrollEvent,
+            StatefulInteractiveElement as _,
+        };
+
+        struct Page(crate::Entity<LinkView>);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div()
+                    .id("page")
+                    .size(px(300.))
+                    .overflow_y_scroll()
+                    .child(div().h(px(100.)))
+                    .child(self.0.clone())
+                    .child(div().h(px(500.)))
+            }
+        }
+
+        let links = cx.new(|_| LinkView {
+            source: "first and second",
+            ranges: vec![0..5, 10..16],
+            ..Default::default()
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let scroll_by = |y, position, cx: &mut crate::VisualTestContext| {
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                ..Default::default()
+            })
+        };
+        let cursor = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.rendered_frame.cursor_style(window))
+        };
+        let link = |cx: &mut crate::VisualTestContext| links.read_with(cx, |links, _| links.at(1));
+
+        // The link moves under the still pointer.
+        let position = link(cx) - point(px(0.), px(100.));
+        cx.simulate_mouse_move(position, None, Default::default());
+        assert_eq!(cursor(cx), None);
+        scroll_by(-100., position, cx);
+        assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
+
+        // The rest of the line belongs to the text, but not to the link.
+        let after_text = point(px(290.), position.y);
+        cx.simulate_mouse_move(after_text, None, Default::default());
+        assert_eq!(cursor(cx), None);
+
+        // The link moves away from the still pointer, which then follows it.
+        cx.simulate_mouse_move(position, None, Default::default());
+        assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
+        scroll_by(100., position, cx);
+        assert_eq!(cursor(cx), None);
+        let position = link(cx);
+        cx.simulate_mouse_move(position, None, Default::default());
+        assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
     }
 
     #[crate::test]

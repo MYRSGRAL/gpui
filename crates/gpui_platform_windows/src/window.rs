@@ -9,7 +9,6 @@ use std::{
     num::{NonZeroIsize, NonZeroU32},
     path::PathBuf,
     rc::{Rc, Weak},
-    str::FromStr,
     sync::{
         Arc, Once,
         atomic::{AtomicBool, Ordering},
@@ -1777,29 +1776,27 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 && let Some(mut idata) = idata_obj.GetData(&config as _).log_err()
                 && !idata.u.hGlobal.is_invalid()
             {
-                self.1.set(DROPEFFECT_COPY);
                 let hdrop = HDROP(idata.u.hGlobal.0);
                 let mut paths = SmallVec::<[PathBuf; 2]>::new();
-                with_file_names(hdrop, |file_name| {
-                    if let Some(path) = PathBuf::from_str(&file_name).log_err() {
-                        paths.push(path);
-                    }
-                });
+                with_file_names(hdrop, |name| paths.push(PathBuf::from(name)));
                 ReleaseStgMedium(&mut idata);
-                let mut cursor_position = cursor_position;
-                ScreenToClient(self.0.hwnd, &mut cursor_position)
-                    .ok()
-                    .log_err();
-                let scale_factor = self.0.state.scale_factor.get();
-                let input = PlatformInput::FileDrop(FileDropEvent::Entered {
-                    position: logical_point(
-                        cursor_position.x as f32,
-                        cursor_position.y as f32,
-                        scale_factor,
-                    ),
-                    paths: ExternalPaths(paths),
-                });
-                self.handle_drag_drop(input);
+                if !paths.is_empty() {
+                    self.1.set(DROPEFFECT_COPY);
+                    let mut cursor_position = cursor_position;
+                    ScreenToClient(self.0.hwnd, &mut cursor_position)
+                        .ok()
+                        .log_err();
+                    let scale_factor = self.0.state.scale_factor.get();
+                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                        position: logical_point(
+                            cursor_position.x as f32,
+                            cursor_position.y as f32,
+                            scale_factor,
+                        ),
+                        paths: ExternalPaths(paths),
+                    });
+                    self.handle_drag_drop(input);
+                }
             }
             *pdweffect = self.1.get();
             self.0
@@ -3181,6 +3178,46 @@ pub(crate) mod tests {
                     request_frames(&vsync, &worker) && is_invalidated(hwnd),
                     "a deferred draw was not retried"
                 );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_sent_message_does_not_delay_an_overdue_frame() -> anyhow::Result<()> {
+        use crate::wrapper::SafeHwnd;
+        use gpui::WindowBounds;
+        use std::{rc::Rc, time::Duration};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            Graphics::Gdi::InvalidateRect,
+            UI::WindowsAndMessaging::{PostMessageW, SendNotifyMessageW, WM_NULL},
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let (_handle, hwnd, _) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                // Keep a posted message ahead of the paint in the ordinary queue.
+                // SAFETY: The test owns this window. WM_NULL carries no data.
+                unsafe {
+                    InvalidateRect(Some(hwnd), None, false).ok()?;
+                    PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0))?;
+                }
+                // Queue a sent message without pumping the UI thread. SendNotifyMessageW
+                // returns without waiting for the receiving thread to dispatch it.
+                let target = SafeHwnd::from(hwnd);
+                let sent = cx.background_executor().spawn(async move {
+                    // SAFETY: The test keeps the window alive until dispatch completes.
+                    unsafe { SendNotifyMessageW(target.as_raw(), WM_NULL, WPARAM(0), LPARAM(0)) }
+                });
+                futures::executor::block_on(sent)?;
+                platform.dispatch_next_message_for_test(Duration::ZERO);
+                anyhow::ensure!(!is_invalidated(hwnd), "the overdue paint is still pending");
                 Ok(())
             },
         )?
@@ -5613,6 +5650,20 @@ pub(crate) mod tests {
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
         assert!(drop_files_global(&FileDragPaths::default()).is_err());
+    }
+
+    #[test]
+    fn drop_files_preserve_unpaired_surrogates() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+        // Windows file names can contain UTF-16 units that are not valid Unicode.
+        let mut path = PathBuf::from(r"C:\Temp");
+        path.push(OsString::from_wide(&[b'a' as u16, 0xd800, b'b' as u16]));
+        let paths = FileDragPaths::new([(path.clone(), false)]);
+        let global = drop_files_global(&paths).unwrap();
+        let mut names = Vec::new();
+        crate::clipboard::with_file_names(HDROP(global.0), |name| names.push(PathBuf::from(name)));
+        assert_eq!(names, [path]);
     }
 
     #[test]

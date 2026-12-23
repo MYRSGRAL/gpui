@@ -1209,44 +1209,48 @@ impl AppleTextSystemState {
         if text.as_bytes().contains(&b'\t')
             && let Some(first_run) = font_runs.first()
         {
-            let paragraph_style = self
-                .tab_paragraph_styles
-                .entry((first_run.font_id, font_size))
-                .or_insert_with(|| {
-                    let mut space = CFMutableAttributedString::new();
-                    space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
-                    let font = &self.fonts[first_run.font_id.0].font;
-                    unsafe {
-                        space.set_attribute(
-                            CFRange::init(0, 1),
-                            kCTFontAttributeName,
-                            &font.native_font().clone_with_font_size(font_size.into()),
-                        );
-                    }
-                    let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
-                    let interval = 4.0 * space.get_typographic_bounds().width;
-                    let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
-                    let tab_stops = tab_stops.as_concrete_TypeRef();
-                    let settings = [
-                        CTParagraphStyleSetting {
-                            spec: CTParagraphStyleSpecifier::TabStops,
-                            valueSize: std::mem::size_of_val(&tab_stops),
-                            value: NonNull::from(&tab_stops).cast(),
-                        },
-                        CTParagraphStyleSetting {
-                            spec: CTParagraphStyleSpecifier::DefaultTabInterval,
-                            valueSize: std::mem::size_of_val(&interval),
-                            value: NonNull::from(&interval).cast(),
-                        },
-                    ];
-                    let paragraph_style =
-                        unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) };
-                    TabParagraphStyle(unsafe {
-                        CFType::wrap_under_get_rule(
-                            (&*paragraph_style as *const CTParagraphStyle).cast(),
-                        )
-                    })
-                });
+            let key = (first_run.font_id, font_size);
+            // Font sizes can animate, as for `sized_fonts`.
+            if self.tab_paragraph_styles.len() >= MAX_SIZED_FONTS
+                && !self.tab_paragraph_styles.contains_key(&key)
+            {
+                self.tab_paragraph_styles.clear();
+            }
+            let paragraph_style = self.tab_paragraph_styles.entry(key).or_insert_with(|| {
+                let mut space = CFMutableAttributedString::new();
+                space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
+                let font = &self.fonts[first_run.font_id.0].font;
+                unsafe {
+                    space.set_attribute(
+                        CFRange::init(0, 1),
+                        kCTFontAttributeName,
+                        &font.native_font().clone_with_font_size(font_size.into()),
+                    );
+                }
+                let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
+                let interval = 4.0 * space.get_typographic_bounds().width;
+                let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
+                let tab_stops = tab_stops.as_concrete_TypeRef();
+                let settings = [
+                    CTParagraphStyleSetting {
+                        spec: CTParagraphStyleSpecifier::TabStops,
+                        valueSize: std::mem::size_of_val(&tab_stops),
+                        value: NonNull::from(&tab_stops).cast(),
+                    },
+                    CTParagraphStyleSetting {
+                        spec: CTParagraphStyleSpecifier::DefaultTabInterval,
+                        valueSize: std::mem::size_of_val(&interval),
+                        value: NonNull::from(&interval).cast(),
+                    },
+                ];
+                let paragraph_style =
+                    unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) };
+                TabParagraphStyle(unsafe {
+                    CFType::wrap_under_get_rule(
+                        (&*paragraph_style as *const CTParagraphStyle).cast(),
+                    )
+                })
+            });
             unsafe {
                 string.set_attribute(
                     CFRange::init(0, string.char_len()),
@@ -1685,6 +1689,20 @@ mod tests {
             );
             assert_eq!(f32::from(layout.width), width, "{size} px after a BOM run");
         }
+    }
+
+    #[test]
+    fn tab_paragraph_styles_stay_bounded_while_the_font_size_animates() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        for step in 0..MAX_SIZED_FONTS + 10 {
+            fonts.layout_line(
+                "a\tc",
+                px(10. + step as f32 * 0.1),
+                &[FontRun { font_id, len: 3 }],
+            );
+        }
+        assert!(fonts.state.read().tab_paragraph_styles.len() <= MAX_SIZED_FONTS);
     }
 
     #[test]

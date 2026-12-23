@@ -2,8 +2,7 @@ use crate::{App, AppContext, GpuiBorrow, VisualContext, Window, seal::Sealed};
 use anyhow::{Context as _, Result};
 use derive_more::{Deref, DerefMut};
 #[cfg(any(test, gpui_leak_detection))]
-use gpui_util::collections::FxHashMap;
-use gpui_util::collections::FxHashSet;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use slotmap::{KeyData, SecondaryMap, SlotMap};
 use std::{
@@ -22,7 +21,10 @@ use std::{
     thread::panicking,
 };
 
-use super::Context;
+use super::{
+    Context,
+    accessed_entities::{AccessRecording, AccessScope, TrackedEntities, TrackedEntityChanges},
+};
 use crate::{scene::BufferRetention, util::atomic_incr_if_not_zero};
 
 slotmap::new_key_type! {
@@ -64,25 +66,38 @@ pub(crate) struct EntityMap {
 }
 
 /// The entities accessed during the current draw. An access is recorded only
-/// in the innermost open scope, or in `frame` outside any scope, and a scope's
-/// accesses are added to the one around it when it ends. Each scope therefore
-/// collects exactly what was accessed inside it, without copying what the
-/// draw accessed before it began, and `frame` ends up with every access.
+/// in the innermost open scope, or in `frame` outside any scope, and a scope
+/// becomes a recording of the one around it when it ends. Each scope therefore
+/// collects exactly what was accessed inside it, and `frame` ends up with
+/// every access.
 struct AccessedEntities {
     /// Every entity accessed during the draw: the window subscribes to
     /// exactly this set when the draw ends. Accesses outside any scope land
-    /// here directly, and a scope's accesses reach it when the outermost open
-    /// scope ends. It is the innermost set only while no scope is open, and
+    /// here directly. It is the innermost set only while no scope is open, and
     /// unlike a scope it is never ended.
-    frame: FxHashSet<EntityId>,
+    frame: AccessScope,
     frame_retention: BufferRetention,
     /// The scopes currently recording, innermost last.
-    scopes: Vec<FxHashSet<EntityId>>,
+    scopes: Vec<AccessScope>,
+    /// Empty scopes whose allocations are reused.
+    spare_scopes: Vec<AccessScope>,
+    /// Empty recordings whose allocations are reused.
+    spare_recordings: Vec<AccessRecording>,
+    /// How many recordings the draw has made.
+    new_recordings: usize,
 }
 
+/// Clearing a set takes time proportional to its capacity, so larger ones aren't reused.
+const MAX_SPARE_SCOPE_CAPACITY: usize = 64;
+
 impl AccessedEntities {
-    fn innermost(&mut self) -> &mut FxHashSet<EntityId> {
+    fn innermost(&mut self) -> &mut AccessScope {
         self.scopes.last_mut().unwrap_or(&mut self.frame)
+    }
+
+    fn new_recording(&mut self) -> AccessRecording {
+        self.new_recordings += 1;
+        self.spare_recordings.pop().unwrap_or_default()
     }
 }
 
@@ -103,9 +118,12 @@ impl EntityMap {
         Self {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::new(AccessedEntities {
-                frame: FxHashSet::default(),
+                frame: AccessScope::default(),
                 frame_retention: BufferRetention::default(),
                 scopes: Vec::new(),
+                spare_scopes: Vec::new(),
+                spare_recordings: Vec::new(),
+                new_recordings: 0,
             }),
             dropped_ids_peak: 0,
             dropped_ids_retention: BufferRetention::default(),
@@ -161,6 +179,7 @@ impl EntityMap {
         self.accessed_entities
             .get_mut()
             .innermost()
+            .entities
             .insert(slot.entity_id);
 
         let handle = slot.0;
@@ -198,6 +217,7 @@ impl EntityMap {
         self.accessed_entities
             .get_mut()
             .innermost()
+            .entities
             .insert(pointer.entity_id);
         let entity = self
             .entities
@@ -220,31 +240,29 @@ impl EntityMap {
         );
     }
 
-    /// Records entities accessed by a reused draw. Entities released since it
-    /// recorded them are skipped, because the window would otherwise subscribe
-    /// to them again after `App` has cleaned up their subscriptions, and
-    /// nothing would clean those up.
-    pub(super) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
-        let ref_counts = self.ref_counts.read();
-        self.accessed_entities.get_mut().innermost().extend(
-            entities
-                .into_iter()
-                .filter(|entity_id| ref_counts.counts.contains_key(*entity_id)),
-        );
+    /// Records the entities accessed by a reused draw.
+    pub(super) fn replay_accessed(&mut self, recording: &AccessRecording) {
+        self.accessed_entities
+            .get_mut()
+            .innermost()
+            .recordings
+            .push(recording.clone());
     }
 
     /// Clears the accessed entities and ends any scope left open.
     pub(super) fn clear_accessed(&mut self) {
         let accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.scopes.clear();
-        let frame_used = accessed_entities.frame.len();
-        accessed_entities.frame.clear();
+        let frame_used = accessed_entities.frame.entities.len();
+        accessed_entities.frame.entities.clear();
+        accessed_entities.frame.recordings.clear();
+        accessed_entities.new_recordings = 0;
         if let Some(target) = accessed_entities.frame_retention.shrink_target(
             frame_used,
-            accessed_entities.frame.capacity(),
+            accessed_entities.frame.entities.capacity(),
             size_of::<EntityId>(),
         ) {
-            accessed_entities.frame.shrink_to(target);
+            accessed_entities.frame.entities.shrink_to(target);
         }
 
         // Effects can drain the queue many times between draws. Sample the largest
@@ -260,37 +278,73 @@ impl EntityMap {
     }
 
     pub(super) fn push_access_scope(&mut self) {
-        self.accessed_entities
-            .get_mut()
-            .scopes
-            .push(FxHashSet::default());
-    }
-
-    /// Ends the innermost scope, adds its accessed entities to the scope
-    /// around it, and returns them.
-    pub(super) fn pop_access_scope(&mut self) -> FxHashSet<EntityId> {
         let accessed_entities = self.accessed_entities.get_mut();
-        let Some(scope) = accessed_entities.scopes.pop() else {
-            debug_assert!(false, "popped an access scope that wasn't pushed");
-            return FxHashSet::default();
-        };
-        accessed_entities.innermost().extend(scope.iter().copied());
-        scope
+        let scope = accessed_entities.spare_scopes.pop().unwrap_or_default();
+        accessed_entities.scopes.push(scope);
     }
 
-    /// Takes every entity accessed during the draw, to be handed back with
-    /// [`Self::restore_accessed`].
-    pub(super) fn take_accessed(&mut self) -> FxHashSet<EntityId> {
+    /// Ends the innermost scope, adds its recording to the scope around it,
+    /// and returns the recording.
+    pub(super) fn pop_access_scope(&mut self) -> AccessRecording {
+        let recording = self.accessed_entities.get_mut().new_recording();
+        self.pop_access_scope_into(&recording);
+        self.replay_accessed(&recording);
+        recording
+    }
+
+    /// Ends the innermost scope and adds its accesses to `recording`, which
+    /// must have been made by the current draw.
+    pub(super) fn pop_access_scope_into(&mut self, recording: &AccessRecording) {
+        let accessed_entities = self.accessed_entities.get_mut();
+        let Some(mut scope) = accessed_entities.scopes.pop() else {
+            debug_assert!(false, "popped an access scope that wasn't pushed");
+            return;
+        };
+        recording.append(&mut scope);
+        if scope.entities.capacity() <= MAX_SPARE_SCOPE_CAPACITY {
+            scope.entities.clear();
+            accessed_entities.spare_scopes.push(scope);
+        }
+    }
+
+    /// Makes `tracked` hold every entity accessed during the draw. Entities
+    /// released since a reused draw recorded them are skipped, because the
+    /// window would otherwise subscribe to them again after `App` has cleaned
+    /// up their subscriptions, and nothing would clean those up.
+    pub(super) fn track_accessed(&mut self, tracked: &mut TrackedEntities) -> TrackedEntityChanges {
         let accessed_entities = self.accessed_entities.get_mut();
         debug_assert!(
             accessed_entities.scopes.is_empty(),
             "access scope left open"
         );
-        mem::take(&mut accessed_entities.frame)
+        let frame = accessed_entities.new_recording();
+        frame.append(&mut accessed_entities.frame);
+        let ref_counts = self.ref_counts.read();
+        let changes = tracked.replace_frame(
+            frame,
+            &|entity_id| ref_counts.counts.contains_key(entity_id),
+            &mut accessed_entities.spare_recordings,
+        );
+        // The next frame is likely to make about as many recordings as this one.
+        accessed_entities
+            .spare_recordings
+            .truncate(accessed_entities.new_recordings);
+        changes
     }
 
-    pub(super) fn restore_accessed(&mut self, entities: FxHashSet<EntityId>) {
-        self.accessed_entities.get_mut().frame = entities;
+    pub(super) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+        self.accessed_entities
+            .get_mut()
+            .innermost()
+            .entities
+            .extend(entities);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_accessed(&self) -> bool {
+        let accessed_entities = self.accessed_entities.borrow();
+        let frame = &accessed_entities.frame;
+        !frame.entities.is_empty() || !frame.recordings.is_empty()
     }
 
     pub(super) fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
@@ -310,9 +364,9 @@ impl EntityMap {
                     0,
                     "dropped an entity that was referenced"
                 );
-                accessed_entities.frame.remove(&entity_id);
+                accessed_entities.frame.entities.remove(&entity_id);
                 for scope in &mut accessed_entities.scopes {
-                    scope.remove(&entity_id);
+                    scope.entities.remove(&entity_id);
                 }
                 // If the EntityId was allocated with `Context::reserve`,
                 // the entity may not have been inserted.
@@ -326,6 +380,7 @@ impl EntityMap {
         self.accessed_entities
             .borrow_mut()
             .innermost()
+            .entities
             .insert(entity_id);
         self.entities.get(entity_id)?.as_deref()
     }
@@ -1318,8 +1373,7 @@ impl fmt::Debug for BacktraceFormatter {
 
 #[cfg(test)]
 mod test {
-    use super::EntityMap;
-    use gpui_util::collections::FxHashSet;
+    use super::{EntityMap, TrackedEntities};
 
     struct TestEntity {
         pub i: i32,
@@ -1328,11 +1382,12 @@ mod test {
     #[test]
     fn test_accessed_entity_scopes() {
         let mut entity_map = EntityMap::new();
-        let slot = entity_map.reserve::<TestEntity>();
-        let first = entity_map.insert(slot, TestEntity { i: 1 });
-        let slot = entity_map.reserve::<TestEntity>();
-        let second = entity_map.insert(slot, TestEntity { i: 2 });
+        let first = entity_map.insert(entity_map.reserve(), TestEntity { i: 1 });
+        let second = entity_map.insert(entity_map.reserve(), TestEntity { i: 2 });
+        let third = entity_map.insert(entity_map.reserve(), TestEntity { i: 3 });
+        let ids = [&first, &second, &third].map(|entity| entity.entity_id());
         entity_map.clear_accessed();
+        let mut tracked = TrackedEntities::default();
 
         entity_map.read(&first);
         entity_map.push_access_scope();
@@ -1341,18 +1396,35 @@ mod test {
         entity_map.read(&second);
         let inner = entity_map.pop_access_scope();
         let outer = entity_map.pop_access_scope();
+        entity_map.push_access_scope();
+        entity_map.read(&third);
+        entity_map.pop_access_scope_into(&inner);
+        let mut changes = entity_map.track_accessed(&mut tracked);
+        changes.added.sort();
+        assert_eq!(changes.added, ids);
+        assert!(changes.removed.is_empty());
 
-        assert_eq!(inner, FxHashSet::from_iter([second.entity_id()]));
-        let both = FxHashSet::from_iter([first.entity_id(), second.entity_id()]);
-        assert_eq!(outer, both);
-        assert_eq!(entity_map.take_accessed(), both);
+        // The inner recording is reused without the outer one that read the first entity.
+        entity_map.clear_accessed();
+        entity_map.replay_accessed(&inner);
+        let changes = entity_map.track_accessed(&mut tracked);
+        assert!(changes.added.is_empty());
+        assert_eq!(changes.removed, ids[..1]);
+
+        entity_map.clear_accessed();
+        let changes = entity_map.track_accessed(&mut tracked);
+        assert_eq!(changes.removed.len(), 2);
+        assert_eq!(tracked.iter().count(), 0);
 
         drop(second);
         entity_map.take_dropped();
-        entity_map.extend_accessed(both);
+        entity_map.clear_accessed();
+        entity_map.replay_accessed(&outer);
+        let mut changes = entity_map.track_accessed(&mut tracked);
+        changes.added.sort();
         assert_eq!(
-            entity_map.take_accessed(),
-            FxHashSet::from_iter([first.entity_id()]),
+            changes.added,
+            [ids[0], ids[2]],
             "a released entity shouldn't be recorded again"
         );
     }
@@ -1363,8 +1435,18 @@ mod test {
         let slot = entity_map.reserve::<TestEntity>();
         let entity = entity_map.insert(slot, TestEntity { i: 42 });
 
-        entity_map.accessed_entities.get_mut().frame.reserve(4_096);
-        let peak_capacity = entity_map.accessed_entities.get_mut().frame.capacity();
+        entity_map
+            .accessed_entities
+            .get_mut()
+            .frame
+            .entities
+            .reserve(4_096);
+        let peak_capacity = entity_map
+            .accessed_entities
+            .get_mut()
+            .frame
+            .entities
+            .capacity();
         assert!(
             peak_capacity * size_of::<super::EntityId>() > 16 * 1024,
             "expected frame bytes > 16 KiB, got {}",
@@ -1375,12 +1457,22 @@ mod test {
             entity_map.clear_accessed();
         }
         assert_eq!(
-            entity_map.accessed_entities.get_mut().frame.capacity(),
+            entity_map
+                .accessed_entities
+                .get_mut()
+                .frame
+                .entities
+                .capacity(),
             peak_capacity
         );
 
         entity_map.clear_accessed();
-        let shrunk_capacity = entity_map.accessed_entities.get_mut().frame.capacity();
+        let shrunk_capacity = entity_map
+            .accessed_entities
+            .get_mut()
+            .frame
+            .entities
+            .capacity();
         assert!(
             shrunk_capacity < peak_capacity / 4,
             "expected capacity < {}, got {shrunk_capacity}",
@@ -1388,10 +1480,8 @@ mod test {
         );
 
         entity_map.read(&entity);
-        assert_eq!(
-            entity_map.take_accessed(),
-            FxHashSet::from_iter([entity.entity_id()])
-        );
+        let changes = entity_map.track_accessed(&mut TrackedEntities::default());
+        assert_eq!(changes.added, [entity.entity_id()]);
     }
 
     #[test]

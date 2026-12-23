@@ -705,7 +705,7 @@ struct MacWindowState {
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
-    keystroke_for_do_command: Option<Keystroke>,
+    key_down_for_do_command: Option<KeyDownEvent>,
     do_command_handled: Option<bool>,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
@@ -1238,7 +1238,7 @@ impl MacWindow {
                         .as_ref()
                         .is_none_or(|titlebar| titlebar.appears_transparent),
                     previous_modifiers_changed_event: None,
-                    keystroke_for_do_command: None,
+                    key_down_for_do_command: None,
                     do_command_handled: None,
                     external_files_dragged: false,
                     first_mouse: false,
@@ -3146,6 +3146,16 @@ fn should_send_key_to_ime_first(
     }
 }
 
+/// The text a held key repeats in a field that turned press-and-hold off.
+fn held_key_text(event: &KeyDownEvent) -> Option<&str> {
+    // Enter, Tab and Space carry a character even as part of a shortcut.
+    let modifiers = event.keystroke.modifiers;
+    if !event.is_held || modifiers.control || modifiers.platform {
+        return None;
+    }
+    event.keystroke.key_char.as_deref()
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3202,7 +3212,7 @@ extern "C" fn handle_key_event(
                 // If the IME calls doCommandBySelector:, that callback does the key dispatch.
                 {
                     let mut lock = window_state.as_ref().lock();
-                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
+                    lock.key_down_for_do_command = Some(key_down_event.clone());
                     lock.do_command_handled.take();
                     drop(lock);
                 }
@@ -3215,7 +3225,7 @@ extern "C" fn handle_key_event(
                         msg_send![input_context, handleEvent: native_event]
                     }
                 };
-                window_state.as_ref().lock().keystroke_for_do_command.take();
+                window_state.as_ref().lock().key_down_for_do_command.take();
                 if let Some(handled) = window_state.as_ref().lock().do_command_handled.take() {
                     return handled.to_objc();
                 } else if handled == Bool::YES {
@@ -3231,9 +3241,7 @@ extern "C" fn handle_key_event(
                 return Bool::YES;
             }
 
-            if key_down_event.is_held
-                && let Some(key_char) = key_down_event.keystroke.key_char.as_ref()
-            {
+            if let Some(key_char) = held_key_text(&key_down_event) {
                 let handled = with_input_handler(this, |input_handler| {
                     if !input_handler.apple_press_and_hold_enabled() {
                         input_handler.replace_text_in_range(None, key_char);
@@ -3294,6 +3302,21 @@ fn normalize_control_click(event: &mut PlatformInput, left_mouse_down_control: &
         }
         _ => {}
     }
+}
+
+/// A swipe is one native event, so it needs a release to go with the press made from it.
+fn swipe_release(native_event_type: NSEventType, event: &PlatformInput) -> Option<PlatformInput> {
+    let PlatformInput::MouseDown(press) = event else {
+        return None;
+    };
+    (native_event_type == NSEventType::Swipe).then(|| {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: press.button,
+            position: press.position,
+            modifiers: press.modifiers,
+            click_count: press.click_count,
+        })
+    })
 }
 
 extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
@@ -3446,7 +3469,11 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
 
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
+            let release = swipe_release(native_event_type, &event);
             callback(event);
+            if let Some(release) = release {
+                callback(release);
+            }
             window_state.lock().event_callback = Some(callback);
         }
     }
@@ -4130,16 +4157,12 @@ extern "C" fn attributed_substring_for_proposed_range(
 extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
     let state = unsafe { get_window_state(this) };
     let mut lock = state.as_ref().lock();
-    let keystroke = lock.keystroke_for_do_command.take();
+    let key_down = lock.key_down_for_do_command.take();
     let mut event_callback = lock.event_callback.take();
     drop(lock);
 
-    if let Some((keystroke, callback)) = keystroke.zip(event_callback.as_mut()) {
-        let handled = (callback)(PlatformInput::KeyDown(KeyDownEvent {
-            keystroke,
-            is_held: false,
-            prefer_character_input: false,
-        }));
+    if let Some((key_down, callback)) = key_down.zip(event_callback.as_mut()) {
+        let handled = (callback)(PlatformInput::KeyDown(key_down));
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);
     }
 
@@ -4645,6 +4668,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_swipe_releases_the_button_it_presses() {
+        let button = MouseButton::Navigate(gpui::NavigationDirection::Back);
+        let press = PlatformInput::MouseDown(gpui::MouseDownEvent {
+            button,
+            click_count: 1,
+            ..Default::default()
+        });
+
+        let Some(PlatformInput::MouseUp(release)) = swipe_release(NSEventType::Swipe, &press)
+        else {
+            panic!("a swipe was not released");
+        };
+        assert_eq!((release.button, release.click_count), (button, 1));
+        assert!(swipe_release(NSEventType::OtherMouseDown, &press).is_none());
+    }
+
+    #[test]
     fn control_click_uses_the_same_button_for_press_and_release() {
         use gpui::MouseDownEvent;
 
@@ -4746,6 +4786,28 @@ mod tests {
                 result, ime_first,
                 "{key} with composition={is_composing} and preference={preference:?}"
             );
+        }
+    }
+
+    #[test]
+    fn held_shortcuts_do_not_repeat_text() {
+        for (key, character, text) in [
+            ("a", "a", Some("a")),
+            ("shift-a", "A", Some("A")),
+            ("alt-a", "å", Some("å")),
+            ("cmd-enter", "\n", None),
+            ("ctrl-enter", "\n", None),
+            ("ctrl-tab", "\t", None),
+            ("cmd-space", " ", None),
+        ] {
+            let mut keystroke = Keystroke::parse(key).expect("valid key");
+            keystroke.key_char = Some(character.to_owned());
+            let event = KeyDownEvent {
+                keystroke,
+                is_held: true,
+                prefer_character_input: false,
+            };
+            assert_eq!(held_key_text(&event), text, "{key}");
         }
     }
 

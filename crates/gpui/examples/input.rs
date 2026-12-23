@@ -417,6 +417,13 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.content.is_empty() {
+            // The last layout is the placeholder's, and the caret is in front of it.
+            return Some(Bounds::new(
+                bounds.origin,
+                size(Pixels::ZERO, bounds.size.height),
+            ));
+        }
         let last_layout = self.last_layout.as_ref()?;
         if last_layout.text != self.content {
             return None;
@@ -999,6 +1006,25 @@ mod tests {
                 }
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn ime_caret_of_an_empty_field_is_in_front_of_the_placeholder(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| TextInput {
+            placeholder: "Type here...".into(),
+            ..input("", cx)
+        });
+        view.update_in(cx, |input, window, cx| {
+            let bounds = input.last_bounds.expect("input was painted");
+            let range = input.selected_text_range(false, window, cx).unwrap().range;
+            assert_eq!(
+                input.bounds_for_range(range, bounds, window, cx),
+                Some(Bounds::new(
+                    bounds.origin,
+                    size(Pixels::ZERO, bounds.size.height)
+                ))
+            );
+        });
     }
 
     #[gpui::test]

@@ -26,7 +26,7 @@ use crate::{
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
-    app::Effect,
+    app::{AccessRecording, Effect},
     arena::Arena,
     element::PathHash,
     elements::{EnclosingGroup, GroupHitboxes},
@@ -34,10 +34,10 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::{BufferRetention, SpriteAnimation, shrink_vec},
+    scene::{BufferRetention, GlyphSprite, SpriteAnimation, shrink_vec},
     size,
     svg_renderer::SvgContent,
-    text_system::LineLayoutIndex,
+    text_system::{GlyphKey, LineLayoutIndex},
     transparent_black,
 };
 #[cfg(target_os = "macos")]
@@ -588,10 +588,44 @@ pub(crate) struct CursorStyleRequest {
     pub(crate) style: CursorStyle,
 }
 
-#[derive(Default, Eq, PartialEq)]
+#[derive(Default)]
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
+    remaining_comparisons: Cell<usize>,
+    positions: RefCell<FxHashMap<HitboxId, usize>>,
+}
+
+impl HitTest {
+    fn contains(&self, id: HitboxId, count: usize) -> bool {
+        // Для небольших перекрытий линейный поиск обходится без выделения памяти.
+        const LINEAR_SEARCH_LIMIT: usize = 32;
+        if count <= LINEAR_SEARCH_LIMIT {
+            return self.ids[..count].contains(&id);
+        }
+
+        // Строим индекс, только когда суммарный поиск уже стоил полного прохода.
+        let remaining = self.remaining_comparisons.get();
+        if remaining > 0 {
+            let found = self.ids[..count]
+                .iter()
+                .position(|&candidate| candidate == id);
+            let compared = found.map_or(count, |index| index + 1);
+            self.remaining_comparisons
+                .set(remaining.saturating_sub(compared));
+            return found.is_some();
+        }
+
+        // Прокрутка видит весь список, наведение только его начало. Порядок нужен инспектору.
+        let mut positions = self.positions.borrow_mut();
+        if positions.is_empty() {
+            positions.reserve(self.ids.len());
+            for (index, &id) in self.ids.iter().enumerate() {
+                positions.entry(id).or_insert(index);
+            }
+        }
+        positions.get(&id).is_some_and(|&index| index < count)
+    }
 }
 
 /// A type of window control area that corresponds to the platform window.
@@ -652,12 +686,7 @@ impl HitboxId {
             return false;
         }
         let hit_test = &window.mouse_hit_test;
-        for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
-            if self == *id {
-                return true;
-            }
-        }
-        false
+        hit_test.contains(self, hit_test.hover_hitbox_count)
     }
 
     /// Checks if the hitbox with this ID contains the mouse and should handle scroll events.
@@ -665,7 +694,8 @@ impl HitboxId {
     /// `is_hovered` should be used. See the documentation of `Hitbox::is_hovered` for details about
     /// this distinction.
     pub fn should_handle_scroll(self, window: &Window) -> bool {
-        window.mouse_hit_test.ids.contains(&self)
+        let hit_test = &window.mouse_hit_test;
+        hit_test.contains(self, hit_test.ids.len())
     }
 }
 
@@ -939,7 +969,7 @@ pub(crate) struct DeferredDraw {
     record: Option<FrameRecordId>,
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
-    accessed_entities: FxHashSet<EntityId>,
+    accessed_entities: AccessRecording,
 }
 
 #[derive(Clone)]
@@ -1255,8 +1285,14 @@ impl Frame {
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
-        let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
+        self.hit_test_into(position, &mut hit_test);
+        hit_test
+    }
+
+    fn hit_test_into(&self, position: Point<Pixels>, hit_test: &mut HitTest) {
+        hit_test.ids.clear();
+        let mut set_hover_hitbox_count = false;
         self.records.hitboxes_rev(|hitbox| {
             if hitbox.contains(position) {
                 hit_test.ids.push(hitbox.id);
@@ -1275,7 +1311,18 @@ impl Frame {
         if !set_hover_hitbox_count {
             hit_test.hover_hitbox_count = hit_test.ids.len();
         }
-        hit_test
+        hit_test.remaining_comparisons.set(hit_test.ids.len());
+        // Переиспользуем память между событиями, но не держим буферы пикового перекрытия.
+        let positions = hit_test.positions.get_mut();
+        let capacity_limit = hit_test.ids.len().saturating_mul(4);
+        if positions.capacity() > capacity_limit {
+            *positions = FxHashMap::default();
+        } else {
+            positions.clear();
+        }
+        if hit_test.ids.spilled() && hit_test.ids.capacity() > capacity_limit {
+            hit_test.ids.shrink_to_fit();
+        }
     }
 
     pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
@@ -1305,11 +1352,9 @@ pub(crate) struct GlyphPaintState {
 /// The resolved rendering parameters shared by a span of glyphs with one font and color.
 pub(crate) struct PreparedGlyphRun {
     content_mask: ContentMask<ScaledPixels>,
-    font_id: FontId,
-    font_size: Pixels,
-    subpixel_rendering: bool,
     color: Hsla,
-    dilation: u8,
+    /// Without a glyph and its subpixel variant.
+    params: RenderGlyphParams,
 }
 
 /// Subpixel text needs both platform support and an opaque background to blend against.
@@ -1319,6 +1364,16 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+
+/// Whether any of `bounds` is inside `mask`. Never for a glyph without a finite position.
+// Compares plain floats, unlike `Bounds::intersects`, since this runs for each glyph.
+#[inline(always)]
+fn is_visible(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) -> bool {
+    bounds.left().0 < mask.right().0
+        && bounds.right().0 > mask.left().0
+        && bounds.top().0 < mask.bottom().0
+        && bounds.bottom().0 > mask.top().0
+}
 
 #[derive(Clone, Copy)]
 struct CachedGlyph {
@@ -1332,7 +1387,7 @@ struct CachedGlyph {
 /// changes or when [`PlatformAtlas::take_glyphs_invalidated`] reports that the
 /// atlas was cleared or glyph tiles were removed.
 struct WindowGlyphCache {
-    entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
+    entries: FxHashMap<GlyphKey, CachedGlyph>,
     /// Bytes of glyph and SVG tiles added to the atlas since unused ones were last evicted.
     added_tile_bytes: usize,
     /// How many bytes may be added before unused tiles are evicted again.
@@ -1353,9 +1408,7 @@ impl WindowGlyphCache {
         self.added_tile_bytes = 0;
     }
 
-    /// Resolve visible ink at the snapped baseline. Before the tile exists, allow
-    /// one extra pixel on each fractional axis for subpixel rasterization.
-    #[inline]
+    /// Resolve visible ink at the snapped baseline.
     fn resolve_glyph(
         &mut self,
         params: RenderGlyphParams,
@@ -1367,13 +1420,100 @@ impl WindowGlyphCache {
         if mask.is_empty() {
             return Ok(None);
         }
-        let entry = match self.entries.get_mut(&params) {
+        match self.cached_glyph(&params.key(), origin, &mask) {
+            Some(glyph) => Ok(glyph),
+            None => self.resolve_new_glyph(params, origin, mask, text_system, sprite_atlas),
+        }
+    }
+
+    /// The visible ink of a glyph that has a tile or no ink at all, or `None` for other glyphs.
+    #[inline(always)]
+    fn cached_glyph(
+        &self,
+        key: &GlyphKey,
+        origin: Point<ScaledPixels>,
+        mask: &Bounds<ScaledPixels>,
+    ) -> Option<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let glyph = self.entries.get(key)?;
+        let Some(tile) = glyph.tile else {
+            return glyph.raster_bounds.is_zero().then_some(None);
+        };
+        let origin = origin + glyph.raster_bounds.origin.map(Into::into);
+        let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
+        Some(is_visible(&bounds, mask).then_some((bounds, tile)))
+    }
+
+    /// Calls `paint` for each visible glyph of a run.
+    #[inline(always)]
+    fn resolve_run(
+        &mut self,
+        run: &PreparedGlyphRun,
+        glyphs: impl IntoIterator<Item = (Point<Pixels>, GlyphId)>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+        mut paint: impl FnMut(Bounds<ScaledPixels>, AtlasTile),
+    ) -> Result<()> {
+        let mask = run.content_mask.bounds;
+        if mask.is_empty() {
+            return Ok(());
+        }
+        let run_key = run.params.key();
+        for (origin, glyph_id) in glyphs {
+            let glyph_origin = origin.scale(run.params.scale_factor);
+            let quantized_origin = Point::new(
+                round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
+                    / SUBPIXEL_VARIANTS_X as f32,
+                round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
+                    / SUBPIXEL_VARIANTS_Y as f32,
+            );
+            // Subpixel offsets are measured from the lower pixel edge, even left of the origin.
+            let integer_origin = quantized_origin.map(f32::floor);
+            let fraction = quantized_origin - integer_origin;
+            let subpixel_variant = Point::new(
+                (fraction.x * SUBPIXEL_VARIANTS_X as f32) as u8,
+                (fraction.y * SUBPIXEL_VARIANTS_Y as f32) as u8,
+            );
+            let origin = integer_origin.map(ScaledPixels);
+            let key = run_key.with_glyph(glyph_id, subpixel_variant);
+            if let Some(glyph) = self.cached_glyph(&key, origin, &mask) {
+                if let Some((bounds, tile)) = glyph {
+                    paint(bounds, tile);
+                }
+                continue;
+            }
+            let params = RenderGlyphParams {
+                glyph_id,
+                subpixel_variant,
+                ..run.params
+            };
+            if let Some((bounds, tile)) =
+                self.resolve_new_glyph(params, origin, mask, text_system, sprite_atlas)?
+            {
+                paint(bounds, tile);
+            }
+        }
+        Ok(())
+    }
+
+    /// Before the tile exists, allow one extra pixel on each fractional axis for subpixel
+    /// rasterization.
+    #[cold]
+    fn resolve_new_glyph(
+        &mut self,
+        params: RenderGlyphParams,
+        origin: Point<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let key = params.key();
+        let entry = match self.entries.get_mut(&key) {
             Some(entry) => entry,
             None => {
                 if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
                     self.entries = FxHashMap::default();
                 }
-                self.entries.entry(params.clone()).or_insert(CachedGlyph {
+                self.entries.entry(key).or_insert(CachedGlyph {
                     raster_bounds: text_system.raster_bounds(&params)?,
                     tile: None,
                 })
@@ -1381,18 +1521,13 @@ impl WindowGlyphCache {
         };
         let raster_bounds = entry.raster_bounds;
         let origin = origin + raster_bounds.origin.map(Into::into);
-        if let Some(tile) = entry.tile {
-            let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
-            return Ok(bounds.intersects(&mask).then_some((bounds, tile)));
-        }
-
         if raster_bounds.is_zero() {
             return Ok(None);
         }
         let mut size = raster_bounds.size.map(ScaledPixels::from);
         size.width += ScaledPixels(f32::from(params.subpixel_variant.x != 0));
         size.height += ScaledPixels(f32::from(params.subpixel_variant.y != 0));
-        if !Bounds::new(origin, size).intersects(&mask) {
+        if !is_visible(&Bounds::new(origin, size), &mask) {
             return Ok(None);
         }
         let tile = sprite_atlas
@@ -3689,6 +3824,17 @@ impl Window {
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
             .set_background_appearance(background_appearance);
+        // The text on screen was drawn for the previous appearance. The next draw notices the
+        // change and redraws cached views too.
+        if self.can_use_subpixel_rendering
+            != can_use_subpixel_rendering(self.platform_window.as_ref())
+        {
+            self.invalidator.set_dirty(
+                true,
+                #[cfg(feature = "profiler")]
+                || self.window_profiler.now(),
+            );
+        }
     }
 
     /// Mark the window as dirty at the platform level.
@@ -3781,7 +3927,7 @@ impl Window {
         self.rem_size = rem_size;
         // Views set it while rendering too, which needs no further frame. Cached views have
         // the rem size in their reuse keys, so a frame is enough and a refresh isn't needed.
-        if self.invalidator.not_drawing() {
+        if self.invalidator.can_schedule_frame() {
             self.invalidator.set_dirty(
                 true,
                 #[cfg(feature = "profiler")]
@@ -4394,7 +4540,8 @@ impl Window {
                 .records
                 .reconcile_native_view_hitboxes(&kept)
             {
-                self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+                self.rendered_frame
+                    .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
             }
         }
 
@@ -4713,7 +4860,8 @@ impl Window {
         self.prepaint_deferred_draws(tooltip_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.rendered_frame
+            .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -5029,8 +5177,11 @@ impl Window {
                 self.rendered_frame
                     .dispatch_tree
                     .set_active_node(parent_node);
-                let accessed_entities = self.record_paint(record_id, |window| {
-                    let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                let accessed_entities = self.rendered_frame.deferred_draws[draw_id]
+                    .accessed_entities
+                    .clone();
+                self.record_paint(record_id, |window| {
+                    cx.extend_accessed_entities(&accessed_entities, |cx| {
                         window.with_rendered_view(current_view, |window| {
                             window.with_content_mask(content_mask, |window| {
                                 window.with_rem_size(Some(rem_size), |window| {
@@ -5041,10 +5192,7 @@ impl Window {
                             });
                         });
                     });
-                    accessed_entities
                 });
-                let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
-                deferred_draw.accessed_entities.extend(accessed_entities);
                 self.element_id_stack.clear();
                 self.text_style_stack.clear();
                 self.image_cache_stack.clear();
@@ -5794,7 +5942,7 @@ impl Window {
             element: Some(element),
             absolute_offset,
             record: None,
-            accessed_entities: FxHashSet::default(),
+            accessed_entities: AccessRecording::default(),
         });
         self.rendered_frame.records.push_deferred_draw(draw_id);
         self.rendered_frame.active_deferred_draws.push(draw_id);
@@ -6200,7 +6348,7 @@ impl Window {
 
         let mut state = self.glyph_paint_state();
         let run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
-        self.paint_glyph_with_state(&run, origin, glyph_id)
+        self.paint_glyph_run(&run, [(origin, glyph_id)])
     }
 
     /// Captures what painting glyphs needs from the window, so that painting a line computes
@@ -6240,77 +6388,78 @@ impl Window {
         }
         PreparedGlyphRun {
             content_mask: state.content_mask,
-            font_id,
-            font_size,
-            subpixel_rendering: state.subpixel_rendering,
             color: state.color,
-            dilation: state.dilation,
+            params: RenderGlyphParams {
+                font_id,
+                glyph_id: GlyphId(0),
+                font_size,
+                subpixel_variant: Point::default(),
+                scale_factor: self.scale_factor,
+                is_emoji: false,
+                subpixel_rendering: state.subpixel_rendering,
+                dilation: state.dilation,
+            },
         }
     }
 
-    pub(crate) fn paint_glyph_with_state(
+    /// Paints glyphs that share a font and color. The record they go to is found once for all.
+    pub(crate) fn paint_glyph_run(
         &mut self,
-        state: &PreparedGlyphRun,
-        origin: Point<Pixels>,
-        glyph_id: GlyphId,
+        run: &PreparedGlyphRun,
+        glyphs: impl IntoIterator<Item = (Point<Pixels>, GlyphId)>,
     ) -> Result<()> {
-        let scale_factor = self.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
+        let PreparedGlyphRun {
+            content_mask,
+            color,
+            ..
+        } = *run;
+        if run.params.subpixel_rendering {
+            self.paint_glyph_sprites(run, glyphs, |bounds, tile| SubpixelSprite {
+                order: 0,
+                pad: 0,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation: TransformationMatrix::unit(),
+            })
+        } else {
+            self.paint_glyph_sprites(run, glyphs, |bounds, tile| MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation: TransformationMatrix::unit(),
+            })
+        }
+    }
 
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                / SUBPIXEL_VARIANTS_Y as f32,
-        );
-        // Subpixel offsets are measured from the lower pixel edge, even left of the origin.
-        let integer_origin = quantized_origin.map(f32::floor);
-        let fraction = quantized_origin - integer_origin;
-        let subpixel_variant = Point::new(
-            (fraction.x * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (fraction.y * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
-        let params = RenderGlyphParams {
-            font_id: state.font_id,
-            glyph_id,
-            font_size: state.font_size,
-            subpixel_variant,
-            scale_factor,
-            is_emoji: false,
-            subpixel_rendering: state.subpixel_rendering,
-            dilation: state.dilation,
-        };
-
-        if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
-            params,
-            integer_origin.map(ScaledPixels),
-            state.content_mask.bounds,
+    fn paint_glyph_sprites<S: GlyphSprite>(
+        &mut self,
+        run: &PreparedGlyphRun,
+        glyphs: impl IntoIterator<Item = (Point<Pixels>, GlyphId)>,
+        sprite: impl Fn(Bounds<ScaledPixels>, AtlasTile) -> S,
+    ) -> Result<()> {
+        if self.rendered_frame.records.is_at_root() {
+            let scene = &mut self.rendered_frame.scene;
+            return self.glyph_cache.resolve_run(
+                run,
+                glyphs,
+                &self.text_system,
+                self.sprite_atlas.as_ref(),
+                |bounds, tile| scene.insert_primitive(sprite(bounds, tile)),
+            );
+        }
+        let mut recorder = self.rendered_frame.records.record_sprites();
+        self.glyph_cache.resolve_run(
+            run,
+            glyphs,
             &self.text_system,
             self.sprite_atlas.as_ref(),
-        )? {
-            if state.subpixel_rendering {
-                self.rendered_frame.insert_primitive(SubpixelSprite {
-                    order: 0,
-                    pad: 0,
-                    bounds,
-                    content_mask: state.content_mask,
-                    color: state.color,
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            } else {
-                self.rendered_frame.insert_primitive(MonochromeSprite {
-                    order: 0,
-                    animation: SpriteAnimationId::NONE,
-                    bounds,
-                    content_mask: state.content_mask,
-                    color: state.color,
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            }
-        }
-        Ok(())
+            |bounds, tile| recorder.push(sprite(bounds, tile)),
+        )
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
@@ -6864,6 +7013,16 @@ impl Window {
             .as_ref()
             .expect("движок раскладки доступен во время prepaint")
             .layout_is_hidden(layout_id)
+    }
+
+    /// How far the margins of a laid out element reach past its bottom right corner.
+    pub(crate) fn layout_end_margin(&mut self, layout_id: LayoutId) -> Size<Pixels> {
+        self.invalidator.debug_assert_prepaint();
+        let scale_factor = self.scale_factor();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .snapped_end_margin(layout_id, scale_factor)
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
@@ -7734,7 +7893,8 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.rendered_frame
+            .hit_test_into(self.mouse_position(), &mut self.mouse_hit_test);
         // Завершение переноса не означает, что указатель вернулся в окно.
         // Для Exited обработчикам ещё нужна последняя позиция над элементом.
         let drag_ended = matches!(
@@ -9349,7 +9509,8 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.rendered_frame
+            .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
@@ -11255,7 +11416,8 @@ mod tests {
                     RenderGlyphParams {
                         glyph_id: GlyphId(glyph_index),
                         ..base
-                    },
+                    }
+                    .key(),
                     empty_glyph,
                 );
             }
@@ -11862,6 +12024,68 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(render_count.get(), initial_render_count + 1);
+    }
+
+    #[gpui::test]
+    fn view_that_does_not_read_its_entity_redraws_when_notified(cx: &mut TestAppContext) {
+        use crate::{Animation, AnimationExt as _};
+
+        struct Spinner {
+            entity: Entity<()>,
+            renders: Rc<Cell<usize>>,
+            animated: bool,
+        }
+
+        impl crate::View for Spinner {
+            fn entity_id(&self) -> Option<crate::EntityId> {
+                Some(self.entity.entity_id())
+            }
+
+            fn render(self, _: &mut Window, _: &mut crate::App) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                if self.animated {
+                    div()
+                        .with_animation(
+                            "spin",
+                            Animation::new(Duration::from_secs(1)).repeat(),
+                            |this, _| this,
+                        )
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
+        }
+
+        for animated in [false, true] {
+            let renders = Rc::new(Cell::new(0));
+            let entity = cx.new(|_| ());
+            let (_, cx) = cx.add_window_view({
+                let (entity, renders) = (entity.clone(), renders.clone());
+                move |_, cx| {
+                    let panel = fn_view(cx, move |_, _| {
+                        div()
+                            .child(crate::ViewElement::new(Spinner {
+                                entity: entity.clone(),
+                                renders: renders.clone(),
+                                animated,
+                            }))
+                            .into_any_element()
+                    });
+                    FnView(Box::new(move |_, _| cached_box(&panel, 40.)))
+                }
+            });
+
+            for _ in 0..3 {
+                let before = renders.get();
+                if animated {
+                    cx.update(|window, cx| window.simulate_next_frame(cx));
+                } else {
+                    entity.update(cx, |_, cx| cx.notify());
+                }
+                assert_eq!(renders.get(), before + 1, "animated: {animated}");
+            }
+        }
     }
 
     #[gpui::test]
@@ -15404,13 +15628,13 @@ mod tests {
         (window, clicks)
     }
 
-    /// One event of the test's finger at `y` on the page, sampled `age_ms` ago.
+    /// One event of the test's finger at `y` on the page.
     fn fling_touch(
         window: crate::WindowHandle<FlingPage>,
         cx: &mut TestAppContext,
         phase: TouchPhase,
         y: f32,
-        age_ms: u64,
+        sampled_at: std::time::Instant,
     ) {
         cx.update_window(window.into(), |_, window, cx| {
             window.dispatch_event(
@@ -15420,7 +15644,7 @@ mod tests {
                     position: point(px(100.), px(y)),
                     predicted_position: None,
                     force: None,
-                    timestamp: Some(std::time::Instant::now() - Duration::from_millis(age_ms)),
+                    timestamp: Some(sampled_at),
                 }
                 .to_platform_input(),
                 cx,
@@ -15437,11 +15661,14 @@ mod tests {
         } else {
             [100., 133., 166., 199., 200.]
         };
-        fling_touch(window, cx, TouchPhase::Started, ys[0], 80);
-        fling_touch(window, cx, TouchPhase::Moved, ys[1], 64);
-        fling_touch(window, cx, TouchPhase::Moved, ys[2], 48);
-        fling_touch(window, cx, TouchPhase::Moved, ys[3], 32);
-        fling_touch(window, cx, TouchPhase::Ended, ys[4], 16);
+        // Times count from one moment, so that a slow machine doesn't slow down the finger.
+        let start = std::time::Instant::now() - Duration::from_millis(80);
+        let at = |ms| start + Duration::from_millis(ms);
+        fling_touch(window, cx, TouchPhase::Started, ys[0], at(0));
+        fling_touch(window, cx, TouchPhase::Moved, ys[1], at(16));
+        fling_touch(window, cx, TouchPhase::Moved, ys[2], at(32));
+        fling_touch(window, cx, TouchPhase::Moved, ys[3], at(48));
+        fling_touch(window, cx, TouchPhase::Ended, ys[4], at(64));
         assert!(has_fling(window, cx), "the flick leaves a fling running");
     }
 
@@ -15462,8 +15689,9 @@ mod tests {
 
     /// A touch down and up at `y` on the page, without movement.
     fn fling_tap(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, y: f32) {
-        fling_touch(window, cx, TouchPhase::Started, y, 0);
-        fling_touch(window, cx, TouchPhase::Ended, y, 0);
+        let now = std::time::Instant::now();
+        fling_touch(window, cx, TouchPhase::Started, y, now);
+        fling_touch(window, cx, TouchPhase::Ended, y, now);
     }
 
     /// A fling towards the end the content is already at moves nothing, so it
@@ -16276,6 +16504,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn changing_the_background_appearance_redraws_subpixel_text(cx: &mut TestAppContext) {
+        use crate::WindowBackgroundAppearance::{Opaque, Transparent};
+
+        let renders = Rc::new(Cell::new(0));
+        let background = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let (renders, background) = (renders.clone(), background.clone());
+            move |_, _| {
+                FnView(Box::new(move |window, _| {
+                    renders.set(renders.get() + 1);
+                    if let Some(background) = background.get() {
+                        window.set_background_appearance(background);
+                    }
+                    div().child("text").into_any_element()
+                }))
+            }
+        });
+        cx.platform_window()
+            .simulate_subpixel_rendering_support(true);
+        cx.update(|window, _| window.refresh());
+        let initial = renders.get();
+
+        // Nothing is notified, so only the setter can ask for a frame.
+        for _ in 0..2 {
+            cx.update(|window, _| window.set_background_appearance(Transparent));
+            assert_eq!(renders.get(), initial + 1);
+        }
+
+        // A view that changes the appearance has text from before the change in its frame.
+        background.set(Some(Opaque));
+        cx.update(|window, _| window.refresh());
+        for _ in 0..2 {
+            // Tests have no frame loop: the next update draws whatever is still dirty.
+            cx.update(|_, _| {});
+            assert_eq!(renders.get(), initial + 3);
+        }
+    }
+
+    #[gpui::test]
     fn test_drag_cursor_applies_before_next_paint(cx: &mut TestAppContext) {
         struct ResizeHandle;
 
@@ -16379,6 +16646,67 @@ mod tests {
         view.clone()
             .cached(crate::StyleRefinement::default().size(px(px_size)))
             .into_any_element()
+    }
+
+    #[gpui::test]
+    fn overlapping_hitboxes_respect_hover_and_scroll_boundaries(cx: &mut TestAppContext) {
+        use crate::HitboxBehavior::{BlockMouse, BlockMouseExceptScroll, Normal};
+
+        const HITBOX_COUNT: usize = 320;
+        const BLOCK_MOUSE: usize = 16;
+        const BLOCK_MOUSE_EXCEPT_SCROLL: usize = 128;
+
+        let hitboxes = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let hitboxes = hitboxes.clone();
+            move |_, _| {
+                FnView(Box::new(move |_, _| {
+                    let hitboxes = hitboxes.clone();
+                    canvas(
+                        move |bounds, window, _| {
+                            *hitboxes.borrow_mut() = (0..HITBOX_COUNT)
+                                .map(|index| {
+                                    let behavior = match index {
+                                        BLOCK_MOUSE => BlockMouse,
+                                        BLOCK_MOUSE_EXCEPT_SCROLL => BlockMouseExceptScroll,
+                                        _ => Normal,
+                                    };
+                                    let mut bounds = bounds;
+                                    if index % 2 == 1 {
+                                        bounds.size.width = px(10.);
+                                    }
+                                    window.insert_hitbox(bounds, behavior)
+                                })
+                                .collect();
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size(px(20.))
+                    .into_any_element()
+                }))
+            }
+        });
+
+        for x in [5., 15., 25., 5.] {
+            cx.simulate_mouse_move(point(px(x), px(10.)), None, Default::default());
+            cx.update(|window, _| {
+                let hitboxes = hitboxes.borrow();
+                assert_eq!(hitboxes.len(), HITBOX_COUNT);
+                for (index, hitbox) in hitboxes.iter().enumerate() {
+                    let inside = x < 10. || (x < 20. && index % 2 == 0);
+                    assert_eq!(
+                        hitbox.is_hovered(window),
+                        inside && index >= BLOCK_MOUSE_EXCEPT_SCROLL,
+                        "hitbox {index}: наведение при x={x}"
+                    );
+                    assert_eq!(
+                        hitbox.should_handle_scroll(window),
+                        inside && index >= BLOCK_MOUSE,
+                        "hitbox {index}: прокрутка при x={x}"
+                    );
+                }
+            });
+        }
     }
 
     /// Mimics `List` rolling back a first prepaint pass via `Window::transact`
@@ -17720,6 +18048,47 @@ mod inspector_tests {
                 .update(cx, |_, window, cx| window.toggle_inspector(cx))
                 .expect("close inspector");
             assert_closed_inspector(windows[0].into(), cx);
+        }
+    }
+
+    #[gpui::test]
+    fn inspector_shows_the_content_size_of_an_element_without_children(cx: &mut TestAppContext) {
+        struct Boxes;
+
+        impl Render for Boxes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().size(px(40.)))
+                    .child(div().size(px(40.)).child(div().size(px(10.))))
+            }
+        }
+
+        let shown = Rc::new(std::cell::Cell::new(None));
+        cx.update(|cx| {
+            let shown = shown.clone();
+            cx.set_inspector_renderer(Box::new(|inspector, window, cx| {
+                div()
+                    .children(inspector.render_inspector_states(window, cx))
+                    .into_any_element()
+            }));
+            cx.register_inspector_element(move |_, _| {
+                let shown = shown.clone();
+                move |_, state: &DivInspectorState, _: &mut Window, _: &mut App| {
+                    shown.set(Some((state.bounds.size, state.content_size)));
+                    div()
+                }
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Boxes);
+
+        for (position, content_size) in [
+            (point(px(20.), px(20.)), size(px(40.), px(40.))),
+            (point(px(20.), px(60.)), size(px(10.), px(10.))),
+        ] {
+            cx.update(|window, cx| window.toggle_inspector(cx));
+            cx.simulate_click(position, Modifiers::none());
+            assert_eq!(shown.take(), Some((size(px(40.), px(40.)), content_size)));
+            cx.update(|window, cx| window.toggle_inspector(cx));
         }
     }
 

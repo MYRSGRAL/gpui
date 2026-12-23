@@ -30,10 +30,10 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
             if meta.path.is_ident("Debug") {
                 impl_debug_on_refinement = true;
             } else {
-                if meta.path.is_ident("Serialize") {
+                if is_serde_derive(&meta.path, "Serialize") {
                     derives_serialize = true;
                 }
-                if meta.path.is_ident("Deserialize") {
+                if is_serde_derive(&meta.path, "Deserialize") {
                     derives_deserialize = true;
                 }
                 refinement_traits_to_derive.push(meta.path);
@@ -512,6 +512,13 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
         #debug_impl
     };
     r#gen.into()
+}
+
+fn is_serde_derive(path: &syn::Path, name: &str) -> bool {
+    path.is_ident(name)
+        || (path.segments.len() == 2
+            && path.segments[0].ident == "serde"
+            && path.segments[1].ident == name)
 }
 
 fn is_refineable_field(f: &Field) -> bool {

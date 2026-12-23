@@ -562,8 +562,8 @@ fn paint_line(
             let underline_y = row_y + underline_y_offset;
             let strikethrough_y = row_y + baseline_offset - layout.ascent * 0.25;
 
-            for (font_id, mut glyphs) in placed.row.runs() {
-                while let Some(glyph) = glyphs.first() {
+            for (font_id, mut remaining) in placed.row.runs() {
+                while let Some(glyph) = remaining.first() {
                     if !active.contains(&glyph.index) {
                         let glyph_x = placed.glyph_x(glyph);
                         let mut finished_underline = None;
@@ -648,34 +648,38 @@ fn paint_line(
                         }
                     }
 
-                    let count = glyphs[1..]
+                    let is_emoji = glyph.is_emoji;
+                    let count = remaining[1..]
                         .iter()
-                        .position(|g| !active.contains(&g.index))
-                        .map_or(glyphs.len(), |i| i + 1);
-                    let (span, rest) = glyphs.split_at(count);
-                    glyphs = rest;
+                        .position(|g| !active.contains(&g.index) || g.is_emoji != is_emoji)
+                        .map_or(remaining.len(), |i| i + 1);
+                    let (span, rest) = remaining.split_at(count);
+                    remaining = rest;
                     let run = window.prepare_glyph_run(
                         &mut glyph_state,
                         font_id,
                         layout.font_size,
                         color,
                     );
-                    for glyph in span {
+                    let glyphs = span.iter().map(|glyph| {
                         let origin = point(
                             placed.glyph_x(glyph),
                             row_y + baseline_offset + glyph.position.y,
                         );
-                        if glyph.is_emoji {
+                        (origin, glyph.id)
+                    });
+                    if is_emoji {
+                        for (origin, glyph_id) in glyphs {
                             window.paint_emoji_with_state(
                                 &glyph_state,
                                 origin,
                                 font_id,
-                                glyph.id,
+                                glyph_id,
                                 layout.font_size,
                             )?;
-                        } else {
-                            window.paint_glyph_with_state(&run, origin, glyph.id)?;
                         }
+                    } else {
+                        window.paint_glyph_run(&run, glyphs)?;
                     }
                 }
             }
@@ -1956,6 +1960,108 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(opacities, [0.5 * element_opacity, element_opacity]);
         });
+    }
+
+    struct ClippedText {
+        cached: Option<crate::Entity<ClippedText>>,
+        scroll: Rc<std::cell::Cell<Pixels>>,
+    }
+
+    impl Render for ClippedText {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            if let Some(view) = self.cached.clone() {
+                let style = crate::StyleRefinement::default().size_full();
+                return view.cached(style).into_any_element();
+            }
+            let scroll = self.scroll.get();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, cx| {
+                    let run = |text: &str, color| TextRun {
+                        len: text.len(),
+                        color,
+                        strikethrough: Some(StrikethroughStyle::default()),
+                        ..TextRun::default()
+                    };
+                    let (red, faint) = (hsla(0., 1., 0.5, 1.), black().opacity(0.3));
+                    let runs = [run("ab👋c", red), run("d👋👋", faint), run("efgh", red)];
+                    let line = window.text_system().shape_line(
+                        "ab👋cd👋👋efgh".into(),
+                        px(15.),
+                        &runs,
+                        None,
+                    );
+                    let bounds = Bounds::new(point(px(20.), px(20.)), size(px(75.), px(50.)));
+                    let mask = Some(crate::ContentMask { bounds });
+                    window.with_content_mask(mask, |window| {
+                        for row in 0..8 {
+                            let origin = point(px(14.3), scroll + px(17.) * row);
+                            line.paint(origin, px(20.), TextAlign::Left, None, window, cx)
+                                .unwrap();
+                        }
+                    });
+                },
+            )
+            .size_full()
+            .into_any_element()
+        }
+    }
+
+    #[gpui::test]
+    fn cached_views_paint_the_same_glyphs(cx: &mut TestAppContext) {
+        let mut test_cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
+        );
+        let scroll = Rc::new(std::cell::Cell::new(px(0.)));
+        let window = test_cx.add_window(|_, _| ClippedText {
+            cached: None,
+            scroll: scroll.clone(),
+        });
+        let inner = test_cx.new(|_| ClippedText {
+            cached: None,
+            scroll: scroll.clone(),
+        });
+        test_cx.update(|cx| cx.set_text_rendering_mode(crate::TextRenderingMode::Subpixel));
+        for subpixel in [false, true] {
+            test_cx
+                .platform()
+                .expect_window(window.into())
+                .simulate_subpixel_rendering_support(subpixel);
+            for scale in [1., 1.25, 2.] {
+                test_cx.simulate_window_scale_factor_change(window.into(), scale);
+                for step in 0..12 {
+                    scroll.set(px(step as f32 * -3.7));
+                    let [painted, recorded] = [false, true].map(|cached| {
+                        window
+                            .update(&mut test_cx, |view, window, cx| {
+                                view.cached = cached.then(|| inner.clone());
+                                inner.update(cx, |_, cx| cx.notify());
+                                cx.notify();
+                                window.refresh();
+                            })
+                            .unwrap();
+                        test_cx
+                            .update_window(window.into(), |_, window, cx| {
+                                window.draw(cx).clear(cx);
+                                let scene = window.flatten_painted_scene();
+                                (
+                                    scene.monochrome_sprites.clone(),
+                                    scene.subpixel_sprites.clone(),
+                                    scene.polychrome_sprites.clone(),
+                                    scene.underlines.clone(),
+                                )
+                            })
+                            .unwrap()
+                    });
+                    assert_eq!(painted.0.is_empty(), subpixel);
+                    assert_eq!(painted.1.is_empty(), !subpixel);
+                    assert_eq!(recorded, painted, "scale {scale}, step {step}");
+                }
+            }
+        }
+        test_cx.quit();
     }
 
     fn decoration_columns(scene: &Scene) -> Vec<(i32, i32, ScaledPixels, Hsla, Option<bool>)> {

@@ -221,9 +221,10 @@ impl Element for Div {
         {
             Size::default()
         } else {
-            // The content starts inside the border and padding, so that a margin before
-            // the first child is part of it. Scrolling can't reach a child that starts
-            // earlier, such as a hidden one, which is laid out in the element's corner.
+            // The content starts inside the border and padding and ends past the children's
+            // margins, so that a margin before the first or after the last child is part
+            // of it. Scrolling can't reach a child that starts earlier, such as a hidden
+            // one, which is laid out in the element's corner.
             let insets = window.element_padding() + window.element_border();
             let content_start = bounds.origin + point(insets.left, insets.top);
             let mut child_max = content_start;
@@ -232,7 +233,9 @@ impl Element for Div {
             }
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
-                child_max = child_max.max(&child_bounds.bottom_right());
+                let margin = window.layout_end_margin(*child_layout_id);
+                child_max = child_max
+                    .max(&(child_bounds.bottom_right() + point(margin.width, margin.height)));
                 if report_bounds {
                     children_bounds.push(child_bounds);
                 }

@@ -381,10 +381,9 @@ impl Element for Img {
                             // Layout limits each side on its own and then grows the height
                             // to fit the ratio, so shrink an automatically sized image into
                             // its pixel limits here.
-                            let image_size = if style.aspect_ratio.is_none()
-                                && style.size.width == Length::Auto
-                                && style.size.height == Length::Auto
-                            {
+                            let both_auto = style.size.width == Length::Auto
+                                && style.size.height == Length::Auto;
+                            let image_size = if style.aspect_ratio.is_none() && both_auto {
                                 fit_within(image_size, &style.max_size, window.rem_size())
                             } else {
                                 image_size
@@ -397,14 +396,19 @@ impl Element for Img {
 
                             // With one dimension and an explicit ratio, leave the other
                             // dimension automatic so layout can resolve it against the parent.
-                            let use_intrinsic_size = aspect_ratio.is_none()
-                                || (width == Length::Auto && height == Length::Auto);
+                            let use_intrinsic_size = aspect_ratio.is_none() || both_auto;
                             if aspect_ratio.is_none() && !both_sides_set {
                                 aspect_ratio = Some(image_ratio);
                                 style_modified = true;
                             }
 
-                            if use_intrinsic_size && width == Length::Auto {
+                            // With both maxima set, layout can constrain the requested side
+                            // independently. Measure its automatic counterpart after that.
+                            let resolve_now = use_intrinsic_size
+                                && (style.max_size.width == Length::Auto
+                                    || style.max_size.height == Length::Auto
+                                    || both_auto);
+                            if resolve_now && width == Length::Auto {
                                 match height {
                                     Length::Definite(DefiniteLength::Absolute(abs_length)) => {
                                         let height_px = abs_length.to_pixels(window.rem_size());
@@ -423,7 +427,7 @@ impl Element for Img {
                                 }
                             }
 
-                            if use_intrinsic_size && height == Length::Auto {
+                            if resolve_now && height == Length::Auto {
                                 match width {
                                     Length::Definite(DefiniteLength::Absolute(abs_length)) => {
                                         let width_px = abs_length.to_pixels(window.rem_size());
@@ -512,6 +516,11 @@ impl Element for Img {
                                     Some(_) => {}
                                     None => *wake = None,
                                 }
+                            } else if let Some(loading) = self.style.loading.as_ref() {
+                                // Without an id there's no state to time the delay with.
+                                let mut element = loading();
+                                replacement_id = Some(element.request_layout(window, cx));
+                                layout_state.replacement = Some(element);
                             }
                         }
                     }
@@ -1506,6 +1515,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn automatic_image_side_uses_the_constrained_length(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        let wide = || img(image.clone()).object_fit(ObjectFit::Fill);
+        for (case, element) in [
+            ("width", wide().w(px(240.)).max_w(px(120.)).max_h(px(100.))),
+            ("height", wide().h(px(120.)).max_h(px(60.)).max_w(px(200.))),
+            (
+                "relative max width",
+                wide().w(px(240.)).max_w(relative(0.5)).max_h(px(100.)),
+            ),
+            (
+                "relative max height",
+                wide().h(px(120.)).max_h(relative(0.5)).max_w(px(200.)),
+            ),
+        ] {
+            let parent = size(px(240.), px(120.));
+            window.draw(point(px(0.), px(0.)), parent, |_, _| {
+                div().w(parent.width).h(parent.height).child(element)
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect(case);
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(px(120.), px(60.)).scale(window.scale_factor()),
+                    "{case}"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let image = test_image_with_size(40, 80);
@@ -1907,6 +1953,25 @@ mod tests {
             cx.executor().advance_clock(LOADING_DELAY);
             assert_eq!(snapshot(cx), (after + 1, 0, 1));
         }
+    }
+
+    #[gpui::test]
+    fn img_without_an_id_draws_its_loading_placeholder(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                img(ImageSource::Custom(Arc::new(|_, _| None)))
+                    .size(px(16.))
+                    .with_loading(|| div().size_full().bg(crate::black()).into_any_element())
+            }
+        }
+
+        let (_, window) = cx.add_window_view(|_, _| View);
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+        });
     }
 
     #[gpui::test]
