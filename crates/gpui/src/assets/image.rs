@@ -316,13 +316,16 @@ mod image_tests {
 
         // Decode on another thread, so that a decoder stuck in a loop fails the test.
         let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || sender.send(decode(&bytes, 0, 4)));
-        let image = receiver
+        std::thread::spawn(move || {
+            let frame_count = decode(&bytes, 0, 4).map(|image| image.frame_count());
+            sender.send(frame_count)
+        });
+        let frame_count = receiver
             .recv_timeout(Duration::from_secs(60))
             .expect("decoding should finish")
             .expect("the frame before the stray byte should decode");
 
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(frame_count, 1);
     }
 
     #[test]
