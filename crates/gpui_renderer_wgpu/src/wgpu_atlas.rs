@@ -666,7 +666,7 @@ impl WgpuAtlasTextures {
             && tile_width.0 >= 16
             && tile_width.0 % shelf_alignment == 0
             && DEFAULT_ATLAS_SIZE.width.0 / tile_width.0 % 2 == 0
-            && pages.nth(1).is_none()
+            && pages.clone().nth(1).is_none()
         {
             return Size {
                 width: DevicePixels(half_width),
@@ -674,14 +674,31 @@ impl WgpuAtlasTextures {
             };
         }
         if is_image
-            && self.storage[kind]
-                .textures
-                .iter()
-                .flatten()
-                .any(|texture| texture.is_image && texture.only_tile_size == Some(tile_size))
+            && pages
+                .clone()
+                .any(|page| page.only_tile_size == Some(tile_size))
         {
             // Images of this size alone have filled a page, as in a grid of thumbnails.
-            return page_of_whole_tiles(tile_size);
+            let mut page = page_of_whole_tiles(tile_size);
+            // Делим следующую страницу между двумя текстурами только в однородной
+            // сетке. Дальше растём целыми страницами, чтобы не удваивать число текстур.
+            let height = tile_size.height.0;
+            let rows = page.height.0 / height;
+            if height > ITEM_SPLIT_THRESHOLD
+                && rows >= 4
+                && rows % 2 == 0
+                && pages.clone().nth(2).is_none()
+                && pages.clone().all(|page| {
+                    page.only_tile_size == Some(tile_size)
+                        && page.texture.width() > half_width as u32
+                })
+            {
+                let mut short = pages.map(|live| live.texture.height() < page.height.0 as u32);
+                if short.next() != short.next() {
+                    page.height.0 /= 2;
+                }
+            }
+            return page;
         }
         DEFAULT_ATLAS_SIZE
     }
@@ -2396,6 +2413,95 @@ mod tests {
         }
         assert_eq!(atlas.memory_stats().live_textures, 1);
         assert_eq!(atlas.memory_stats().image_bytes, 1024 * 1024 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_thumbnail_grid_grows_by_half_a_trimmed_page() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let full = 1024 * 1024 * 4;
+        for (side, capacity, trimmed) in [
+            (56, 288, 1024 * 1008 * 4),
+            (100, 90, 1008 * 1000 * 4),
+            (240, 16, 1024 * 960 * 4),
+        ] {
+            let size = gpui::size(DevicePixels(side), DevicePixels(side));
+            let pixels = vec![0x7f; (side * side * 4) as usize];
+            for id in 0..=2 * capacity {
+                let key = AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(id),
+                    frame_index: 0,
+                });
+                atlas
+                    .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                    .context("missing image")?;
+                let extra = match id / (capacity / 2) {
+                    0 | 1 => 0,
+                    2 => trimmed / 2,
+                    3 => trimmed,
+                    _ => 2 * trimmed,
+                };
+                assert_eq!(
+                    atlas.memory_stats().image_bytes,
+                    full + extra,
+                    "{side} px, tile {id}"
+                );
+            }
+            atlas.clear();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_short_pages_grow_by_a_whole_page_after_the_first_is_evicted() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let pixels = vec![0x7f; 100 * 100 * 4];
+        let size = gpui::size(DevicePixels(100), DevicePixels(100));
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        for id in 0..250 {
+            if id == 150 {
+                for old in 0..100 {
+                    atlas.remove(&key(old));
+                }
+            }
+            atlas
+                .get_or_insert_with(key(id), &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                .context("missing image")?;
+        }
+        assert_eq!(atlas.memory_stats().live_textures, 3);
+        assert_eq!(atlas.memory_stats().image_bytes, 2 * 1008 * 1000 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn an_avatar_and_wide_thumbnails_still_share_the_first_page() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let pixels = vec![0x7f; 320 * 512 * 4];
+        for (height, count) in [(320, 9), (512, 6)] {
+            for id in 0..=count {
+                let (w, h) = if id == 0 { (56, 56) } else { (320, height) };
+                let size = gpui::size(DevicePixels(w), DevicePixels(h));
+                let key = AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(id),
+                    frame_index: 0,
+                });
+                let data = &pixels[..(w * h * 4) as usize];
+                atlas
+                    .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(data)))))?
+                    .context("missing image")?;
+            }
+            assert_eq!(atlas.memory_stats().live_textures, 1);
+            assert_eq!(atlas.memory_stats().image_bytes, 1024 * 1024 * 4);
+            atlas.clear();
+        }
         Ok(())
     }
 
