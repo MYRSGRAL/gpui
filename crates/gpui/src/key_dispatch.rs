@@ -2759,6 +2759,22 @@ mod tests {
     }
 
     #[crate::test]
+    fn dispatched_command_keys_type_no_text(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+        });
+
+        cx.simulate_keystrokes("a menu shift-menu cut copy paste new open save b");
+        test.read_with(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "ab"));
+
+        cx.update(|_, cx| cx.bind_keys([KeyBinding::new("menu", TestAction, Some("Terminal"))]));
+        cx.simulate_keystrokes("menu");
+        test.read_with(cx, |test, _| assert_eq!(test.action_count.get(), 1));
+    }
+
+    #[crate::test]
     fn dispatched_characters_respect_text_input_acceptance(cx: &mut TestAppContext) {
         let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {

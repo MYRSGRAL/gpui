@@ -495,6 +495,13 @@ fn is_printable_key(key: &str) -> bool {
             | "end"
             | "back"
             | "forward"
+            | "menu"
+            | "cut"
+            | "copy"
+            | "paste"
+            | "new"
+            | "open"
+            | "save"
             | "escape"
     )
 }
@@ -850,6 +857,25 @@ mod tests {
     use super::*;
     use crate::{KeyBinding, NoAction, TestAppContext};
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn command_keys_do_not_start_composition() {
+        for key in [
+            "menu",
+            "shift-menu",
+            "cut",
+            "copy",
+            "paste",
+            "new",
+            "open",
+            "save",
+        ] {
+            assert!(
+                !Keystroke::parse(key).unwrap().is_ime_in_progress(),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn simulated_ime_types_nothing_for_a_lone_modifier() {
