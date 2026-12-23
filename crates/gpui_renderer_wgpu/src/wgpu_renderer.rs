@@ -4374,104 +4374,107 @@ impl WgpuHeadlessRenderer {
     /// Copies the current render target back to the CPU. Dimensions come from the
     /// target texture itself, so the copy can never disagree with what was rendered.
     fn read_image(&mut self) -> anyhow::Result<gpui::BgraImage> {
-        let target = self
+        self.read_image_with_limit(self.core.resources.device.limits().max_buffer_size)
+    }
+
+    fn read_image_with_limit(&mut self, max_buffer_size: u64) -> anyhow::Result<gpui::BgraImage> {
+        let texture = self
             .render_target
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
-        let width = target.texture.width();
-        let height = target.texture.height();
-        let bytes_per_row = width
-            .checked_mul(4)
-            .ok_or_else(|| anyhow::anyhow!("Headless render target row size overflowed"))?;
-        let padded_bytes_per_row = bytes_per_row
-            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            .ok_or_else(|| anyhow::anyhow!("Headless padded row size overflowed"))?;
-        let buffer_size = u64::from(padded_bytes_per_row)
-            .checked_mul(u64::from(height))
-            .ok_or_else(|| anyhow::anyhow!("Headless readback buffer size overflowed"))?;
-        anyhow::ensure!(
-            buffer_size <= self.core.resources.device.limits().max_buffer_size,
-            "Headless readback buffer size {buffer_size} exceeds maximum buffer size {}",
-            self.core.resources.device.limits().max_buffer_size
-        );
+            .context("Headless render target was not created")?
+            .texture
+            .clone();
+        let width = texture.width();
+        let height = texture.height();
+        let layout = HeadlessReadbackLayout::new(width, height, max_buffer_size)?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(layout.pixel_capacity)
+            .context("Failed to allocate pixels for the headless image")?;
+
         let readback_buffer = self
             .core
             .resources
             .device
             .create_buffer(&wgpu::BufferDescriptor {
                 label: Some("headless_readback_buffer"),
-                size: buffer_size,
+                size: layout.staging_size,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
-        let mut encoder =
-            self.core
-                .resources
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        for first_row in (0..height).step_by(layout.rows_per_copy as usize) {
+            let row_count = layout.rows_per_copy.min(height - first_row);
+            let mut encoder = self.core.resources.device.create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
                     label: Some("headless_readback_encoder"),
-                });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
                 },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let submission = self
-            .core
-            .resources
-            .queue
-            .submit(std::iter::once(encoder.finish()))
-            .context("headless readback submission did not start")?;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        readback_buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
+            );
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: first_row,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback_buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(layout.padded_bytes_per_row),
+                        rows_per_image: Some(row_count),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height: row_count,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let submission = self
+                .core
+                .resources
+                .queue
+                .submit(std::iter::once(encoder.finish()))
+                .context("headless readback submission did not start")?;
+            let mapped_size = u64::from(layout.padded_bytes_per_row) * u64::from(row_count);
+            let slice = readback_buffer.slice(..mapped_size);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
                 if sender.send(result).is_err() {
                     log::error!("Headless readback receiver was dropped before mapping completed");
                 }
             });
-        self.core
-            .resources
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(std::time::Duration::from_secs(30)),
-            })
-            .map_err(|error| anyhow::anyhow!("Failed to wait for headless rendering: {error}"))?;
-        receiver
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .map_err(|error| anyhow::anyhow!("Failed to receive headless mapping result: {error}"))?
-            .map_err(|error| anyhow::anyhow!("Failed to map headless readback buffer: {error}"))?;
-        self.check_gpu_errors()?;
+            self.core
+                .resources
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(std::time::Duration::from_secs(30)),
+                })
+                .map_err(|error| {
+                    anyhow::anyhow!("Failed to wait for headless rendering: {error}")
+                })?;
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .map_err(|error| {
+                    anyhow::anyhow!("Failed to receive headless mapping result: {error}")
+                })?
+                .map_err(|error| {
+                    anyhow::anyhow!("Failed to map headless readback buffer: {error}")
+                })?;
+            self.check_gpu_errors()?;
 
-        let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
-        let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
-            .map_err(|_| anyhow::anyhow!("Headless image size exceeds addressable memory"))?;
-        let mut pixels = Vec::with_capacity(pixel_capacity);
-        for row in mapped_data
-            .chunks_exact(padded_bytes_per_row as usize)
-            .take(height as usize)
-        {
-            pixels.extend_from_slice(&row[..bytes_per_row as usize]);
+            let mapped_data = slice.get_mapped_range()?;
+            for row in mapped_data.chunks_exact(layout.padded_bytes_per_row as usize) {
+                pixels.extend_from_slice(&row[..layout.bytes_per_row as usize]);
+            }
+            drop(mapped_data);
+            readback_buffer.unmap();
         }
-        drop(mapped_data);
-        readback_buffer.unmap();
 
         if self.core.target_format == wgpu::TextureFormat::Rgba8Unorm {
             for pixel in pixels.chunks_exact_mut(4) {
@@ -4480,6 +4483,52 @@ impl WgpuHeadlessRenderer {
         }
 
         gpui::BgraImage::from_bgra(width, height, pixels)
+    }
+}
+
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+struct HeadlessReadbackLayout {
+    bytes_per_row: u32,
+    padded_bytes_per_row: u32,
+    rows_per_copy: u32,
+    staging_size: u64,
+    pixel_capacity: usize,
+}
+
+#[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+impl HeadlessReadbackLayout {
+    fn new(width: u32, height: u32, max_buffer_size: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            width > 0 && height > 0,
+            "Headless readback dimensions must be positive"
+        );
+        let bytes_per_row = width
+            .checked_mul(4)
+            .context("Headless render target row size overflowed")?;
+        let padded_bytes_per_row = bytes_per_row
+            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            .context("Headless padded row size overflowed")?;
+        let padded_stride = u64::from(padded_bytes_per_row);
+        let max_buffer_size = max_buffer_size.min(isize::MAX as u64);
+        anyhow::ensure!(
+            padded_stride <= max_buffer_size,
+            "Headless readback row size {padded_stride} exceeds maximum buffer size {max_buffer_size}"
+        );
+        let max_rows = (max_buffer_size / padded_stride).min(u64::from(height)) as u32;
+        let copies = height.div_ceil(max_rows);
+        let rows_per_copy = height.div_ceil(copies);
+        let staging_size = padded_stride * u64::from(rows_per_copy);
+        let pixel_capacity = isize::try_from(u64::from(bytes_per_row) * u64::from(height))
+            .context("Headless image size exceeds addressable memory")?
+            as usize;
+
+        Ok(Self {
+            bytes_per_row,
+            padded_bytes_per_row,
+            rows_per_copy,
+            staging_size,
+            pixel_capacity,
+        })
     }
 }
 
@@ -4684,6 +4733,89 @@ mod tests {
     };
     #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn headless_readback_layout_keeps_full_aligned_rows() -> anyhow::Result<()> {
+        let padded_row_size = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * 2;
+        for (limit, expected_rows) in [
+            (padded_row_size, 1),
+            (padded_row_size * 3 - 1, 2),
+            (padded_row_size * 4, 3),
+            (padded_row_size * 5, 5),
+            (u64::MAX, 5),
+        ] {
+            let layout = HeadlessReadbackLayout::new(65, 5, limit)?;
+            assert_eq!(layout.bytes_per_row, 260);
+            assert_eq!(u64::from(layout.padded_bytes_per_row), padded_row_size);
+            assert_eq!(layout.rows_per_copy, expected_rows);
+            assert_eq!(
+                layout.staging_size,
+                u64::from(expected_rows) * padded_row_size
+            );
+            assert_eq!(layout.pixel_capacity, 1300);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn headless_readback_layout_minimizes_staging_for_large_images() -> anyhow::Result<()> {
+        let height = 8129;
+        let layout = HeadlessReadbackLayout::new(8193, height, 256 * 1024 * 1024)?;
+        assert_eq!(height.div_ceil(layout.rows_per_copy), 2);
+        assert_eq!(layout.rows_per_copy, 4065);
+        assert_eq!(layout.staging_size, 134_242_560);
+        assert_eq!(layout.pixel_capacity, 266_403_588);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn headless_readback_layout_rejects_invalid_sizes() {
+        let alignment = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        assert!(HeadlessReadbackLayout::new(1, 1, alignment - 1).is_err());
+        assert!(HeadlessReadbackLayout::new(0, 1, alignment).is_err());
+        assert!(HeadlessReadbackLayout::new(1, 0, alignment).is_err());
+        assert!(HeadlessReadbackLayout::new(u32::MAX, 1, u64::MAX).is_err());
+        assert!(HeadlessReadbackLayout::new(u32::MAX / 4, 1, u64::MAX).is_err());
+        assert!(HeadlessReadbackLayout::new(u32::MAX / 8 + 2, u32::MAX, u64::MAX).is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn headless_readback_matches_single_copy_when_split_into_row_blocks() -> anyhow::Result<()> {
+        let size = device_size(3, 5);
+        let mut scene = Scene::default();
+        let rows = [
+            (0., gpui::red(), [0, 0, 255, 255]),
+            (1., gpui::blue(), [255, 0, 0, 255]),
+            (2., gpui::hsla(1. / 3., 1., 0.5, 1.), [0, 255, 0, 255]),
+            (3., gpui::black(), [0, 0, 0, 255]),
+            (4., gpui::hsla(0.5, 1., 0.5, 1.), [255, 255, 0, 255]),
+        ];
+        for (y, color, _) in rows {
+            scene.insert_primitive(translucent_quad(0., y, 3., 1., color));
+        }
+        scene.finish();
+        let expected: Vec<_> = rows
+            .into_iter()
+            .flat_map(|(_, _, pixel)| [pixel; 3])
+            .collect();
+        let limit = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * 2;
+        for format in [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ] {
+            let (context, _) = WgpuContext::new_headless()?;
+            let mut renderer = WgpuHeadlessRenderer::with_context(context, format);
+            let single_copy = renderer.render_scene_to_image(&scene, size)?;
+            assert_eq!(single_copy.pixels(), expected);
+            let split_copy = renderer.read_image_with_limit(limit)?;
+            assert_eq!(split_copy, single_copy);
+        }
+        Ok(())
+    }
 
     #[test]
     fn compacted_batches_preserve_order_across_visibility_blocks() {
