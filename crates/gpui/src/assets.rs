@@ -229,12 +229,16 @@ impl ImageFrame {
     }
 }
 
+pub(crate) enum ImageLayoutSize {
+    RasterScale(f32),
+    Logical(Size<Pixels>),
+}
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image
     pub id: ImageId,
-    /// The scale factor of this image on render.
-    pub(crate) scale_factor: f32,
+    pub(crate) layout_size: ImageLayoutSize,
     /// The parsed SVG this image was rasterized from, if any, so it can be
     /// rasterized again at the size it is painted at.
     pub(crate) svg: Option<Arc<ParsedSvg>>,
@@ -245,7 +249,7 @@ impl PartialEq for RenderImage {
     fn eq(&self, other: &Self) -> bool {
         let Self {
             id,
-            scale_factor: _,
+            layout_size: _,
             svg: _,
             data: _,
         } = self;
@@ -277,7 +281,7 @@ impl RenderImage {
     fn from_frame_data(data: SmallVec<[ImageFrame; 1]>) -> Self {
         Self {
             id: ImageId::next(),
-            scale_factor: 1.0,
+            layout_size: ImageLayoutSize::RasterScale(1.0),
             svg: None,
             data,
         }
@@ -303,10 +307,17 @@ impl RenderImage {
             .unwrap_or_default()
     }
 
-    /// Get the size of this image, in pixels for display, adjusted for the scale factor.
+    /// Get the logical size of the frame for display.
     pub(crate) fn render_size(&self, frame_index: usize) -> Size<Pixels> {
-        self.size(frame_index)
-            .map(|v| (v.0 as f32 / self.scale_factor).into())
+        let Some(frame) = self.data.get(frame_index) else {
+            return Size::default();
+        };
+        match self.layout_size {
+            ImageLayoutSize::RasterScale(scale_factor) => {
+                frame.size().map(|v| (v.0 as f32 / scale_factor).into())
+            }
+            ImageLayoutSize::Logical(size) => size,
+        }
     }
 
     /// Get the delay of this frame from the previous
@@ -374,5 +385,17 @@ mod tests {
         assert_eq!(image.render_size(0), Size::default());
         assert_eq!(image.frame_duration(0), Duration::from_millis(100));
         let _ = format!("{image:?}");
+    }
+
+    #[test]
+    fn raster_image_layout_uses_each_frames_size() -> Result<()> {
+        let image = RenderImage::from_frames([
+            ImageFrame::from_bgra(2, 1, vec![0; 8], Duration::ZERO)?,
+            ImageFrame::from_bgra(1, 3, vec![0; 12], Duration::ZERO)?,
+        ]);
+        assert_eq!(image.render_size(0), size(crate::px(2.), crate::px(1.)));
+        assert_eq!(image.render_size(1), size(crate::px(1.), crate::px(3.)));
+        assert_eq!(image.render_size(2), Size::default());
+        Ok(())
     }
 }

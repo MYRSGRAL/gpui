@@ -505,6 +505,62 @@ mod tests {
             .expect("test SVG should render")
     }
 
+    fn capped_svg_with_bitmap(cx: &TestAppContext, width: u32, height: u32) -> Arc<RenderImage> {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
+                <image href="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="1" height="1"/>
+            </svg>"#
+        );
+        cx.read(App::svg_renderer)
+            .render_single_frame(svg.as_bytes(), 1.)
+            .expect("test SVG should render")
+    }
+
+    #[gpui::test]
+    fn capped_svg_contain_paints_from_the_start_of_its_natural_bounds(cx: &mut TestAppContext) {
+        let image = capped_svg_with_bitmap(cx, 32768, 1);
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(20.)), |_, _| {
+            img(ImageSource::Render(image.clone())).into_any_element()
+        });
+        window.update(|window, _| {
+            let [sprite] = window.rendered_frame.scene.polychrome_sprites.as_slice() else {
+                panic!("contained SVG should paint in the viewport");
+            };
+            assert_eq!(
+                sprite.bounds,
+                Bounds::new(point(px(0.), px(0.)), size(px(32768.), px(1.))).scale(1.)
+            );
+            assert_eq!(sprite.tile.bounds.size, image.size(0));
+        });
+    }
+
+    #[gpui::test]
+    fn capped_svg_cover_crops_according_to_the_logical_aspect_ratio(cx: &mut TestAppContext) {
+        let image = capped_svg_with_bitmap(cx, 16384, 3);
+        assert_eq!(image.size(0), size(DevicePixels(8192), DevicePixels(1)));
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(80.), px(10.)));
+        window.draw(bounds.origin, bounds.size, |_, _| {
+            img(ImageSource::Render(image))
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        });
+        window.update(|window, _| {
+            let [sprite] = window.rendered_frame.scene.polychrome_sprites.as_slice() else {
+                panic!("covered SVG should paint within the element bounds");
+            };
+            assert_eq!(sprite.bounds, bounds.scale(1.));
+            assert_eq!(
+                sprite.tile.bounds.size,
+                size(DevicePixels(12), DevicePixels(1))
+            );
+        });
+    }
+
     #[gpui::test]
     fn svg_with_embedded_bitmap_reuses_the_loaded_frame(cx: &mut TestAppContext) {
         let bitmap = r#"<image width="8" height="8" href="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="/>"#;

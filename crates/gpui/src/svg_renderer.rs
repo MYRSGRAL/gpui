@@ -2,6 +2,7 @@ use crate::ImageFrame;
 use crate::{
     AssetSource, DevicePixels, Font, FontId, FontStyle, FontWeight, GenericFontFamily, IsZero,
     RenderImage, Result, SharedString, Size, TextSystem,
+    assets::ImageLayoutSize,
     file_system::{FileSystem, ReadLimit},
     size, swap_rgba_pa_to_bgra,
 };
@@ -378,21 +379,29 @@ impl ParsedSvg {
 }
 
 fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg::Error> {
-    let (size, mut image_scale_factor) = match size {
-        SvgSize::Size(size) => (SvgSize::Size(size), 1.0),
-        SvgSize::ExactSize(size) => (SvgSize::ExactSize(size), 1.0),
-        SvgSize::ScaleFactor(scale_factor) => (
-            SvgSize::ScaleFactor(scale_factor * SMOOTH_SVG_SCALE_FACTOR),
-            SMOOTH_SVG_SCALE_FACTOR,
-        ),
-    };
-    // A capped raster covers the same logical size with fewer pixels.
-    if let SvgSize::ScaleFactor(scale_factor) = size {
-        let longest_side = tree.size().width().max(tree.size().height()) * scale_factor;
-        if longest_side > MAX_SIZE.0 as f32 {
-            image_scale_factor *= MAX_SIZE.0 as f32 / longest_side;
+    let (size, layout_size) = match size {
+        SvgSize::Size(_) | SvgSize::ExactSize(_) => (size, ImageLayoutSize::RasterScale(1.0)),
+        SvgSize::ScaleFactor(scale_factor) => {
+            let raster_scale = scale_factor * SMOOTH_SVG_SCALE_FACTOR;
+            let dimensions = tree.size();
+            let longest_side = dimensions.width().max(dimensions.height()) * raster_scale;
+            if !longest_side.is_finite() || longest_side <= 0. {
+                return Err(usvg::Error::InvalidSize);
+            }
+            let layout_size = if longest_side > MAX_SIZE.0 as f32 {
+                // После ограничения короткая сторона растра округляется независимо.
+                let width = dimensions.width() * scale_factor;
+                let height = dimensions.height() * scale_factor;
+                if width <= 0. || height <= 0. {
+                    return Err(usvg::Error::InvalidSize);
+                }
+                ImageLayoutSize::Logical(Size::new(crate::px(width), crate::px(height)))
+            } else {
+                ImageLayoutSize::RasterScale(SMOOTH_SVG_SCALE_FACTOR)
+            };
+            (SvgSize::ScaleFactor(raster_scale), layout_size)
         }
-    }
+    };
     let pixmap = rasterize_tree(tree, size, MAX_SIZE)?;
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut rgba = pixmap.take();
@@ -400,7 +409,7 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
     let frame = ImageFrame::from_bgra(width, height, rgba, std::time::Duration::ZERO)
         .expect("pixmap has exactly four bytes per pixel");
     let mut image = RenderImage::from_frames([frame]);
-    image.scale_factor = image_scale_factor;
+    image.layout_size = layout_size;
     Ok(image)
 }
 
@@ -725,7 +734,81 @@ mod tests {
             1.0,
         )?;
 
-        assert_eq!(image.render_size(0).width, crate::px(10_000.));
+        assert_eq!(image.size(0), size(DevicePixels(8192), DevicePixels(81)));
+        assert_eq!(
+            image.render_size(0),
+            size(crate::px(10_000.), crate::px(100.))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capped_wide_svg_image_keeps_its_scaled_layout_size() -> Result<()> {
+        let image = test_renderer().render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="16384" height="3"/>"#,
+            1.25,
+        )?;
+
+        assert_eq!(image.size(0), size(DevicePixels(8192), DevicePixels(1)));
+        assert_eq!(image.render_size(1), Size::default());
+        assert_eq!(
+            image.render_size(0),
+            size(crate::px(20480.), crate::px(3.75))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capped_tall_svg_with_embedded_raster_keeps_its_scaled_layout_size() -> Result<()> {
+        let image = test_renderer().render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="65536">
+                <image href="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="1" height="1"/>
+            </svg>"#,
+            1.5,
+        )?;
+
+        assert!(image.svg.is_none());
+        assert_eq!(image.size(0), size(DevicePixels(1), DevicePixels(8192)));
+        assert_eq!(image.render_size(1), Size::default());
+        assert_eq!(
+            image.render_size(0),
+            size(crate::px(1.5), crate::px(98304.))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn uncapped_svg_image_uses_the_supersampled_raster_size_for_layout() -> Result<()> {
+        let image = test_renderer().render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="5" height="3"/>"#,
+            1.25,
+        )?;
+
+        assert_eq!(image.size(0), size(DevicePixels(12), DevicePixels(7)));
+        assert_eq!(image.render_size(0), size(crate::px(6.), crate::px(3.5)));
+        Ok(())
+    }
+
+    #[test]
+    fn svg_image_rejects_nonfinite_scaled_dimensions() -> Result<()> {
+        let renderer = test_renderer();
+        let svg = renderer
+            .parse_svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"/>"#)?;
+        for scale in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MAX / 2.,
+        ] {
+            assert!(
+                matches!(
+                    renderer.render_parsed(&svg, scale),
+                    Err(usvg::Error::InvalidSize)
+                ),
+                "невалидный масштаб {scale}"
+            );
+        }
         Ok(())
     }
 
@@ -824,6 +907,13 @@ mod tests {
                 image.size(0),
                 Size::new(DevicePixels(expected_width), DevicePixels(expected_height))
             );
+            assert_eq!(
+                image.render_size(0),
+                Size::new(
+                    crate::px(expected_width as f32),
+                    crate::px(expected_height as f32)
+                )
+            );
         }
         Ok(())
     }
@@ -860,6 +950,7 @@ mod tests {
         )?;
 
         assert_eq!(image.size(0), Size::new(DevicePixels(24), DevicePixels(12)));
+        assert_eq!(image.render_size(0), size(crate::px(24.), crate::px(12.)));
         Ok(())
     }
 
