@@ -1224,6 +1224,14 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        if !contains_paragraph_separator(text) {
+            let state = self.0.read();
+            if state.missing_glyph_sink.is_none()
+                && let Some(layout) = state.layout_simple_line_cached(text, font_size, runs)
+            {
+                return layout;
+            }
+        }
         let mut state = self.0.write();
         let layout = state.layout_line(text, font_size, runs);
         if let Some(sink) = state.missing_glyph_sink.clone() {

@@ -6,7 +6,18 @@
 //! none of it, and neither do emoji, apart from a font of their own. Words are still shaped and
 //! broken as cosmic-text does it, so both paths lay out the same glyphs at the same positions.
 
-use std::{iter::Peekable, mem, ops::Range, slice};
+use std::{
+    cell::RefCell,
+    iter::Peekable,
+    mem,
+    ops::Range,
+    slice,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+thread_local! {
+    static SCRATCH_GLYPHS: RefCell<Vec<ShapedGlyph>> = const { RefCell::new(Vec::new()) };
+}
 
 use super::{CosmicTextSystemState, LoadedFont, charmap_covers, has_emoji_presentation};
 use cosmic_text::{Attrs, AttrsList, ShapeWord, Shaping};
@@ -50,7 +61,7 @@ struct SimpleWord {
     /// the word by itself.
     glyphs: Option<(FontId, Box<[SimpleGlyph]>)>,
     /// Whether a line had this word since the last [`SimpleWords::trim`].
-    is_used: bool,
+    is_used: AtomicBool,
 }
 
 /// A glyph of a shaped word, with lengths in ems.
@@ -68,12 +79,138 @@ impl SimpleWords {
     /// Removes the words that no line had since the last call.
     pub(super) fn trim(&mut self) {
         for font in self.fonts.values_mut() {
-            font.words.retain(|_, word| mem::take(&mut word.is_used));
+            font.words
+                .retain(|_, word| mem::take(word.is_used.get_mut()));
         }
     }
 }
 
 impl CosmicTextSystemState {
+    /// Lays out a line strictly from already-cached words and emoji without mutating state,
+    /// so warm callers only need a shared read lock. Returns `None` on any cache miss or when
+    /// cosmic-text should lay out the line.
+    pub(super) fn layout_simple_line_cached(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+    ) -> Option<LineLayout> {
+        if text.is_empty() || !self.runs_are_shaped_apart(text, font_runs) {
+            return None;
+        }
+        let mut emoji = Vec::new();
+        if !find_emoji(text, font_runs, &mut emoji) {
+            return None;
+        }
+        self.layout_simple_words_cached(text, font_size, font_runs, &emoji)
+    }
+
+    fn layout_simple_words_cached(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        emoji: &[Emoji],
+    ) -> Option<LineLayout> {
+        SCRATCH_GLYPHS.with(|cell| {
+            let mut glyphs = cell.borrow_mut();
+            glyphs.clear();
+            self.layout_simple_words_with(text, font_size, font_runs, emoji, &mut glyphs)
+        })
+    }
+
+    fn layout_simple_words_with(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        emoji: &[Emoji],
+        glyphs: &mut Vec<ShapedGlyph>,
+    ) -> Option<LineLayout> {
+        let fonts = &self.simple_words.fonts;
+        let (ascent, descent) = self.ascent_and_descent(text, font_size, font_runs);
+        let size = f32::from(font_size);
+        let mut runs = Vec::with_capacity(1);
+        let mut line_width = 0.0;
+        let mut x = 0.0;
+        let mut font_of_run = None;
+        let mut fonts_of_words = FontsOfText::new(font_runs);
+        let mut fonts_of_pairs = fonts_of_words.clone();
+        let mut next_emoji = emoji.iter().peekable();
+        let mut start = 0;
+        for (end, _) in linebreaks(text) {
+            if let Some(pair) = punctuation_around(text, end) {
+                if emoji
+                    .binary_search_by_key(&end, |emoji| emoji.range.start)
+                    .is_ok()
+                {
+                    return None;
+                }
+                let (font_id, _) = fonts_of_pairs.font_at(end)?;
+                let is_joined = fonts.get(&font_id)?.joined_pairs.get(&pair).copied()??;
+                if is_joined {
+                    continue;
+                }
+            }
+            let spaces_start = start + text[start..end].trim_end().len();
+            let word = (start < spaces_start).then_some(start..spaces_start);
+            let spaces = text[spaces_start..end]
+                .char_indices()
+                .map(|(offset, space)| {
+                    spaces_start + offset..spaces_start + offset + space.len_utf8()
+                });
+            for word in word.into_iter().chain(spaces) {
+                let mut word_width = 0.0;
+                let mut part_start = word.start;
+                while part_start < word.end {
+                    let (font_id, font_end) = fonts_of_words.font_at(part_start)?;
+                    let emoji_end = emoji_end(&mut next_emoji, part_start, &word)?;
+                    let part_end = emoji_end.unwrap_or_else(|| {
+                        let next = next_emoji.peek().map_or(word.end, |next| next.range.start);
+                        font_end.min(word.end).min(next)
+                    });
+                    let part = &text[part_start..part_end];
+                    let shaped = fonts.get(&font_id)?.words.get(part)?;
+                    if !shaped.is_used.load(Ordering::Relaxed) {
+                        shaped.is_used.store(true, Ordering::Relaxed);
+                    }
+                    let (font_id, shaped) = shaped.glyphs.as_ref()?;
+                    if let Some(previous) = font_of_run.replace(*font_id)
+                        && previous != *font_id
+                    {
+                        runs.push(shaped_run(previous, glyphs));
+                    }
+                    for glyph in shaped {
+                        let advance = size * glyph.x_advance;
+                        glyphs.push(ShapedGlyph {
+                            id: glyph.id,
+                            position: point(
+                                (x + size * glyph.x_offset).into(),
+                                (0.0 - size * glyph.y_offset).into(),
+                            ),
+                            index: part_start + glyph.start,
+                            is_emoji: glyph.is_emoji,
+                        });
+                        x += advance;
+                        word_width += advance;
+                    }
+                    part_start += part.len();
+                }
+                line_width += word_width;
+            }
+            start = end;
+        }
+        runs.push(shaped_run(font_of_run?, glyphs));
+        Some(LineLayout {
+            font_size,
+            width: line_width.into(),
+            ascent: ascent.into(),
+            descent: descent.into(),
+            runs,
+            len: text.len(),
+        })
+    }
+
     /// Lays out a line of simple text and emoji in fonts that have all of its characters, with the
     /// same result as `layout_line_no_separators`. Returns `None` for other lines.
     pub(super) fn layout_simple_line(
@@ -206,10 +343,10 @@ impl CosmicTextSystemState {
                             } else {
                                 self.shape_simple_word(part, font_id)
                             },
-                            is_used: true,
+                            is_used: AtomicBool::new(true),
                         }),
                     };
-                    shaped.is_used = true;
+                    *shaped.is_used.get_mut() = true;
                     let (font_id, shaped) = shaped.glyphs.as_ref()?;
                     if let Some(previous) = font_of_run.replace(*font_id)
                         && previous != *font_id
@@ -852,5 +989,76 @@ mod tests {
                 ch.encode_utf8(&mut [0; 4])
             ));
         }
+    }
+
+    #[test]
+    fn cached_simple_line_runs_under_read_lock() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let text_system = Arc::new(text_system(&[PLEX, PLEX_SEMIBOLD, LILEX, EMOJI]));
+        let font_id = text_system.font_id(&font("IBM Plex Sans")).unwrap();
+        let warm_lines = [LINES[4], EMOJI_LINES[1]];
+
+        for text in warm_lines {
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            let _ = text_system.layout_line(text, px(14.0), &runs);
+            let _ = text_system.layout_line(text, px(14.0), &runs);
+
+            let expected = {
+                let mut state = text_system.0.write();
+                state.layout_line_no_separators(text, px(14.0), &runs, true)
+            };
+
+            let read_guard = text_system.0.read();
+            let (tx, rx) = mpsc::channel();
+            let ts = Arc::clone(&text_system);
+            let text_owned = text.to_owned();
+            let handle = std::thread::spawn(move || {
+                let layout = ts.layout_line(
+                    &text_owned,
+                    px(14.0),
+                    &[FontRun {
+                        font_id,
+                        len: text_owned.len(),
+                    }],
+                );
+                let _ = tx.send(layout);
+            });
+            let actual = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cached simple line layout must not block on a shared read lock");
+            drop(read_guard);
+            handle.join().unwrap();
+
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{text:?}");
+        }
+
+        let runs = [FontRun {
+            font_id,
+            len: "kept dropped".len(),
+        }];
+        let _ = text_system.layout_line("kept dropped", px(14.0), &runs);
+        text_system.0.write().simple_words.trim();
+        let kept_runs = [FontRun {
+            font_id,
+            len: "kept".len(),
+        }];
+        {
+            let read_guard = text_system.0.read();
+            assert!(
+                read_guard
+                    .layout_simple_line_cached("kept", px(14.0), &kept_runs)
+                    .is_some()
+            );
+        }
+        text_system.0.write().simple_words.trim();
+        let state = text_system.0.read();
+        let words = &state.simple_words.fonts[&font_id].words;
+        assert!(words.contains_key("kept"));
+        assert!(!words.contains_key("dropped"));
     }
 }
