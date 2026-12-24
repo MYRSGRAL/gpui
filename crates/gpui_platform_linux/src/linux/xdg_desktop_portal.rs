@@ -5,8 +5,8 @@
 use ashpd::desktop::settings::{ColorScheme, Settings};
 use calloop::channel::{Channel, Sender};
 use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
-use futures::StreamExt;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, ready};
+use futures::{Stream, StreamExt};
 
 use gpui::{BackgroundExecutor, Task, WindowAppearance};
 
@@ -52,6 +52,18 @@ impl XDPEventSource {
     }
 }
 
+fn valid_setting_changes<T>(
+    changes: impl Stream<Item = ashpd::Result<T>> + Unpin,
+    key: &'static str,
+) -> impl Stream<Item = ashpd::Result<T>> + Unpin {
+    changes.filter(move |change| {
+        if let Err(error) = change {
+            log::debug!("пропускаю обновление настройки портала {key}: {error:#}");
+        }
+        ready(change.is_ok())
+    })
+}
+
 async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
     let settings = Settings::new().await?;
 
@@ -65,6 +77,7 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         let Ok(mut changes) = settings
             .receive_setting_changed_with_args::<String>(GNOME_INTERFACE, key)
             .await
+            .map(|changes| valid_setting_changes(changes, key))
         else {
             continue;
         };
@@ -87,6 +100,7 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
     if let Ok(mut cursor_theme_changed) = settings
         .receive_setting_changed_with_args("org.gnome.desktop.interface", "cursor-theme")
         .await
+        .map(|changes| valid_setting_changes(changes, "cursor-theme"))
     {
         let sender = sender.clone();
         listeners.push(Box::pin(async move {
@@ -100,6 +114,7 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
     if let Ok(mut cursor_size_changed) = settings
         .receive_setting_changed_with_args::<i32>("org.gnome.desktop.interface", "cursor-size")
         .await
+        .map(|changes| valid_setting_changes(changes, "cursor-size"))
     {
         let sender = sender.clone();
         listeners.push(Box::pin(async move {
@@ -115,6 +130,7 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
     if let Ok(mut button_layout_changed) = settings
         .receive_setting_changed_with_args("org.gnome.desktop.wm.preferences", "button-layout")
         .await
+        .map(|changes| valid_setting_changes(changes, "button-layout"))
     {
         let sender = sender.clone();
         listeners.push(Box::pin(async move {
@@ -131,6 +147,7 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
             "text-scaling-factor",
         )
         .await
+        .map(|changes| valid_setting_changes(changes, "text-scaling-factor"))
     {
         let sender = sender.clone();
         listeners.push(Box::pin(async move {
@@ -420,6 +437,20 @@ mod tests {
         assert_eq!(SubpixelOrder::parse("vrgb"), Some(SubpixelOrder::Vrgb));
         assert_eq!(SubpixelOrder::parse("vbgr"), Some(SubpixelOrder::Vbgr));
         assert_eq!(SubpixelOrder::parse("rgba"), None);
+    }
+
+    #[test]
+    fn invalid_setting_change_does_not_end_the_stream() {
+        use futures::{StreamExt, stream};
+
+        let changes = stream::iter([
+            Ok(24i32),
+            Err(ashpd::Error::ParseError("cursor-size")),
+            Ok(48),
+        ]);
+        let changes = super::valid_setting_changes(changes, "cursor-size");
+        let received = async_io::block_on(changes.collect::<Vec<_>>());
+        assert!(matches!(received.as_slice(), [Ok(24), Ok(48)]));
     }
 
     #[test]
