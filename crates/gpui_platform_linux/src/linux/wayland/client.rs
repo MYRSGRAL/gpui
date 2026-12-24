@@ -1195,10 +1195,13 @@ impl WaylandClientStatePtr {
         {
             state.mouse_focused_window = Some(window);
         }
-        if let Some(window) = state.keyboard_focused_window.take()
-            && !window.ptr_eq(&closed_window)
+        if state
+            .keyboard_focused_window
+            .as_ref()
+            .is_some_and(|window| window.ptr_eq(&closed_window))
         {
-            state.keyboard_focused_window = Some(window);
+            state.keyboard_focused_window = None;
+            state.repeat.current_keycode = None;
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
