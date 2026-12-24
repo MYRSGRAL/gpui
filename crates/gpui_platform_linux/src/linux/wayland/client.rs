@@ -485,6 +485,7 @@ pub(crate) struct WaylandClientState {
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
+    pinch_target: Option<(ObjectId, Point<Pixels>)>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -1523,6 +1524,7 @@ impl WaylandConnection {
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
+            pinch_target: None,
             cursor_shape_device: None,
             data_device,
             primary_selection,
@@ -3111,7 +3113,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     }));
                 }
             }
-            wl_pointer::Event::Leave { .. } => {
+            wl_pointer::Event::Leave { surface, .. } => {
+                // Жест может завершиться уже после ухода указателя с исходной поверхности.
+                if let Some(position) = state.mouse_location
+                    && let Some((target, last_position)) = &mut state.pinch_target
+                    && *target == surface.id()
+                {
+                    *last_position = position;
+                }
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
@@ -3413,9 +3422,25 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
-        let Some(window) = state.mouse_focused_window.clone() else {
+        if let zwp_pointer_gesture_pinch_v1::Event::Begin { surface, .. } = &event {
+            state.pinch_target = Some((surface.id(), Point::default()));
+        }
+        let Some((surface_id, last_position)) = &state.pinch_target else {
             return;
         };
+        let Some(window) = state.windows.get(surface_id).cloned() else {
+            state.pinch_target = None;
+            return;
+        };
+        let position = state
+            .mouse_focused_window
+            .as_ref()
+            .filter(|focused| focused.ptr_eq(&window))
+            .and(state.mouse_location)
+            .unwrap_or(*last_position);
+        if matches!(event, zwp_pointer_gesture_pinch_v1::Event::End { .. }) {
+            state.pinch_target = None;
+        }
 
         match event {
             zwp_pointer_gesture_pinch_v1::Event::Begin {
@@ -3426,7 +3451,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
             } => {
                 state.pinch_scale = 1.0;
                 let input = PlatformInput::Pinch(PinchEvent {
-                    position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
+                    position,
                     delta: 0.0,
                     modifiers: state.modifiers,
                     phase: TouchPhase::Started,
@@ -3441,7 +3466,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 state.pinch_scale = new_absolute_scale;
 
                 let input = PlatformInput::Pinch(PinchEvent {
-                    position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
+                    position,
                     delta: zoom_delta,
                     modifiers: state.modifiers,
                     phase: TouchPhase::Moved,
@@ -3456,7 +3481,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
             } => {
                 state.pinch_scale = 1.0;
                 let input = PlatformInput::Pinch(PinchEvent {
-                    position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
+                    position,
                     delta: 0.0,
                     modifiers: state.modifiers,
                     phase: if cancelled == 0 {
